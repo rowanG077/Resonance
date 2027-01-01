@@ -1,16 +1,15 @@
 //! Prepare optional carried models and their independent animation.
-use anyhow::{Context, Result, ensure};
+use super::model;
+use crate::prelude::*;
 use resonance_battle::{
     Playback, ResourceId, WeaponDefinition, WeaponLayerDefinition, WeaponPlayback,
-    WeaponTextureAnimation,
 };
 use resonance_content::{
-    ScenePart,
-    battle_model::{AttachmentAnimation, AttachmentTextureAnimation, ModelPart},
+    animation::Skeleton,
+    battle_model::{AttachmentAnimation, ModelPart},
     battle_profile::WeaponAttachment,
-    prepared::Files,
+    model_preview::PreviewPart,
 };
-use std::{collections::BTreeMap, sync::Arc};
 
 /// Prepare a carried component without copying its owner's body motion bank.
 pub(super) fn prepare(
@@ -18,20 +17,17 @@ pub(super) fn prepare(
     part: &ModelPart,
     slot: u8,
     attachment: u16,
-    resources: &[ResourceId],
+    emit: impl FnMut(&PreviewPart, &Skeleton) -> ResourceId,
     playback: Option<WeaponPlayback>,
     animation: Option<&AttachmentAnimation>,
-) -> Result<Arc<WeaponDefinition>> {
-    let layers = layers(files, part, resources, playback, animation)?;
+) -> Result<WeaponDefinition> {
+    let layers = layers(files, part, emit, playback, animation)?;
     let mut weapon = WeaponDefinition::new(
         resonance_battle::WeaponSlot(slot),
         attachment,
         layers,
         if matches!(playback, Some(WeaponPlayback::Owner { .. })) {
-            ensure!(
-                part.rig.skeleton.bones.len() >= 10,
-                "missing linked weapon string bones"
-            );
+            (part.rig.skeleton.bones.len() >= 10).require("missing linked weapon string bones")?;
             (0..9).map(|bone| [bone, bone + 1]).collect()
         } else {
             vec![]
@@ -40,42 +36,36 @@ pub(super) fn prepare(
     weapon.effect_interval = animation
         .and_then(|animation| animation.effect_every_ticks)
         .map(|interval| interval.get());
-    Ok(Arc::new(weapon))
+    Ok(weapon)
 }
 
 pub(super) fn secondary_body(
     files: &Files,
     source: &resonance_content::battle_model::SecondaryBody,
-    resources: &[ResourceId],
+    emit: impl FnMut(&PreviewPart, &Skeleton) -> ResourceId,
     attachment: Option<u16>,
     initial: Playback,
-    aerial_guard_motion: Option<u16>,
+    profile: &resonance_content::battle_profile::ProfileBody,
 ) -> Result<Arc<WeaponDefinition>> {
     let layers = layers(
         files,
         &source.model,
-        resources,
+        emit,
         Some(WeaponPlayback::Body {
             offset: source.motion_offset,
             initial,
         }),
         None,
     )?;
-    if let Some(guard) = aerial_guard_motion {
-        let clip = guard
-            .checked_add(source.motion_offset)
-            .context("secondary body aerial guard motion overflow")?;
-        for layer in &layers {
-            super::model::validate_aerial_guard(&layer.motions, clip).context("secondary body")?;
-        }
-    }
-    Ok(Arc::new(WeaponDefinition::body(attachment, layers)?))
+    Ok(Arc::new(WeaponDefinition::body(
+        attachment, layers, profile,
+    )?))
 }
 
 fn layers(
     files: &Files,
     part: &ModelPart,
-    resources: &[ResourceId],
+    mut emit: impl FnMut(&PreviewPart, &Skeleton) -> ResourceId,
     playback: Option<WeaponPlayback>,
     animation: Option<&AttachmentAnimation>,
 ) -> Result<Vec<WeaponLayerDefinition>> {
@@ -84,128 +74,45 @@ fn layers(
     for skeleton in part.layer_skeletons.values() {
         skeleton.validate()?;
     }
-    ensure!(
-        resources.len() == part.layers.len() && !resources.is_empty(),
-        "weapon layer resources differ"
-    );
+    (!part.layers.is_empty()).require("weapon layer resources differ")?;
     part.layers
         .iter()
-        .zip(resources)
-        .map(|(layer, &resource)| {
-            let skeleton = part
-                .layer_skeletons
-                .get(&layer.scene.resource)
-                .unwrap_or(&rig.skeleton);
-            let texture_animation = animation
-                .map(|animation| {
-                    layer_texture_animation(
-                        animation,
-                        part.layer_skeletons.contains_key(&layer.scene.resource),
-                        &layer.scene,
-                    )
-                })
-                .transpose()?
-                .flatten();
-            ensure!(
-                skeleton
-                    .bones
-                    .iter()
-                    .map(|bone| &bone.name)
-                    .eq(layer.scene.bone_names.iter()),
-                "weapon layer skeleton differs from its mesh"
-            );
-            let playback = if let Some(playback) = playback {
-                playback
-            } else if let Some((_, clip)) = layer.selected_clip()? {
-                WeaponPlayback::Local(Playback {
-                    clip: clip.resource_slot,
-                    frame: 0.,
-                    rate: 1.,
-                    repeat: true,
-                })
-            } else {
-                WeaponPlayback::Rigid
+        .map(|layer| {
+            let scene = &layer.scene;
+            let independent = part.layer_skeletons.get(&scene.resource);
+            let skeleton = independent.unwrap_or(&rig.skeleton);
+            let texture_animation =
+                AttachmentAnimation::bind(animation, scene, independent.is_some())?;
+            scene
+                .matches_skeleton(skeleton)
+                .require("weapon layer skeleton differs from its mesh")?;
+            let playback = match playback {
+                Some(binding) => binding,
+                None => layer
+                    .selected_clip()?
+                    .map_or(WeaponPlayback::Rigid, |(_, clip)| {
+                        WeaponPlayback::Local(model::looping(clip.resource_slot, 1.))
+                    }),
             };
-            let mut motions = BTreeMap::new();
-            for (index, clip) in layer.scene.clips.iter().enumerate() {
-                let motion = layer.scene.motion_for_skeleton(index, files, skeleton)?;
-                ensure!(
-                    motions.insert(clip.resource_slot, motion).is_none(),
-                    "duplicate weapon motion slot"
-                );
-            }
+            let motions = model::read_motions(files, scene, skeleton, "weapon", None)?;
             Ok(WeaponLayerDefinition {
-                resource,
+                resource: emit(layer, skeleton),
                 skeleton: skeleton.clone(),
                 motions,
                 playback,
-                secondary_motion: layer
-                    .scene
-                    .secondary_motion
-                    .prepare(&layer.scene.bone_names)?,
+                secondary_motion: scene.secondary_motion.prepare(&scene.bone_names)?,
                 texture_animation,
             })
         })
         .collect()
 }
 
-fn layer_texture_animation(
-    animation: &AttachmentAnimation,
-    independent: bool,
-    scene: &ScenePart,
-) -> Result<Option<WeaponTextureAnimation>> {
-    let Some(channel) = animation.texture_for_layer(scene, independent) else {
-        return Ok(None);
-    };
-    let (texture, prepared) = match channel {
-        AttachmentTextureAnimation::Scroll {
-            texture,
-            step_milli_uv,
-            offset_milli_uv,
-        } => {
-            let texture = usize::from(*texture);
-            (
-                texture,
-                WeaponTextureAnimation::Scroll {
-                    texture,
-                    initial: *offset_milli_uv,
-                    step: *step_milli_uv,
-                },
-            )
-        }
-        AttachmentTextureAnimation::Atlas {
-            texture,
-            rows,
-            ticks_per_frame,
-            frames,
-        } => {
-            let texture = usize::from(*texture);
-            let order = if frames.is_empty() {
-                (0..*rows).collect()
-            } else {
-                frames.clone()
-            };
-            (
-                texture,
-                WeaponTextureAnimation::Atlas {
-                    texture,
-                    rows: *rows,
-                    ticks_per_frame: ticks_per_frame.get(),
-                    order,
-                },
-            )
-        }
-    };
-    ensure!(
-        texture < scene.textures.len(),
-        "weapon texture animation binding is missing"
-    );
-    Ok(Some(prepared))
-}
-
 /// Shield parts always use their own slots and animations.
-pub(super) fn equipment_attachment(attachment: WeaponAttachment, shield: bool) -> WeaponAttachment {
-    if shield {
+pub(super) fn equipment_attachment(
+    attachment: WeaponAttachment,
+    by_part: bool,
+) -> WeaponAttachment {
+    if by_part {
         WeaponAttachment::ByPart
     } else {
         attachment
@@ -231,30 +138,26 @@ pub(super) fn playback(attachment: WeaponAttachment) -> Option<WeaponPlayback> {
     Some(WeaponPlayback::Owner {
         offset: motion_offset,
         fallback: motion_offset,
-        initial: Playback {
-            clip: motion_offset,
-            frame: 0.,
-            rate: 1.,
-            repeat: true,
-        },
+        initial: model::looping(motion_offset, 1.),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use resonance_battle::WeaponTextureAnimation as Channel;
+    use resonance_content::ScenePart;
 
     #[test]
     fn paired_cards_duplicate_parts_only_for_weapons_and_linked_strings_follow_the_owner() {
         use WeaponAttachment::{ByPart, LinkedString, PairedCards};
-        assert_eq!(slots(PairedCards, [0, 1]), [(0, 0), (1, 0), (2, 1), (3, 1)]);
-        assert_eq!(
-            slots(equipment_attachment(PairedCards, true), [0]),
-            [(0, 0)]
+        observe!("paired weapon slots";
+            slots(PairedCards, [0, 1]) => [(0, 0), (1, 0), (2, 1), (3, 1)];
+            slots(equipment_attachment(PairedCards, true), [0]) => [(0, 0)];
+            slots(ByPart, [0, 2]) => [(0, 0), (2, 2)];
+            playback(PairedCards).is_none();
+            playback(ByPart).is_none();
         );
-        assert_eq!(slots(ByPart, [0, 2]), [(0, 0), (2, 2)]);
-        assert!(playback(PairedCards).is_none());
-        assert!(playback(ByPart).is_none());
         let linked = LinkedString { motion_offset: 37 };
         assert!(playback(equipment_attachment(linked, true)).is_none());
         assert_eq!(slots(linked, [0]), [(0, 0)]);
@@ -266,20 +169,17 @@ mod tests {
         else {
             panic!("missing owner-linked playback");
         };
-        assert_eq!((offset, fallback, initial.clip), (37, 37, 37));
-        assert_eq!(
-            (initial.frame, initial.rate, initial.repeat),
-            (0., 1., true)
+        observe!("idle owner playback";
+            (offset, fallback, initial.clip) => (37, 37, 37);
+            (initial.frame, initial.rate, initial.repeat) => (0., 1., true);
         );
     }
 
     #[test]
     #[ignore = "requires current stored battle scenes; metadata only"]
     fn stored_scene_weapon_controls_preserve_disabled_and_signed_scroll_channels() -> Result<()> {
-        use resonance_content::{battle_scene::document, library::Library};
-        let root =
-            std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?;
-        let mut snapshot = Library::open(std::path::Path::new(&root), &[])?.snapshot();
+        use resonance_content::battle_scene::document;
+        let mut snapshot = crate::battle::fixtures::installed_assets()?.snapshot();
         // Equipment and enemy controls are compared with both native sources
         // in import. These four scene-owned weapons complete that corpus.
         for (mapping, id) in [
@@ -315,68 +215,64 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn scroll_preparation_keeps_signed_axes_offsets_and_independent_selection() -> Result<()> {
-        let mut animation: AttachmentAnimation = serde_json::from_value(serde_json::json!({
-            "primary":{"kind":"scroll","texture":1,"step_milli_uv":[80,0],"offset_milli_uv":[-128,4]},
-            "independent":{"kind":"scroll","texture":2,"step_milli_uv":[0,-12],"offset_milli_uv":[7,-9]}
-        }))?;
-        let mut scene: ScenePart = serde_json::from_value(serde_json::json!({
-            "mesh":"weapon.glb", "textures":["a.ktx2", "b.ktx2", "c.ktx2"]
-        }))?;
-        for (independent, expected) in [
-            (false, (1, [-128, 4], [80, 0])),
-            (true, (2, [7, -9], [0, -12])),
-        ] {
-            let Some(WeaponTextureAnimation::Scroll {
-                texture,
-                initial,
-                step,
-            }) = layer_texture_animation(&animation, independent, &scene)?
-            else {
-                panic!("missing scroll channel")
-            };
-            assert_eq!((texture, initial, step), expected);
-            scene.textures.truncate(expected.0);
-            assert!(layer_texture_animation(&animation, independent, &scene).is_err());
-            scene.textures.resize(3, String::new());
+    /// The two layer types share the same scene textures but have independent controls.
+    fn check_channels(
+        source: serde_json::Value,
+        textures: usize,
+        expected: [Channel; 2],
+    ) -> Result<()> {
+        let mut animation: AttachmentAnimation = serde_json::from_value(source)?;
+        let mut scene: ScenePart =
+            serde_json::from_value(serde_json::json!({"mesh":"weapon.glb"}))?;
+        for (independent, channel) in [false, true].into_iter().zip(expected) {
+            scene.textures.resize(textures, String::new());
+            let texture = channel.validate()?;
+            assert_eq!(
+                AttachmentAnimation::bind(Some(&animation), &scene, independent)?,
+                Some(channel)
+            );
+            scene.textures.truncate(texture);
+            assert!(AttachmentAnimation::bind(Some(&animation), &scene, independent).is_err());
         }
+        scene.textures.resize(textures, String::new());
         animation.primary = None;
-        assert!(layer_texture_animation(&animation, false, &scene)?.is_none());
-        assert!(layer_texture_animation(&animation, true, &scene)?.is_some());
-        assert!(layer_texture_animation(&AttachmentAnimation::default(), true, &scene)?.is_none());
+        let bind = |independent| AttachmentAnimation::bind(Some(&animation), &scene, independent);
+        assert!(bind(false)?.is_none() && bind(true)?.is_some());
+        assert!(
+            AttachmentAnimation::bind(Some(&AttachmentAnimation::default()), &scene, true)?
+                .is_none()
+        );
         Ok(())
     }
 
     #[test]
+    fn scroll_preparation_keeps_signed_axes_offsets_and_independent_selection() -> Result<()> {
+        check_channels(
+            serde_json::json!({
+                "primary":{"kind":"scroll","texture":1,"step_milli_uv":[80,0],"offset_milli_uv":[-128,4]},
+                "independent":{"kind":"scroll","texture":2,"step_milli_uv":[0,-12],"offset_milli_uv":[7,-9]}
+            }),
+            3,
+            [
+                Channel::scroll(1, [-128, 4], [80, 0]),
+                Channel::scroll(2, [7, -9], [0, -12]),
+            ],
+        )
+    }
+
+    #[test]
     fn atlas_preparation_keeps_authored_order_and_direct_timing() -> Result<()> {
-        let animation: AttachmentAnimation = serde_json::from_value(serde_json::json!({
-            "primary":{"kind":"atlas", "rows":4, "ticks_per_frame":9, "frames":[0,1,2,3,2,1]},
-            "independent":{"kind":"atlas", "rows":4, "ticks_per_frame":6}
-        }))?;
-        let mut scene: ScenePart = serde_json::from_value(serde_json::json!({
-            "mesh":"weapon.glb", "textures":["atlas.ktx2"]
-        }))?;
-        for (independent, expected_ticks, expected_order) in [
-            (false, 9, vec![0, 1, 2, 3, 2, 1]),
-            (true, 6, vec![0, 1, 2, 3]),
-        ] {
-            let Some(WeaponTextureAnimation::Atlas {
-                texture,
-                rows,
-                ticks_per_frame,
-                order,
-            }) = layer_texture_animation(&animation, independent, &scene)?
-            else {
-                panic!("missing weapon atlas");
-            };
-            assert_eq!(
-                (texture, rows, ticks_per_frame, order),
-                (0, 4, expected_ticks, expected_order)
-            );
-        }
-        scene.textures.clear();
-        assert!(layer_texture_animation(&animation, false, &scene).is_err());
+        check_channels(
+            serde_json::json!({
+                "primary":{"kind":"atlas", "rows":4, "ticks_per_frame":9, "frames":[0,1,2,3,2,1]},
+                "independent":{"kind":"atlas", "rows":4, "ticks_per_frame":6}
+            }),
+            1,
+            [
+                Channel::atlas(0, 4, 9, [0, 1, 2, 3, 2, 1]),
+                Channel::atlas(0, 4, 6, 0..4),
+            ],
+        )?;
         assert!(
             serde_json::from_value::<AttachmentAnimation>(serde_json::json!({
                 "primary":{"kind":"atlas", "rows":4, "ticks_per_frame":0}

@@ -1,18 +1,14 @@
 //! Editable shared battle rules. Source provenance stays with the importer;
 //! gameplay IDs are translated to named owners during preparation.
+use crate::prelude::*;
 use crate::{
     battle_defense_system as defense, battle_profile as profile, battle_projectile as projectile,
-    battle_recoil as recoil, battle_unison as unison_runtime, library::Snapshot,
-    preparation::JSON_LIMIT, prepared::Files,
+    battle_recoil as recoil, battle_unison as unison_runtime, prepared::Files,
 };
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::Arc};
+use crate::{library::Documents, media::Reader};
 
 pub const PARTY: &str = "battle/party/rules.jsonc";
 pub const ENEMY_AI: &str = "battle/enemy-ai.jsonc";
-
-type Reader<'a> = dyn FnMut(&str) -> Result<Arc<[u8]>> + 'a;
 
 mod formations;
 pub use formations::{
@@ -22,23 +18,21 @@ pub use formations::{
 
 mod party;
 pub use party::{
-    AffinityVoice, Character, Finisher, FinisherCondition, FinisherTrigger, Normal, Party,
-    ProfileKey, SpecialGuard, Strategy,
+    AffinityVoice, CastReplacementTrigger, Character, Finisher, FinisherCondition, FinisherTrigger,
+    MartialTrigger, Normal, Party, ProfileKey, SpecialGuard, Strategy,
 };
 
-fn read_party(
-    namespace: &crate::library::Library,
-    read: &mut Reader<'_>,
-) -> Result<profile::Table> {
-    read(PARTY)?;
-    let common = namespace.document::<Party>(PARTY)?.clone();
+pub fn party(mut reader: impl Reader) -> Result<profile::Table> {
+    let namespace = reader.metadata()?;
+    reader.read_file(PARTY, JSON_LIMIT)?;
+    let common = namespace.document_arc(PARTY)?;
     let mut members = BTreeMap::new();
     for (owner, character) in namespace.catalogue::<crate::characters::Entry>()?.iter() {
         if let Some(key) = &character.battle {
-            read(&key.entry_path())?;
+            reader.read_file(&key.entry_path(), JSON_LIMIT)?;
             members.insert(
                 owner.clone(),
-                namespace.catalogue::<Character>()?.get(key)?.clone(),
+                namespace.catalogue::<Character>()?.shared(key)?,
             );
         }
     }
@@ -48,109 +42,46 @@ fn read_party(
 #[path = "battle_rules/defense.rs"]
 mod defense_document;
 pub use defense_document::DefenseSystem;
-fn read_defense(
-    namespace: &crate::library::Library,
-    read: &mut Reader<'_>,
-) -> Result<DefenseSystem> {
-    read(defense::PATH)?;
-    Ok(namespace.document::<DefenseSystem>(defense::PATH)?.clone())
-}
-
 pub mod unison;
 pub use unison::{MATCHING as UNISON_MATCHING, Member as UnisonMember, NativeMatching, Unison};
 
-fn read_unison(
-    namespace: &crate::library::Library,
-    read: &mut Reader<'_>,
-) -> Result<unison_runtime::Catalogue> {
-    read(unison_runtime::PATH)?;
-    Ok(namespace.document::<Unison>(unison_runtime::PATH)?.clone())
-}
-
-fn read_projectiles(
-    namespace: &crate::library::Library,
-    read: &mut Reader<'_>,
-) -> Result<projectile::Table> {
-    read(projectile::PATH)?;
-    // Full projectile admission needs the selected actor/rig and remains in
-    // encounter preparation. Preserve unused unsupported templates verbatim.
-    Ok(namespace
-        .document::<projectile::Table>(projectile::PATH)?
-        .clone())
-}
-
-#[path = "battle_rules/recoil.rs"]
-mod recoil_document;
-pub use recoil_document::{Impulse as RecoilImpulse, Recoil};
-fn read_recoil(
-    namespace: &crate::library::Library,
-    read: &mut Reader<'_>,
-) -> Result<recoil::Table> {
-    read(recoil::PATH)?;
-    let value = namespace.document::<Recoil>(recoil::PATH)?.clone();
-    value.prepare()
-}
-
+/// Encounters share the complete startup catalogues. A transformed fighter
+/// replaces one profile reference and retains the shared learning and Unison rules.
 #[derive(Clone)]
 pub struct Captured {
-    pub party: profile::Table,
-    pub defense: DefenseSystem,
-    pub unison: unison_runtime::Catalogue,
-    pub projectiles: projectile::Table,
-    pub recoil: recoil::Table,
-    pub techniques: crate::arte::Catalogue,
+    pub party: Arc<profile::Table>,
+    pub defense: Arc<DefenseSystem>,
+    pub unison: Arc<unison_runtime::Catalogue>,
+    pub projectiles: Arc<projectile::Table>,
+    pub recoil: Arc<recoil::Table>,
+    pub techniques: Arc<crate::arte::Catalogue>,
 }
 
-pub fn capture(snapshot: &mut Snapshot, cancelled: &impl Fn() -> bool) -> Result<Captured> {
+/// Record each rule document in the replay, sharing its admitted value.
+pub fn capture(snapshot: &mut Snapshot) -> Result<Captured> {
     let namespace = snapshot.library().clone();
-    let mut read = |path: &str| {
-        ensure!(!cancelled(), "battle rules preparation cancelled");
-        snapshot.read(path, JSON_LIMIT)
-    };
-    let techniques = crate::arte::Catalogue::from_library(&namespace)?;
-    read(ENEMY_AI)?;
-    let result = Captured {
-        party: read_party(&namespace, &mut read)?,
-        defense: read_defense(&namespace, &mut read)?,
-        unison: read_unison(&namespace, &mut read)?,
-        projectiles: read_projectiles(&namespace, &mut read)?,
-        recoil: read_recoil(&namespace, &mut read)?,
-        techniques,
-    };
-    ensure!(!cancelled(), "battle rules preparation cancelled");
-    Ok(result)
+    snapshot.read(ENEMY_AI, JSON_LIMIT)?;
+    Ok(Captured {
+        techniques: namespace.artes()?,
+        party: Arc::new(party(&mut *snapshot)?),
+        defense: snapshot.document_arc(defense::PATH)?,
+        unison: snapshot.document_arc(unison_runtime::PATH)?,
+        projectiles: snapshot.document_arc(projectile::PATH)?,
+        recoil: snapshot.document_arc(recoil::PATH)?,
+    })
 }
 
-pub fn party(files: &Files) -> Result<profile::Table> {
-    read_party(
-        files.library().context("battle namespace is unavailable")?,
-        &mut |path| files.read(path),
-    )
-}
 pub fn defense(files: &Files) -> Result<DefenseSystem> {
-    read_defense(
-        files.library().context("battle namespace is unavailable")?,
-        &mut |path| files.read(path),
-    )
+    files.document(defense::PATH).cloned()
 }
 pub fn unison(files: &Files) -> Result<unison_runtime::Catalogue> {
-    read_unison(
-        files.library().context("battle namespace is unavailable")?,
-        &mut |path| files.read(path),
-    )
+    files.document(unison_runtime::PATH).cloned()
 }
-
 pub fn projectiles(files: &Files) -> Result<projectile::Table> {
-    read_projectiles(
-        files.library().context("battle namespace is unavailable")?,
-        &mut |path| files.read(path),
-    )
+    files.document(projectile::PATH).cloned()
 }
 pub fn recoil(files: &Files) -> Result<recoil::Table> {
-    read_recoil(
-        files.library().context("battle namespace is unavailable")?,
-        &mut |path| files.read(path),
-    )
+    files.document(recoil::PATH).cloned()
 }
 
 #[cfg(test)]

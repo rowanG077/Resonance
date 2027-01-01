@@ -1,11 +1,6 @@
 //! A menu owns its script and artwork. Its incoming links can add commands to
 //! other screens without replacing those screens' source or metadata.
-use crate::{
-    diagnostics::Diagnostics, library::Snapshot, preparation::ASSET_LIMIT, resources::Resource,
-};
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use crate::prelude::*;
 use symphonia_script::AssetSchema;
 
 pub use crate::items::Icon as Image;
@@ -71,43 +66,36 @@ impl std::borrow::Borrow<str> for Key {
 }
 
 impl Resource for Screen {
-    const FAMILY: &'static str = "menu-screen";
-    const ROOT: &'static str = "menus";
-    const ENTRY: &'static str = "screen.jsonc";
+    resource_paths!("menu-screen", "menus", "screen.jsonc");
 
     fn validate(&self) -> Result<()> {
         let valid_label = |text: &str, limit| {
             !text.trim().is_empty() && text.len() <= limit && !text.chars().any(char::is_control)
         };
         let validate_module = |role: &str, module: &str| -> Result<()> {
-            ensure!(
-                module.split("::").all(crate::script_identifier),
-                "invalid {role} module {module:?}"
-            );
-            Ok(())
+            module
+                .split("::")
+                .all(crate::script_identifier)
+                .require_with(|| format!("invalid {role} module {module:?}"))
         };
         validate_module("menu", &self.module)?;
         if let Some(module) = &self.paint {
             validate_module("paint", module)?;
         }
         for (parent, entry) in &self.entries {
-            ensure!(
-                valid_label(&entry.label, 4096),
-                "invalid menu label for {parent}"
-            );
+            valid_label(&entry.label, 4096)
+                .require_with(|| format!("invalid menu label for {parent}"))?;
         }
         for (name, image) in &self.images {
-            ensure!(
-                valid_label(name, IMAGE_NAME_LIMIT),
-                "invalid menu image name {name:?}"
-            );
+            valid_label(name, IMAGE_NAME_LIMIT)
+                .require_with(|| format!("invalid menu image name {name:?}"))?;
             crate::library::validate_path(&image.image)?;
-            ensure!(
-                crate::contains_rect(image.size, image.rect),
-                "menu image {name:?} rectangle {:?} is empty or outside {:?}",
-                image.rect,
-                image.size
-            );
+            crate::contains_rect(image.size, image.rect).require_with(|| {
+                format!(
+                    "menu image {name:?} rectangle {:?} is empty or outside {:?}",
+                    image.rect, image.size
+                )
+            })?;
         }
         Ok(())
     }
@@ -115,29 +103,25 @@ impl Resource for Screen {
 
 /// Missing artwork follows the other UI textures' diagnostic policy. The mod
 /// checker passes strict diagnostics to require every declared image.
-pub fn capture_images(
-    snapshot: &mut Snapshot,
-    diagnostics: &Diagnostics,
-    cancelled: &impl Fn() -> bool,
-) -> Result<()> {
+pub fn capture_images(snapshot: &mut Snapshot) -> Result<()> {
     let font_path = crate::menu::MenuArt::FONT_PATH;
     if snapshot.library().contains_key(font_path) {
-        diagnostics.preload("menu font", cancelled, || {
+        snapshot.preload("menu font", |snapshot| {
             let font = snapshot.capture_resource(&crate::font::Key::from_entry_path(font_path)?)?;
             let bytes = snapshot.read(&font.texture, ASSET_LIMIT)?;
-            resonance_asset_writer::texture::dimensions(&bytes)
+            resonance_formats::texture::dimensions(&bytes)
                 .with_context(|| format!("{font_path} refers to {}", font.texture))
         })?;
     }
-    let screens = snapshot.capture_catalogue::<Screen>(cancelled)?;
+    let screens = snapshot.capture_catalogue::<Screen>()?;
     for (key, screen) in screens.iter() {
         for (name, image) in &screen.images {
-            diagnostics.preload("menu image", cancelled, || {
+            snapshot.preload("menu image", |snapshot| {
                 snapshot
                     .read(&image.image, ASSET_LIMIT)
                     // The declared atlas uses logical coordinates. A replacement
                     // texture may have a different physical resolution.
-                    .and_then(|bytes| resonance_asset_writer::texture::dimensions(&bytes))
+                    .and_then(|bytes| resonance_formats::texture::dimensions(&bytes))
                     .with_context(|| format!("{key} image {name:?} refers to {}", image.image))
             })?;
         }
@@ -148,97 +132,75 @@ pub fn capture_images(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library::{Library, init_mod, tests::Fixture};
+    use crate::diagnostics::Diagnostics;
+    use crate::library::{Library, tests::Fixture};
     use serde_json::json;
 
     fn french<const N: usize>(fixture: &Fixture, layers: [&str; N]) -> Result<Library> {
-        let root = fixture.0.path();
-        let mods = layers.map(|name| root.join(name));
-        for layer in &mods {
-            init_mod(layer)?;
-        }
-        Library::open_paths_with_languages(&root.join("base"), &mods, "french", "english")
+        fixture.localized(&fixture.packages(layers)?, "french", "english")
     }
 
-    #[test]
-    fn layers_add_translate_and_patch_entries_by_parent_key() -> Result<()> {
-        let fixture = Fixture::new();
-        let main = Key::new("menus/main")?;
-        let child = Key::new("menus/example/help")?;
-        let old = fixture.open(&[])?;
-        assert!(old.catalogue::<Screen>()?.is_empty());
-        capture_images(&mut old.snapshot(), &Diagnostics::new(true), &|| false)?;
+    crate::scenarios! {
+        setup { let fixture = Fixture::new(); }
 
-        fixture.publish(
-            "help",
-            "menus.collection.jsonc",
-            json!({(child.entry_path()): {
+        layers_add_translate_and_patch_entries_by_parent_key {
+            let main = Key::new("menus/main")?;
+            let child = Key::new("menus/example/help")?;
+            let old = fixture.open(&[])?;
+            assert!(old.catalogue::<Screen>()?.is_empty());
+            capture_images(&mut old.prepare(Diagnostics::new(true), &|| false))?;
+
+            let help = json!({(child.entry_path()): {
                 "module": "example::help",
                 "entries": {"menus/main": {"order": 10, "label": "Help"}}
-            }}),
-        );
-        // A later layer can supply the parent, but a missing parent is an error.
-        assert!(fixture.open(&["help"]).is_err());
-        fixture.publish("root", &main.entry_path(), json!({"module":"menu::main"}));
-        fixture.write(
-            "edit/menus/example/help/screen.patch.sym",
-            br#"script assets; use assets::MenuScreen;
-            pub fn patch(original: MenuScreen) -> MenuScreen {
-                let mut screen = original;
-                screen.entries["menus/main"].order = 25;
-                screen.entries["menus/main"].pick_character = true;
-                return screen;
-            }"#,
-        );
-        fixture.publish(
-            "edit",
-            "localization/french/menus/example/help/screen.jsonc",
-            json!({"/entries/menus~1main/label":"Aide"}),
-        );
-        let library = french(&fixture, ["help", "root", "edit"])?;
-        let screens = library.catalogue::<Screen>()?;
-        let entry = &screens.get(&child)?.entries[&main];
-        assert_eq!((entry.order, entry.label.as_str()), (25, "Aide"));
-        assert!(entry.pick_character);
-        assert_eq!(
-            library
-                .asset_reference("game::ui::Screen", child.as_str())?
-                .family,
-            Screen::FAMILY
-        );
-        Ok(())
-    }
+            }});
+            // A later layer can supply the parent, but a missing parent is an error.
+            assert!(fixture.admit("help", "menus.collection.jsonc", help).is_err());
+            crate::check::install! { fixture;
+                "root" { main.entry_path() => json {"module":"menu::main"}; }
+                "edit" {
+                    "menus/example/help/screen.patch.sym" => change("MenuScreen", r#"
+                        value.entries["menus/main"].order = 25;
+                        value.entries["menus/main"].pick_character = true;
+                    "#);
+                    "localization/french/menus/example/help/screen.jsonc" =>
+                        json {"/entries/menus~1main/label":"Aide"};
+                }
+            }
+            let library = french(&fixture, ["help", "root", "edit"])?;
+            let screens = library.catalogue::<Screen>()?;
+            let entry = &screens.get(&child)?.entries[&main];
+        } => [
+            (entry.order, entry.label.as_str()) => (25, "Aide"),
+            entry.pick_character,
+            library.asset_reference("game::ui::Screen", child.as_str())?.family => Screen::FAMILY,
+        ];
 
-    #[test]
-    fn image_capture_respects_selection_diagnostics_and_cancellation() -> Result<()> {
-        let fixture = Fixture::new();
-        fixture.publish(
-            "help",
-            "menus/help/screen.jsonc",
-            json!({
+        image_capture_respects_selection_diagnostics_and_cancellation {
+            let help = json!({
                 "module": "example::help",
                 "images": {"book":{"image":"ui/book.ktx2","rect":[4,8,4,8],"size":[8,16]}}
-            }),
-        );
-        let strict = Diagnostics::new(true);
-        let tolerant = Diagnostics::default();
-        let library = fixture.open(&["help"])?;
-        assert!(capture_images(&mut library.snapshot(), &strict, &|| false).is_err());
-        capture_images(&mut library.snapshot(), &tolerant, &|| false)?;
-        assert!(tolerant.has_errors());
-        fixture.write("help/ui/book.ktx2", b"invalid image");
-        let invalid = fixture.open(&["help"])?;
-        assert!(capture_images(&mut invalid.snapshot(), &strict, &|| false).is_err());
+            });
+            let library = fixture.admit("help","menus/help/screen.jsonc",help)?;
+            let strict = Diagnostics::new(true);
+            let tolerant = Diagnostics::default();
+            assert!(capture_images(&mut library.prepare(strict.clone(), &|| false)).is_err());
+            capture_images(&mut library.prepare(tolerant.clone(), &|| false))?;
+            assert!(tolerant.has_errors());
+            fixture.write("help/ui/book.ktx2", b"invalid image");
+            let invalid = fixture.open(&["help"])?;
+            assert!(capture_images(&mut invalid.prepare(strict.clone(), &|| false)).is_err());
 
-        let translated = resonance_asset_writer::ktx2::encode_levels(2, 4, &[&[255; 32]])?;
-        fixture.write("help/localization/french/ui/book.ktx2", &translated);
-        let library = french(&fixture, ["help"])?;
-        let mut snapshot = library.snapshot();
-        assert!(capture_images(&mut snapshot, &tolerant, &|| true).is_err());
-        capture_images(&mut snapshot, &strict, &|| false)?;
-        assert!(snapshot.contains_key("ui/book.ktx2"));
-        assert_eq!(&*snapshot.read("ui/book.ktx2", ASSET_LIMIT)?, translated);
-        Ok(())
+            let translated = resonance_formats::ktx2::encode_levels(2, 4, &[&[255; 32]])?;
+            fixture.write("help/localization/french/ui/book.ktx2", &translated);
+            let library = french(&fixture, ["help"])?;
+            assert!(capture_images(&mut library.prepare(tolerant, &|| true)).is_err());
+            let mut snapshot = library.prepare(strict, &|| false);
+            capture_images(&mut snapshot)?;
+        } => [
+            snapshot.contains_key("ui/book.ktx2"),
+            &*snapshot.read("ui/book.ktx2", ASSET_LIMIT)? => translated,
+        ];
     }
 
     #[test]

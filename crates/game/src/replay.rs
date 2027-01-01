@@ -1,5 +1,6 @@
 //! Development input fixtures expressed in native title updates.
 use crate::MenuInput;
+use resonance_content::Required;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,36 +27,31 @@ pub enum Button {
 
 impl TitleReplay {
     pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.version == 1 && self.inputs.len() <= 10000,
-            "unsupported title replay"
-        );
+        (self.version == 1 && self.inputs.len() <= 10000).require("unsupported title replay")?;
         for span in &self.inputs {
-            anyhow::ensure!(
-                span.tick > 0
-                    && span.duration > 0
-                    && !span.buttons.is_empty()
-                    && span
-                        .tick
-                        .checked_add(span.duration)
-                        .is_some_and(|end| end <= 1_000_000),
-                "invalid input span"
-            );
+            (span.tick > 0
+                && span.duration > 0
+                && !span.buttons.is_empty()
+                && span
+                    .tick
+                    .checked_add(span.duration)
+                    .is_some_and(|end| end <= 1_000_000))
+            .require("invalid input span")?;
         }
         Ok(())
     }
 
     pub fn held(&self, tick: u32) -> MenuInput {
         let mut held = MenuInput::default();
-        for span in &self.inputs {
-            if tick >= span.tick && tick - span.tick < span.duration {
-                for button in &span.buttons {
-                    match button {
-                        Button::Up => held.up = true,
-                        Button::Down => held.down = true,
-                        Button::Accept => held.accept = true,
-                    }
-                }
+        let active = self
+            .inputs
+            .iter()
+            .filter(|s| tick >= s.tick && tick - s.tick < s.duration);
+        for button in active.flat_map(|span| &span.buttons) {
+            match button {
+                Button::Up => held.up = true,
+                Button::Down => held.down = true,
+                Button::Accept => held.accept = true,
             }
         }
         held.reveal = held.up || held.down || held.accept;

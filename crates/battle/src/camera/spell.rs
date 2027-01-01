@@ -1,6 +1,5 @@
 //! An actor close-up eases out of and back into ordinary battle framing.
-use super::{BASE_PITCH, CameraPose, approach_position, sub};
-use crate::distance;
+use super::{BASE_PITCH, CameraPose, approach_eye, approach_position, level_eye, sub};
 
 const CAST_RADIUS: f32 = 1900.;
 const FOCUS_HEIGHT_OFFSET: f32 = 4800.;
@@ -8,9 +7,6 @@ const FOCUS_HEIGHT_SCALE: f32 = 72.;
 const FOCUS_SPEED: f32 = 6.;
 const FOCUS_RESPONSE: f32 = 0.1;
 const MAXIMUM_FOCUS_SPEED: f32 = 180.;
-const EYE_HEIGHT: f32 = 120.;
-const EYE_SPEED: f32 = 12.;
-const EYE_RESPONSE: f32 = 0.2;
 const ZOOM_SPEED: f32 = 15.;
 const ZOOM_RESPONSE: f32 = 0.15;
 
@@ -62,7 +58,7 @@ impl Shot {
     pub(super) fn return_to(&mut self, ordinary: CameraPose) -> Option<CameraPose> {
         let direction = sub(ordinary.eye, ordinary.focus);
         let radius = direction[0].hypot(direction[2]);
-        let slope = (direction[1] - EYE_HEIGHT) / radius;
+        let slope = (direction[1] - (super::EYE_HEIGHT - super::FOCUS_HEIGHT)) / radius;
         self.step(
             ordinary.focus,
             radius,
@@ -82,14 +78,8 @@ impl Shot {
         let speed =
             (FOCUS_SPEED + FOCUS_RESPONSE * delta[0].hypot(delta[2])).min(MAXIMUM_FOCUS_SPEED);
         approach_position(&mut self.focus, focus, speed);
-        let (sin, cos) = bearing.sin_cos();
-        let eye = [
-            self.focus[0] + self.zoom * cos,
-            self.focus[1] + EYE_HEIGHT + self.zoom * slope,
-            self.focus[2] + self.zoom * sin,
-        ];
-        let speed = EYE_SPEED + EYE_RESPONSE * distance::length(sub(eye, self.eye));
-        let placed = approach_position(&mut self.eye, eye, speed);
+        let eye = level_eye(self.focus, self.zoom, bearing, slope);
+        let placed = approach_eye(&mut self.eye, eye);
         // Eye and focus use this update's zoom; the next update sees its new value.
         let delta = radius - self.zoom;
         let speed = ZOOM_SPEED + ZOOM_RESPONSE * delta.abs();

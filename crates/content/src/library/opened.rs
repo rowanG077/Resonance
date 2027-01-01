@@ -1,6 +1,7 @@
 //! Keep validation and reading on the same file handle. In particular, Windows
 //! canonicalize opens a handle itself; do not call it before opening for data.
 use super::*;
+use crate::Required;
 
 pub(super) enum Opened {
     File {
@@ -29,11 +30,8 @@ impl Opened {
             Ok(file) => file,
             #[cfg(windows)]
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                ensure!(
-                    !fs::symlink_metadata(&path).is_ok(),
-                    "dangling content link: {}",
-                    path.display()
-                );
+                (!fs::symlink_metadata(&path).is_ok())
+                    .require_with(|| format!("dangling content link: {}", path.display()))?;
                 return Ok(None);
             }
             Err(error) => return Err(error).with_context(|| path.display().to_string()),
@@ -41,17 +39,12 @@ impl Opened {
         super::source::reject_links(&path)?;
         #[cfg(windows)]
         let path = final_path(&file).with_context(|| format!("resolve open content {logical}"))?;
-        ensure!(
-            path.starts_with(root),
-            "content path escapes layer {}: {logical}",
-            label
-        );
+        path.starts_with(root)
+            .require_with(|| format!("content path escapes layer {}: {logical}", label))?;
         let metadata = file.metadata()?;
-        ensure!(
-            metadata.is_file(),
-            "content resource is not a file in {}: {logical}",
-            label
-        );
+        metadata
+            .is_file()
+            .require_with(|| format!("content resource is not a file in {}: {logical}", label))?;
         Ok(Some(Self::File {
             file,
             path,
@@ -62,10 +55,8 @@ impl Opened {
     pub(super) fn read(self, limit: usize) -> Result<Arc<[u8]>> {
         match self {
             Self::Bytes(bytes) => {
-                ensure!(
-                    bytes.len() <= limit,
-                    "content resource exceeds {limit} bytes"
-                );
+                (bytes.len() <= limit)
+                    .require_with(|| format!("content resource exceeds {limit} bytes"))?;
                 Ok(bytes)
             }
             Self::File {
@@ -78,19 +69,15 @@ impl Opened {
     }
 
     pub(super) fn read_bounded(reader: impl Read, length: u64, limit: usize) -> Result<Arc<[u8]>> {
-        ensure!(
-            length <= limit as u64,
-            "content resource exceeds {limit} bytes"
-        );
+        (length <= limit as u64)
+            .require_with(|| format!("content resource exceeds {limit} bytes"))?;
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(length as usize)?;
         reader
             .take((limit as u64).saturating_add(1))
             .read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() <= limit,
-            "content resource grew beyond {limit} bytes"
-        );
+        (bytes.len() <= limit)
+            .require_with(|| format!("content resource grew beyond {limit} bytes"))?;
         Ok(bytes.into())
     }
 

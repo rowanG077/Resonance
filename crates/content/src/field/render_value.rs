@@ -59,18 +59,17 @@ mod tests {
             (json!({"setting":7,"offset":1}), i32::MIN),
         ] {
             let value: RenderValue = serde_json::from_value(source.clone()).unwrap();
-            assert_eq!(
-                value.resolve(&std::collections::BTreeMap::from([(7, i32::MAX)])),
-                expected
+            crate::observe!("render value resolution";
+                value.resolve(&std::collections::BTreeMap::from([(7, i32::MAX)])) => expected;
+                serde_json::to_value(value).unwrap() => source;
             );
-            assert_eq!(serde_json::to_value(value).unwrap(), source);
         }
         for invalid in [
             json!({"Fixed":42}),
             json!({"Setting":7}),
             json!({"setting":7,"offest":1}),
         ] {
-            assert!(serde_json::from_value::<RenderValue>(invalid).is_err());
+            crate::check::unreadable::<RenderValue>(&invalid);
         }
     }
 }

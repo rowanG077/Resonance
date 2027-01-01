@@ -92,23 +92,23 @@ def main():
     bindings = snapshot.mapping("bindings/voices.jsonc")
     available = {}
     silent = {}
-    for group in spec["speech"]:
-        for key in group["ids"]:
-            sound = snapshot.json(f"{key}/sound.jsonc")
-            if sound["kind"] != "voice":
-                raise ValueError("recorded voice selection requires a Voice resource")
-            source = sound["source"]
-            selected = snapshot.media(source) if isinstance(source, str) else source
-            for original, target in bindings.items():
-                if target != key:
-                    continue
-                voice = int(original)
-                if "silence" in selected:
-                    silent[voice] = selected["silence"]
-                    continue
-                if voice in available:
-                    raise ValueError(f"duplicate recorded voice selection: {voice}")
-                available[voice] = source, group.get("sample_rate") or sound.get("sample_rate")
+    rates = spec.get("speech_rates", {})
+    for key in [*spec.get("speech", []), *rates]:
+        sound = snapshot.json(f"{key}/sound.jsonc")
+        if sound["kind"] != "voice":
+            raise ValueError("recorded voice selection requires a Voice resource")
+        source = sound["source"]
+        selected = snapshot.media(source) if isinstance(source, str) else source
+        for original, target in bindings.items():
+            if target != key:
+                continue
+            voice = int(original)
+            if "silence" in selected:
+                silent[voice] = selected["silence"]
+                continue
+            if voice in available:
+                raise ValueError(f"duplicate recorded voice selection: {voice}")
+            available[voice] = source, rates.get(key, sound.get("sample_rate"))
     templates = {}
     for voice in (available if args.all else args.voice):
         if voice in silent:

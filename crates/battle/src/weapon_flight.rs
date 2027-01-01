@@ -1,9 +1,11 @@
 //! Each thrown weapon travels out, returns to its owner, and hits each target once.
-use crate::WeaponSlot;
-use crate::{ActionId, ActorId, HitRule};
-use anyhow::{Result, ensure};
+use crate::HitRule;
+use crate::prelude::*;
+use crate::{
+    WeaponSlot,
+    action::{finite, positive},
+};
 use glam::Vec3;
-use std::{collections::BTreeSet, sync::Arc};
 
 #[derive(Debug, Clone)]
 pub struct WeaponFlightDefinition {
@@ -21,68 +23,47 @@ pub struct WeaponFlightDefinition {
 
 impl WeaponFlightDefinition {
     pub(crate) fn validate(&self) -> Result<()> {
-        self.hit.reaction.validate()?;
-        ensure!(
-            self.slot.is_primary()
-                && self.origin.iter().all(|value| value.is_finite())
-                && self.speed.is_finite()
-                && self.speed > 0.
-                && self.return_speed.is_finite()
-                && self.return_speed > 0.
-                && self.direction_y.is_finite()
-                && self.radius.is_finite()
-                && self.radius > 0.,
-            "invalid detached weapon flight"
-        );
-        Ok(())
+        self.hit.recoil.validate()?;
+        (self.slot.is_primary()
+            && finite(self.origin)
+            && positive(self.speed)
+            && positive(self.return_speed)
+            && self.direction_y.is_finite()
+            && positive(self.radius))
+        .require("invalid detached weapon flight")
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct Flight {
-    pub definition: Arc<WeaponFlightDefinition>,
-    pub action: ActionId,
-    pub position: [f32; 3],
-    pub attack_power: u16,
-    pub direction: [f32; 3],
-    pub(crate) shown: Option<WeaponFlightFrame>,
-    fallback_hand: [f32; 3],
-    age: u32,
-    speed: f32,
-    unspent_return_distance: f64,
-    pub caught: bool,
-    struck: BTreeSet<ActorId>,
+state_record! {
+    #[derive(Clone)]
+    pub(crate) struct Flight {
+        fn new(
+            definition: Arc<WeaponFlightDefinition>,
+            action: ActionId,
+            actor: &crate::Actor,
+        ) -> Self {
+            let [x, _, z] = actor.facing_direction;
+            let fallback_hand = actor.local_point(definition.origin);
+        }
+
+        pub action: ActionId = action,
+        pub position: [f32; 3] = fallback_hand,
+        pub attack_power: u16 = actor.attack_power,
+        pub direction: [f32; 3] = crate::distance::normalize([x, definition.direction_y, z]),
+        pub(crate) shown: Option<WeaponFlightFrame>,
+        fallback_hand: [f32; 3] = fallback_hand,
+        age: u32,
+        speed: f32 = definition.speed,
+        unspent_return_distance: f64,
+        pub caught: bool,
+        struck: crate::ActorSet,
+        pub definition: Arc<WeaponFlightDefinition> = definition,
+    }
 }
 
 impl Flight {
-    fn new(
-        definition: Arc<WeaponFlightDefinition>,
-        action: ActionId,
-        actor: &crate::Actor,
-    ) -> Self {
-        let [x, _, z] = actor.facing_direction;
-        let fallback_hand = actor.local_point(definition.origin);
-        Self {
-            direction: crate::distance::normalize([x, definition.direction_y, z]),
-            shown: None,
-            age: 0,
-            speed: definition.speed,
-            unspent_return_distance: 0.,
-            position: fallback_hand,
-            fallback_hand,
-            definition,
-            action,
-            attack_power: actor.attack_power,
-            caught: false,
-            struck: BTreeSet::new(),
-        }
-    }
-
     fn step(&mut self, anchor: [f32; 3]) -> Result<()> {
-        ensure!(
-            anchor.iter().all(|value| value.is_finite()),
-            "invalid weapon return point"
-        );
+        finite(anchor).require("invalid weapon return point")?;
         // A small horizontal offset keeps the return turn defined even when the
         // hand lies directly behind the outbound flight.
         let mut reachable_hand = Vec3::from_array(anchor);
@@ -136,11 +117,7 @@ impl Flight {
         next.y = next.y.max(5.1);
         self.position = next.to_array();
         self.caught = returning && next.distance(target) <= self.speed;
-        ensure!(
-            self.position.iter().all(|value| value.is_finite()),
-            "detached weapon transform overflow"
-        );
-        Ok(())
+        finite(self.position).require("detached weapon transform overflow")
     }
 
     // At this scale a curved step can round away on one world axis indefinitely.
@@ -163,7 +140,7 @@ impl Flight {
     }
 
     pub fn can_hit(&self, target: ActorId) -> bool {
-        !self.struck.contains(&target)
+        !self.struck.contains(target)
     }
     pub fn hit(&mut self, target: ActorId) {
         self.struck.insert(target);
@@ -176,8 +153,7 @@ impl crate::Battle {
             // Release already sampled its origin. Returning without an attachment
             // uses the same pre-movement placement as a modeled hand.
             if flight.age > 0 && flight.age >= flight.definition.outbound_ticks {
-                flight.fallback_hand =
-                    self.actors[owner.index()].local_point(flight.definition.origin);
+                flight.fallback_hand = self.actors[owner].local_point(flight.definition.origin);
             }
         }
     }
@@ -205,7 +181,7 @@ impl crate::Battle {
         {
             return;
         }
-        let actor = &self.actors[owner.index()];
+        let actor = &self.actors[owner];
         let flight = Flight::new(definition, action, actor);
         self.weapon_flights.insert(key, flight);
     }
@@ -214,53 +190,44 @@ impl crate::Battle {
         &mut self,
         owner: ActorId,
         placement: Option<resonance_content::animation::Matrix>,
-        contacts: &mut crate::contact::Contacts,
-        cues: &mut Vec<crate::Cue>,
     ) -> Result<()> {
         for slot in WeaponSlot::PRIMARY {
             let key = (owner, slot);
-            if self
-                .weapon_flights
-                .get(&key)
-                .is_some_and(|flight| flight.caught)
-            {
+            let Some(flight) = self.weapon_flights.get_mut(&key) else {
+                continue;
+            };
+            if flight.caught {
                 self.weapon_flights.remove(&key);
-            }
-            if !self.weapon_flights.contains_key(&key) {
                 continue;
             }
-            let result = (|| {
-                let flight = self.weapon_flights.get_mut(&key).unwrap();
-                // Drawing can still consume the outstanding step on the first frozen update.
-                flight.shown = (flight.age > 0).then_some(WeaponFlightFrame {
-                    owner,
-                    slot,
-                    position: flight.position,
-                    direction: flight.direction,
-                });
-                if self.hourglass_actors.contains(owner) {
-                    return Ok(());
-                }
-                let hand = self
-                    .models
-                    .as_ref()
-                    .and_then(|models| models.weapon_hand(owner, slot, placement))
-                    .unwrap_or(flight.fallback_hand);
-                flight.step(hand)?;
+            // Drawing can still consume the outstanding step on the first frozen update.
+            flight.shown = (flight.age > 0).then_some(WeaponFlightFrame {
+                owner,
+                slot,
+                position: flight.position,
+                direction: flight.direction,
+            });
+            if self.hourglass_actors.contains(owner) {
+                continue;
+            }
+            let hand = self
+                .models
+                .weapon_hand(owner, slot, placement)
+                .unwrap_or(flight.fallback_hand);
+            let result = flight.step(hand).and_then(|()| {
                 // Keep sampling through the catch and the following hand motion.
-                cues.push(crate::Cue::WeaponTrail {
+                self.cues.push(crate::Cue::WeaponTrail {
                     actor: owner,
                     slot,
                     duration: crate::WeaponTrailDuration::RefreshAfterCountdown(30),
                 });
-                contacts.weapon(owner, flight)
-            })();
+                self.action_pass.submit_weapon(owner, flight)
+            });
             if let Err(error) = result {
-                self.diagnostics.report(
+                self.simulation_fault(
                     &format!("battle actor {} weapon {slot:?}", owner.index()),
                     error,
                 )?;
-                self.diagnostic = true;
                 self.retire_weapon_flight(owner, slot);
             }
         }

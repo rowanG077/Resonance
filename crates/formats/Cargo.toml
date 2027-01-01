@@ -9,3 +9,28 @@ anyhow.workspace = true
 semver = { version = "1", features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
+tempfile = { version = "3.27", optional = true }
+flacenc = { version = "0.5.1", default-features = false, optional = true }
+thiserror = { workspace = true, optional = true }
+ktx2 = { version = "=0.5.0", optional = true }
+structured-zstd = { version = "=0.2.6", default-features = false, features = ["kernel-scalar"], optional = true }
+image = { workspace = true, optional = true }
+ruzstd = { version = "=0.9.1", optional = true }
+bcdec_rs = { version = "=0.2.1", optional = true }
+texture-compressor = { git = "https://github.com/rowanG077/texture-compressor", rev = "c4ae055c45a9460ce2433669cd1ac0e76fb4487d", optional = true }
+sha2 = { workspace = true, optional = true }
+
+[features]
+saves = ["dep:tempfile"]
+media = ["dep:thiserror", "dep:ktx2", "dep:structured-zstd", "dep:image", "dep:ruzstd", "dep:bcdec_rs", "dep:sha2"]
+# Only the importer compresses textures. Export can materialize silent audio on its own.
+encode = ["media", "dep:texture-compressor", "flac-encode"]
+flac-encode = ["dep:flacenc"]
+
+[[example]]
+name = "rgba_to_ktx2"
+required-features = ["media"]
+
+[dev-dependencies]
+resonance-formats = { path = ".", features = ["encode", "saves"] }
+tempfile = "3"

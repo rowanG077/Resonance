@@ -225,8 +225,8 @@ one to the current value of render setting 7. Slots run from 0 to 7.
 
 Read `fields/ossa-trail-0349/actors.jsonc` with `--check-mods`. Save the
 JSON at the same path in your mod. Change the save-point model
-in both `models` and `native_models`. Keep selector `536870912` in the
-latter. It selects the notices even if your model omits `native_resource`.
+in `models` and keep `"selector": 536870912` on that entry. It selects
+the notices even if your model omits `native_resource`.
 The glow belongs to the circle actor, so other actors can reuse the model
 with ordinary lighting and culling.
 

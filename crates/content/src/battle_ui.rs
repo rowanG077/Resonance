@@ -1,15 +1,13 @@
 //! Battle artwork and fixed 640×480 layouts, without presentation state.
 use crate::font::{BitmapFont, UiTexture};
-use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
+use crate::prelude::*;
 mod captions;
 pub use captions::Captions;
 pub mod document;
 mod regions;
 pub use regions::HudRegions;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, symphonia_script::TryMap)]
 pub struct Art<Font = BitmapFont> {
     /// Atlas sampling is linear with clamped edges.
     pub font: Font,
@@ -18,41 +16,33 @@ pub struct Art<Font = BitmapFont> {
     /// Character IDs 1–9; four vertically stacked 64×64 expressions each.
     /// Portrait sampling is linear with repeated edges.
     /// Decoded separately so one bad optional portrait cannot hide the others.
-    #[serde(default, with = "crate::ui_art::portraits")]
+    #[serde(default)]
     pub portraits: [Option<UiTexture>; 9],
     pub meters: MeterColors,
     pub damage: DamageNumbers,
     /// HP and TP recovery gradients, ordered top and bottom.
-    #[serde(with = "crate::ui_art::vitals")]
     pub recovery_colors: [[[u8; 4]; 2]; 2],
     /// Experience, other statistics, and notice headings; top and bottom colors.
-    #[serde(with = "crate::ui_art::results")]
     pub result_colors: [[[u8; 4]; 2]; 3],
     /// Shared target frame followed by one pointer palette per controller.
-    #[serde(with = "crate::ui_art::targets")]
     pub targets: [HudImage; 5],
     pub stun: HudImage,
     pub notices: NoticeArt,
     pub combo: ComboArt,
-    #[serde(with = "crate::ui_art::vertical")]
     pub stat_colors: [[u8; 4]; 2],
     /// Two opposed blue/gold feedback strips; TL, TR, BL, BR corners.
-    #[serde(with = "crate::ui_art::lines")]
     pub stat_backdrops: [[[u8; 4]; 4]; 2],
     /// Attack, defense, up arrow, magic attack, physical/magical barriers,
     /// accuracy/curse, reduced item effect, Holy Song, down arrow.
-    #[serde(with = "crate::ui_art::status")]
     pub stat_icons: [HudImage; 10],
     /// Source bank roles retained in the art document; runtime prompts use the shared input atlas.
-    #[serde(with = "crate::ui_art::unison")]
     pub unison_buttons: [UiTexture; 2],
     pub commands: CommandArt,
     pub feedback: FeedbackArt,
 }
 
 /// A palette-colored region placed on a shared HUD sheet.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct HudImage {
     #[serde(flatten)]
     pub texture: UiTexture,
@@ -60,36 +50,28 @@ pub struct HudImage {
 }
 
 /// Timers, enemy inspection, and battle gauges use the shared battle atlas.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct FeedbackArt {
     pub item_label: String,
     pub item_bar: [[u8; 4]; 4],
     pub item_text: [[u8; 4]; 2],
-    #[serde(with = "crate::ui_art::vitals")]
     pub scan_vitals: [[[u8; 4]; 2]; 2],
     /// Neutral and eight elements, followed by weakness/resistance headings.
-    #[serde(with = "crate::ui_art::scan")]
     pub scan_icons: [HudImage; 10],
     pub unison_frame: HudImage,
     pub unison_ready: String,
     pub unison_text: [[u8; 4]; 2],
     /// Frame, needle, and fill.
-    #[serde(with = "crate::ui_art::escape")]
     pub escape: [HudImage; 3],
-    #[serde(with = "crate::ui_art::sides")]
     pub escape_positions: [[u16; 2]; 2],
 }
 
 /// Command sprites share one atlas so overlapping emblems use an ordinary sprite batch.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct CommandArt {
     pub texture: UiTexture,
     /// Tech, Unison, Strategy, Equipment, Item, Escape; Unison ends with three sparkle frames.
-    #[serde(with = "crate::ui_art::commands")]
     pub icons: [Vec<[u16; 4]>; 6],
-    #[serde(with = "crate::ui_art::characters")]
     pub faces: [[u16; 4]; 9],
     pub background: [u16; 4],
     pub shadow: [u16; 4],
@@ -97,7 +79,6 @@ pub struct CommandArt {
     pub plate: [u16; 4],
     pub cursor: [u16; 4],
     pub cursor_shadow: [u16; 4],
-    #[serde(with = "crate::ui_art::commands")]
     pub names: [String; 6],
     pub cancel_escape: String,
     pub player_format: String,
@@ -105,16 +86,13 @@ pub struct CommandArt {
     pub text_color: [u8; 4],
     pub shadow_color: [u8; 4],
     pub pending_item_color: [u8; 4],
-    #[serde(with = "crate::ui_art::selectors")]
     pub selector_labels: [String; 2],
-    #[serde(with = "crate::ui_art::selectors")]
     pub selector_colors: [[[u8; 4]; 2]; 2],
     pub selector_plate_colors: [[u8; 4]; 4],
     pub motion: CommandMotion,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct CommandMotion {
     pub selected_shade: [f32; 2],
     pub bob: f32,
@@ -133,32 +111,28 @@ impl CommandArt {
     fn validate(&self) -> Result<()> {
         self.texture.validate()?;
         let motion = &self.motion;
-        ensure!(
-            motion
-                .selected_shade
-                .into_iter()
-                .chain([
-                    motion.bob,
-                    motion.tilt,
-                    motion.small_bob,
-                    motion.strategy_rotation,
-                    motion.lift,
-                    motion.label_bob,
-                    motion.item_sway,
-                    motion.escape_rotation,
-                    motion.cursor_bob,
-                    motion.selector_bob,
-                ])
-                .all(f32::is_finite),
-            "invalid battle command motion"
-        );
-        ensure!(
-            self.names.iter().all(|name| !name.is_empty())
-                && self.player_format.matches("%d").count() == 1,
-            "invalid battle command labels"
-        );
+        motion
+            .selected_shade
+            .into_iter()
+            .chain([
+                motion.bob,
+                motion.tilt,
+                motion.small_bob,
+                motion.strategy_rotation,
+                motion.lift,
+                motion.label_bob,
+                motion.item_sway,
+                motion.escape_rotation,
+                motion.cursor_bob,
+                motion.selector_bob,
+            ])
+            .all(f32::is_finite)
+            .require("invalid battle command motion")?;
+        (self.names.iter().all(|name| !name.is_empty())
+            && self.player_format.matches("%d").count() == 1)
+            .require("invalid battle command labels")?;
         for (icons, count) in self.icons.iter().zip([3, 5, 4, 2, 3, 1]) {
-            ensure!(icons.len() == count, "incomplete battle command emblem");
+            (icons.len() == count).require("incomplete battle command emblem")?;
         }
         for &[x, y, width, height] in self.icons.iter().flatten().chain(&self.faces).chain([
             &self.background,
@@ -168,60 +142,48 @@ impl CommandArt {
             &self.cursor,
             &self.cursor_shadow,
         ]) {
-            ensure!(
-                width > 0
-                    && height > 0
-                    && u32::from(x) + u32::from(width) <= self.texture.width
-                    && u32::from(y) + u32::from(height) <= self.texture.height,
-                "battle command sprite exceeds its atlas"
-            );
+            (width > 0
+                && height > 0
+                && u32::from(x) + u32::from(width) <= self.texture.width
+                && u32::from(y) + u32::from(height) <= self.texture.height)
+                .require("battle command sprite exceeds its atlas")?;
         }
         Ok(())
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct NoticeArt {
     pub frame: HudImage,
     pub fill: HudImage,
     /// Martial arte, spell, item, and outcome emblems.
-    #[serde(with = "crate::ui_art::notices")]
     pub icons: [HudImage; 4],
-    #[serde(with = "crate::ui_art::notices")]
     pub icon_origins: [[u16; 2]; 4],
     pub defeated: String,
     pub escaped: String,
-    #[serde(with = "crate::ui_art::characters")]
     pub faces: [HudImage; 9],
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct ComboArt {
-    #[serde(with = "crate::ui_art::damage_targets")]
     pub anchors: [u16; 2],
-    #[serde(with = "crate::ui_art::vertical")]
     pub number_colors: [[u8; 4]; 2],
-    #[serde(with = "crate::ui_art::damage_targets")]
     pub bar_colors: [[[u8; 4]; 4]; 2],
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct DamageNumbers {
     /// Party and enemy damage gradients, ordered top and bottom.
-    #[serde(with = "crate::ui_art::damage_targets")]
     pub colors: [[[u8; 4]; 2]; 2],
     /// Ordinary, guarded, and critical/weakness glyph dimensions.
-    #[serde(with = "crate::ui_art::damage_sizes")]
     pub sizes: [[u16; 2]; 3],
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct MeterColors {
     /// HP, TP; each gradient is ordered top-left, top-right, bottom-left, bottom-right.
-    #[serde(with = "crate::ui_art::vitals")]
     pub bars: [[[u8; 4]; 4]; 2],
     /// HP, TP; top and bottom text colors.
-    #[serde(with = "crate::ui_art::vitals")]
     pub numbers: [[[u8; 4]; 2]; 2],
     pub trail: [u8; 4],
     pub shadow: [u8; 4],
@@ -229,11 +191,7 @@ pub struct MeterColors {
 
 pub(crate) fn validate_portrait(image: &UiTexture) -> Result<()> {
     image.validate()?;
-    ensure!(
-        [image.width, image.height] == [64, 256],
-        "invalid battle portrait expressions"
-    );
-    Ok(())
+    ([image.width, image.height] == [64, 256]).require("invalid battle portrait expressions")
 }
 
 impl Art {
@@ -303,30 +261,26 @@ impl Art {
         self.commands.validate()?;
         self.font.validate_text(&self.feedback.item_label)?;
         self.font.validate_text(&self.feedback.unison_ready)?;
-        ensure!(
-            self.damage
-                .sizes
-                .iter()
-                .flatten()
-                .all(|&size| (1..=128).contains(&size)),
-            "invalid damage numeral dimensions"
-        );
+        self.damage
+            .sizes
+            .iter()
+            .flatten()
+            .all(|&size| (1..=128).contains(&size))
+            .require("invalid damage numeral dimensions")?;
         for (image, rect) in self.hud_images() {
             image.texture.validate()?;
             let [u, v, width, height] = rect.map(i32::from);
             let [dx, dy] = image.offset.map(i32::from);
             let (x, y) = (u + dx, v + dy);
-            ensure!(
-                [image.texture.width, image.texture.height] == [512, 512]
-                    && image.offset.iter().all(|v| v.unsigned_abs() < 512),
-                "invalid battle marker atlas"
-            );
-            ensure!(
-                x >= 0 && y >= 0 && x + width <= 512 && y + height <= 512,
-                "battle HUD rectangle {rect:?} with offset {:?} exceeds {}",
-                image.offset,
-                image.texture.path
-            );
+            ([image.texture.width, image.texture.height] == [512, 512]
+                && image.offset.iter().all(|v| v.unsigned_abs() < 512))
+            .require("invalid battle marker atlas")?;
+            (x >= 0 && y >= 0 && x + width <= 512 && y + height <= 512).require_with(|| {
+                format!(
+                    "battle HUD rectangle {rect:?} with offset {:?} exceeds {}",
+                    image.offset, image.texture.path
+                )
+            })?;
         }
         Ok(())
     }
@@ -334,25 +288,8 @@ impl Art {
 
 impl<Font> Art<Font> {
     pub fn with_font<Other>(self, font: Other) -> Art<Other> {
-        Art {
-            font,
-            captions: self.captions,
-            portraits: self.portraits,
-            meters: self.meters,
-            damage: self.damage,
-            recovery_colors: self.recovery_colors,
-            result_colors: self.result_colors,
-            targets: self.targets,
-            stun: self.stun,
-            notices: self.notices,
-            combo: self.combo,
-            stat_colors: self.stat_colors,
-            stat_backdrops: self.stat_backdrops,
-            stat_icons: self.stat_icons,
-            unison_buttons: self.unison_buttons,
-            commands: self.commands,
-            feedback: self.feedback,
-        }
+        self.try_map(|_| Ok::<_, std::convert::Infallible>(font))
+            .unwrap()
     }
 }
 
@@ -361,35 +298,13 @@ impl Art<String> {
         let mut source: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(bytes)?;
         let portraits = source.remove("portraits").unwrap_or_default();
         let mut art: Self = serde_json::from_value(source.into())?;
-        if let Some(values) = diagnostics
-            .attempt(
-                "battle portraits",
-                serde_json::from_value::<
-                    Option<std::collections::BTreeMap<String, serde_json::Value>>,
-                >(portraits)
-                .map_err(anyhow::Error::from),
-            )?
-            .flatten()
-        {
-            for (name, value) in values {
-                let Some((index, portrait)) = diagnostics.attempt(
-                    "battle portrait",
-                    (|| {
-                        let index = crate::ui_art::characters::NAMES
-                            .iter()
-                            .position(|role| *role == name)
-                            .ok_or_else(|| anyhow::anyhow!("unknown portrait character {name}"))?;
-                        let portrait: Option<UiTexture> = serde_json::from_value(value)?;
-                        if let Some(image) = &portrait {
-                            image.validate()?;
-                        }
-                        Ok((index, portrait))
-                    })(),
-                )?
-                else {
-                    continue;
-                };
-                art.portraits[index] = portrait;
+        let values: [serde_json::Value; 9] = diagnostics.section("battle portraits", portraits)?;
+        for (index, value) in values.into_iter().enumerate() {
+            if !value.is_null() {
+                let image = serde_json::from_value::<UiTexture>(value)
+                    .map_err(Into::into)
+                    .and_then(|image| image.validate().map(|()| image));
+                art.portraits[index] = diagnostics.attempt("battle portrait", image)?;
             }
         }
         Ok(art)

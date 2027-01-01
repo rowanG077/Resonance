@@ -2,7 +2,7 @@
 use bevy::{
     prelude::Resource,
     render::{
-        render_resource::{Buffer, BufferDescriptor, BufferUsages, ShaderType, encase},
+        render_resource::{Buffer, BufferDescriptor, BufferUsages, ShaderType},
         renderer::{RenderDevice, RenderQueue},
     },
 };
@@ -11,12 +11,14 @@ use std::{collections::BTreeMap, ops::Range, sync::Mutex};
 const CAPACITY: u32 = 65_536;
 
 #[derive(Default)]
-pub(super) struct Rows {
+pub(super) struct RecordBuffer<T> {
+    pub buffer: Option<Buffer>,
     next: u32,
     free: Vec<u32>,
+    pub pending: Mutex<BTreeMap<u32, T>>,
 }
-impl Rows {
-    pub fn allocate(&mut self) -> u32 {
+impl<T> RecordBuffer<T> {
+    pub fn reserve(&mut self) -> u32 {
         self.free.pop().unwrap_or_else(|| {
             assert!(self.next < CAPACITY, "material record capacity exhausted");
             let row = self.next;
@@ -25,36 +27,16 @@ impl Rows {
         })
     }
 
-    fn release(&mut self, row: u32) {
-        self.free.push(row);
-    }
-}
-
-pub(super) struct RecordBuffer<T> {
-    pub buffer: Option<Buffer>,
-    pub rows: Rows,
-    pub pending: Mutex<BTreeMap<u32, T>>,
-}
-impl<T> Default for RecordBuffer<T> {
-    fn default() -> Self {
-        Self {
-            buffer: None,
-            rows: Rows::default(),
-            pending: Mutex::default(),
-        }
-    }
-}
-impl<T> RecordBuffer<T> {
     pub fn allocate(&mut self, state: T) -> Option<u32> {
         self.buffer.as_ref()?;
-        let row = self.rows.allocate();
+        let row = self.reserve();
         self.pending.get_mut().unwrap().insert(row, state);
         Some(row)
     }
 
     pub fn release(&mut self, row: u32) {
         self.pending.get_mut().unwrap().remove(&row);
-        self.rows.release(row);
+        self.free.push(row);
     }
 }
 impl<T: ShaderType> RecordBuffer<T> {
@@ -62,6 +44,7 @@ impl<T: ShaderType> RecordBuffer<T> {
         if let Some(device) =
             device.filter(|d| d.limits().max_storage_buffers_per_shader_stage >= 8)
         {
+            assert_eq!(size_of::<T>(), T::min_size().get() as usize);
             self.buffer = Some(device.create_buffer(&BufferDescriptor {
                 label: Some(label),
                 size: T::min_size().get() * u64::from(CAPACITY),
@@ -72,22 +55,12 @@ impl<T: ShaderType> RecordBuffer<T> {
     }
 }
 
-#[derive(Resource)]
-pub(super) struct FrameWrites<T: Send + Sync + 'static> {
+#[derive(Default)]
+pub(super) struct FrameWrites<T> {
     buffer: Option<Buffer>,
-    pub records: BTreeMap<u32, T>,
-    pub bytes: Vec<u8>,
+    rows: Vec<T>,
     pub ranges: Vec<Range<usize>>,
-}
-impl<T: Send + Sync + 'static> Default for FrameWrites<T> {
-    fn default() -> Self {
-        Self {
-            buffer: None,
-            records: BTreeMap::new(),
-            bytes: Vec::new(),
-            ranges: Vec::new(),
-        }
-    }
+    updated: usize,
 }
 
 #[derive(Resource, Default)]
@@ -97,34 +70,33 @@ pub(crate) struct RecordStats {
     pub uploads: usize,
 }
 
-impl<T: Send + Sync + 'static> FrameWrites<T> {
-    /// Snapshot at extraction so later main-frame writes cannot affect this render.
-    pub fn extract(&mut self, source: &RecordBuffer<T>) {
-        self.buffer = source.buffer.clone();
-        let mut pending = source.pending.lock().unwrap();
-        std::mem::swap(&mut self.records, &mut *pending);
+impl<T: bytemuck::Pod + PartialEq> FrameWrites<T> {
+    /// Snapshot the changed rows at extraction. The render world owns only
+    /// the upload bytes and spans, so new main-world edits wait for next frame.
+    pub fn extract(&mut self, source: &RecordBuffer<T>, max_gap: usize) {
         assert!(
-            pending.is_empty(),
+            self.ranges.is_empty(),
             "previous material writes were not uploaded"
         );
-    }
-}
-
-impl<T: ShaderType + encase::internal::WriteInto + Send + Sync + 'static> FrameWrites<T> {
-    pub fn encode(&mut self, max_gap: usize) {
-        let stride = T::min_size().get() as usize;
-        self.ranges.clear();
-        if let Some((&last, _)) = self.records.last_key_value() {
-            self.bytes
-                .resize(self.bytes.len().max((last as usize + 1) * stride), 0);
+        self.buffer = source.buffer.clone();
+        let mut records = source.pending.lock().unwrap();
+        let stride = size_of::<T>();
+        let previous = self.rows.len();
+        self.updated = 0;
+        if let Some((&last, _)) = records.last_key_value() {
+            self.rows
+                .resize(previous.max(last as usize + 1), T::zeroed());
         }
-        // Preserve unchanged rows between updates so adjacent writes can share
-        // one upload. Each caller chooses how large a gap is worth copying.
-        for (&row, state) in &self.records {
-            let start = row as usize * stride;
-            encase::StorageBuffer::new(&mut self.bytes[start..start + stride])
-                .write(state)
-                .expect("material record encoding");
+        // Texture and pipeline changes often leave the shader inputs
+        // untouched. Unchanged rows still cover gaps between sparse writes.
+        for (&row, &state) in records.iter() {
+            let index = row as usize;
+            if index < previous && self.rows[index] == state {
+                continue;
+            }
+            self.rows[index] = state;
+            let start = index * stride;
+            self.updated += 1;
             if let Some(range) = self.ranges.last_mut()
                 && start - range.end <= max_gap
             {
@@ -133,33 +105,28 @@ impl<T: ShaderType + encase::internal::WriteInto + Send + Sync + 'static> FrameW
                 self.ranges.push(start..start + stride);
             }
         }
-        self.records.clear();
+        records.clear();
     }
 
     pub fn upload(
         &mut self,
         queue: &RenderQueue,
         uploads: &mut crate::renderer::Uploads,
-        max_gap: usize,
     ) -> RecordStats {
         let Some(buffer) = self.buffer.clone() else {
             return RecordStats::default();
         };
-        let updated = self.records.len();
-        self.encode(max_gap);
-        for range in &self.ranges {
-            uploads.write(
-                queue,
-                &buffer,
-                range.start as u64,
-                &self.bytes[range.clone()],
-            );
+        let mut stats = RecordStats {
+            updated: self.updated,
+            ..Default::default()
+        };
+        let bytes = bytemuck::cast_slice(&self.rows);
+        for range in self.ranges.drain(..) {
+            stats.bytes += range.len();
+            stats.uploads += 1;
+            uploads.write(queue, &buffer, range.start as u64, &bytes[range]);
         }
-        RecordStats {
-            updated,
-            bytes: self.ranges.iter().map(|range| range.len()).sum(),
-            uploads: self.ranges.len(),
-        }
+        stats
     }
 }
 
@@ -170,28 +137,41 @@ mod tests {
     #[test]
     fn coalesced_writes_preserve_unchanged_rows_and_bound_sparse_uploads() {
         for max_gap in [65_536, usize::MAX] {
-            let mut frame = FrameWrites::<u32>::default();
-            frame.records.extend([(0, 1), (1, 2), (2, 3), (20_000, 4)]);
-            frame.encode(max_gap);
+            let mut frame = FrameWrites::default();
+            let mut source = RecordBuffer::<u32>::default();
+            let mut update = |frame: &mut FrameWrites<u32>, rows: &[(u32, u32)]| {
+                source
+                    .pending
+                    .get_mut()
+                    .unwrap()
+                    .extend(rows.iter().copied());
+                frame.ranges.clear();
+                frame.extract(&source, max_gap);
+                assert!(source.pending.get_mut().unwrap().is_empty());
+            };
+            update(&mut frame, &[(0, 1), (1, 2), (2, 3), (20_000, 4)]);
             if max_gap == usize::MAX {
                 assert_eq!(frame.ranges.as_slice(), std::slice::from_ref(&(0..80_004)));
             } else {
                 assert_eq!(frame.ranges, [0..12, 80_000..80_004]);
             }
-            frame.records.extend([(0, 9), (2, 10)]);
-            frame.encode(max_gap);
+            update(&mut frame, &[(0, 9), (2, 10)]);
             assert_eq!(frame.ranges.as_slice(), std::slice::from_ref(&(0..12)));
             let expected: Vec<u8> = [9u32, 2, 10]
                 .into_iter()
                 .flat_map(u32::to_le_bytes)
                 .collect();
-            assert_eq!(frame.bytes[..12], expected);
-            assert!(frame.records.is_empty());
-            frame.records.insert(2, 11);
-            frame.encode(max_gap);
+            assert_eq!(bytemuck::cast_slice::<_, u8>(&frame.rows)[..12], expected);
+            update(&mut frame, &[(0, 9), (2, 10)]);
+            assert_eq!(frame.updated, 0);
+            assert!(frame.ranges.is_empty());
+            update(&mut frame, &[(2, 11)]);
             assert_eq!(frame.ranges.as_slice(), std::slice::from_ref(&(8..12)));
-            assert_eq!(frame.bytes[8..12], 11u32.to_le_bytes());
-            frame.encode(max_gap);
+            assert_eq!(
+                bytemuck::cast_slice::<_, u8>(&frame.rows)[8..12],
+                11u32.to_le_bytes()
+            );
+            update(&mut frame, &[]);
             assert!(frame.ranges.is_empty());
         }
     }
@@ -201,14 +181,19 @@ mod tests {
         let mut source = RecordBuffer::<u32>::default();
         source.pending.get_mut().unwrap().insert(7, 17);
         let mut frame = FrameWrites::default();
-        frame.extract(&source);
+        frame.extract(&source, usize::MAX);
         source.pending.get_mut().unwrap().insert(7, 23);
-        assert_eq!(frame.records[&7], 17);
-        frame.encode(usize::MAX);
-        assert_eq!(frame.bytes[28..32], 17u32.to_le_bytes());
-        frame.extract(&source);
-        assert_eq!(frame.records[&7], 23);
-        frame.encode(usize::MAX);
-        assert_eq!(frame.bytes[28..32], 23u32.to_le_bytes());
+        assert_eq!(frame.updated, 1);
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&frame.rows)[28..32],
+            17u32.to_le_bytes()
+        );
+        frame.ranges.clear();
+        frame.extract(&source, usize::MAX);
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&frame.rows)[28..32],
+            23u32.to_le_bytes()
+        );
+        assert!(source.pending.get_mut().unwrap().is_empty());
     }
 }

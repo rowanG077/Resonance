@@ -1,10 +1,9 @@
 //! Battle events share actor resources and bindings.
-use anyhow::Result;
+use crate::prelude::*;
 use resonance_content::{
-    battle_audio::Selection,
     battle_event::document::{Definition, Key},
+    field_audio::Selection,
 };
-use std::{collections::BTreeMap, path::Path};
 use symphonia_constants::BattleEventId;
 
 pub fn actor_path(name: &str) -> String {
@@ -22,7 +21,7 @@ pub fn write_event(library: &Path, event: BattleEventId, audio: Selection) -> Re
     match event {
         BattleEventId::VidarrOpening => actors.insert(0x2005d, actor_path("soldier")),
         BattleEventId::VidarrRescue => actors.insert(9, actor_path("kratos")),
-        _ => anyhow::bail!("unknown event media owner"),
+        _ => bail!("unknown event media owner"),
     };
     let key = Key::new(crate::battle_event_scripts::owner(event)?)?;
     let definition = Definition {
@@ -31,5 +30,5 @@ pub fn write_event(library: &Path, event: BattleEventId, audio: Selection) -> Re
         audio,
         actors,
     };
-    crate::output::resource(library, &key, &definition)
+    library.publish(&key, &definition)
 }

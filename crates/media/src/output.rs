@@ -1,21 +1,20 @@
 //! Stereo sample rate conversion for movie playback and device output.
 use anyhow::{Result, ensure};
-use resonance_playback::{Converter, SOURCE_BLOCK, SOURCE_RATE};
+use resonance_audio::playback::{Converter, SOURCE_BLOCK, SOURCE_RATE};
 use rubato::{
     Async, FixedAsync, Resampler as _, SincInterpolationParameters, SincInterpolationType,
-    WindowFunction,
+    WindowFunction, audioadapter_buffers::direct::InterleavedSlice,
 };
 
 pub struct Resampler {
     context: Async<f32>,
-    input: Vec<Vec<f32>>,
-    output: Vec<Vec<f32>>,
+    input: Vec<[f32; 2]>,
+    output: Vec<[f32; 2]>,
     input_rate: u32,
     output_rate: u32,
     input_frames: u64,
     output_frames: u64,
     finished: bool,
-    pending: usize,
     startup_delay: usize,
 }
 impl Resampler {
@@ -43,8 +42,8 @@ impl Resampler {
             FixedAsync::Input,
         )?;
         Ok(Self {
-            input: vec![vec![0.0; context.input_frames_max()]; 2],
-            output: vec![vec![0.0; context.output_frames_max()]; 2],
+            input: Vec::with_capacity(SOURCE_BLOCK),
+            output: vec![[0.0; 2]; context.output_frames_max()],
             startup_delay: context.output_delay(),
             context,
             input_rate,
@@ -52,7 +51,6 @@ impl Resampler {
             input_frames: 0,
             output_frames: 0,
             finished: false,
-            pending: 0,
         })
     }
     fn target_frames(&self) -> u64 {
@@ -63,16 +61,9 @@ impl Resampler {
         self.target_frames().saturating_sub(self.output_frames) as i64
     }
     fn process(&mut self, output: &mut Vec<[f32; 2]>, limit: u64) -> Result<()> {
-        let input = rubato::audioadapter_buffers::direct::SequentialSliceOfVecs::new(
-            &self.input,
-            2,
-            self.context.input_frames_max(),
-        )?;
-        let mut converted = rubato::audioadapter_buffers::direct::SequentialSliceOfVecs::new_mut(
-            &mut self.output,
-            2,
-            self.context.output_frames_max(),
-        )?;
+        let input = InterleavedSlice::new(self.input.as_flattened(), 2, SOURCE_BLOCK)?;
+        let frames = self.output.len();
+        let mut converted = InterleavedSlice::new_mut(self.output.as_flattened_mut(), 2, frames)?;
         let (_, written) = self
             .context
             .process_into_buffer(&input, &mut converted, None)?;
@@ -81,7 +72,7 @@ impl Resampler {
         let skipped = written.min(self.startup_delay);
         self.startup_delay -= skipped;
         let count = (written - skipped).min(limit.saturating_sub(self.output_frames) as usize);
-        output.extend((skipped..skipped + count).map(|i| [self.output[0][i], self.output[1][i]]));
+        output.extend_from_slice(&self.output[skipped..skipped + count]);
         self.output_frames += count as u64;
         Ok(())
     }
@@ -89,17 +80,16 @@ impl Resampler {
     /// latency stays in the input lookahead; it is not a prefix of silent PCM.
     pub fn finish(&mut self, output: &mut Vec<[f32; 2]>) -> Result<()> {
         self.finished = true;
-        if self.pending != 0 {
-            for channel in &mut self.input {
-                channel[self.pending..].fill(0.0);
-            }
-            self.process(output, self.target_frames())?;
-            self.pending = 0;
-        }
-        self.input.iter_mut().for_each(|channel| channel.fill(0.0));
         let target = self.target_frames();
+        if !self.input.is_empty() {
+            self.input.resize(SOURCE_BLOCK, [0.; 2]);
+            self.process(output, target)?;
+            self.input.clear();
+        }
+        self.input.resize(SOURCE_BLOCK, [0.; 2]);
         for _ in 0..16 {
             if self.output_frames == target {
+                self.input.clear();
                 return Ok(());
             }
             self.process(output, target)?;
@@ -115,14 +105,13 @@ impl Converter for Resampler {
             "invalid resampler input block"
         );
         self.input_frames += input.len() as u64;
-        for frame in input {
-            self.input[0][self.pending] = frame[0];
-            self.input[1][self.pending] = frame[1];
-            self.pending += 1;
-            if self.pending == SOURCE_BLOCK {
-                self.process(output, u64::MAX)?;
-                self.pending = 0;
-            }
+        // Each call can complete at most one fixed-size filter block.
+        let (prefix, tail) = input.split_at(input.len().min(SOURCE_BLOCK - self.input.len()));
+        self.input.extend_from_slice(prefix);
+        if self.input.len() == SOURCE_BLOCK {
+            self.process(output, u64::MAX)?;
+            self.input.clear();
+            self.input.extend_from_slice(tail);
         }
         Ok(())
     }

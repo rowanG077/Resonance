@@ -4,26 +4,21 @@ use symphonia_constants::{
 };
 
 impl NativeHost<'_> {
-    pub(super) fn request_menu(
-        &mut self,
-        _: NativeCall,
-        args: &[NativeValue],
-        _: &mut Memory,
-    ) -> Result<NativeResult, String> {
+    pub(super) fn request_menu(&mut self, selector: &NativeValue) -> Reply {
         use crate::menu::Target;
         use resonance_content::{
             menu_data::{crafting::Vendor, world_map::Shop},
             resources::Resource,
         };
-        let target = match &args[0] {
+        let target = match selector {
             NativeValue::Asset(asset) if asset.family == Shop::FAMILY => {
-                Target::Shop(self.resources.key::<Shop>(&args[0])?)
+                Target::Shop(self.resources.key::<Shop>(selector)?)
             }
             NativeValue::Asset(asset) if asset.family == Vendor::FAMILY => {
-                Target::Crafting(self.resources.key::<Vendor>(&args[0])?)
+                Target::Crafting(self.resources.key::<Vendor>(selector)?)
             }
-            NativeValue::Scalar(selector) if (0..NATIVE_SHOP_COUNT as i32).contains(selector) => {
-                Target::Shop(self.resources.key::<Shop>(&args[0])?)
+            NativeValue::Scalar(slot) if (0..NATIVE_SHOP_COUNT as i32).contains(slot) => {
+                Target::Shop(self.resources.key::<Shop>(selector)?)
             }
             NativeValue::Scalar(selector)
                 if (CRAFTING_VENDOR_BASE
@@ -45,17 +40,10 @@ impl NativeHost<'_> {
         self.queue_menu(target)
     }
 
-    pub(crate) fn queue_menu(
-        &mut self,
-        target: crate::menu::Target,
-    ) -> Result<NativeResult, String> {
+    pub(crate) fn queue_menu(&mut self, target: crate::menu::Target) -> Reply {
         require(self.world.menu_request.is_none(), "nested menu request")?;
         require(self.world.party.is_some(), "script menu requires a party")?;
-        let data = self
-            .resources
-            .menu_data
-            .as_ref()
-            .ok_or("menu data is not cooked")?;
+        let data = self.resources.rules().ok_or("menu data is not cooked")?;
         if let crate::menu::Target::Shop(id) = &target {
             require(data.world_map.shops.contains_key(id), "shop is not cooked")?;
         }
@@ -66,12 +54,12 @@ impl NativeHost<'_> {
             )?;
         }
         let operation = self.world.operations.begin()?;
-        *self.wait = Some(if matches!(target, crate::menu::Target::Script { .. }) {
+        let wait = if matches!(target, crate::menu::Target::Script { .. }) {
             Wait::Result(operation.clone())
         } else {
             Wait::Menu(operation.clone())
-        });
+        };
         self.world.menu_request = Some(crate::menu::Request { target, operation });
-        Ok(NativeResult::Suspend)
+        self.suspend(wait)
     }
 }

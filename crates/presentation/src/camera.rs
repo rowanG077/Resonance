@@ -10,37 +10,98 @@ pub(super) const RASTER_SUBDIVISIONS: f32 = 12.;
 pub(super) const FIELD_NEAR: f32 = 100.;
 pub(super) const FIELD_FAR: f32 = 40_000.;
 
-/// Use the full display aspect even though the scene viewport retains only
-/// 448 of the 480 authored display rows.
-#[derive(Debug, Clone)]
-pub(super) struct TitleProjection(pub PerspectiveProjection);
+/// All 3D scenes share finite reverse depth and the game's raster sample point.
+/// Battle tracks the target size. A preview keeps the authored field of view,
+/// expanding into the margins of its menu canvas.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Framing {
+    Scene,
+    Battle,
+    Preview(Vec2),
+}
 
-impl CameraProjection for TitleProjection {
+#[derive(Debug, Clone)]
+pub(super) struct SceneProjection(pub PerspectiveProjection, pub Framing);
+
+pub(super) fn perspective(
+    fov: f32,
+    aspect_ratio: f32,
+    near: f32,
+    far: f32,
+    framing: Framing,
+) -> Projection {
+    Projection::custom(SceneProjection(
+        PerspectiveProjection {
+            fov,
+            aspect_ratio,
+            near,
+            far,
+            ..default()
+        },
+        framing,
+    ))
+}
+
+pub(super) fn field(fov: f32, aspect_ratio: f32) -> Projection {
+    perspective(fov, aspect_ratio, FIELD_NEAR, FIELD_FAR, Framing::Scene)
+}
+
+impl CameraProjection for SceneProjection {
     fn get_clip_from_view(&self) -> Mat4 {
-        self.finite(self.0.get_clip_from_view())
+        let clip = self.finite(self.0.get_clip_from_view());
+        match self.1 {
+            Framing::Preview(canvas) => Mat4::from_scale(canvas.recip().extend(1.)) * clip,
+            _ => clip,
+        }
     }
     fn get_clip_from_view_for_sub(&self, view: &SubCameraView) -> Mat4 {
-        self.finite(self.0.get_clip_from_view_for_sub(view))
+        if let Framing::Preview(_) = self.1 {
+            let full = view.full_size.as_vec2();
+            let size = view.size.as_vec2();
+            let scale = full / size;
+            let offset = (full - size - 2. * view.offset) / size * Vec2::new(1., -1.);
+            Mat4::from_scale_rotation_translation(
+                scale.extend(1.),
+                Quat::IDENTITY,
+                offset.extend(0.),
+            ) * self.get_clip_from_view()
+        } else {
+            self.finite(self.0.get_clip_from_view_for_sub(view))
+        }
     }
-    fn update(&mut self, _width: f32, _height: f32) {}
+    fn update(&mut self, width: f32, height: f32) {
+        if self.1 == Framing::Battle {
+            // Targets retain 448 of the 480 display rows. The final output expands them.
+            self.0.aspect_ratio = width / height * SCENE_HEIGHT as f32 / HEIGHT as f32;
+        }
+    }
     fn far(&self) -> f32 {
         self.0.far
     }
     fn get_frustum_corners(&self, near: f32, far: f32) -> [Vec3A; 8] {
-        self.0.get_frustum_corners(near, far)
+        let corners = self.0.get_frustum_corners(near, far);
+        if let Framing::Preview(canvas) = self.1 {
+            corners.map(|corner| corner * Vec3A::new(canvas.x, canvas.y, 1.))
+        } else {
+            corners
+        }
     }
 }
-
-impl TitleProjection {
-    /// Clip geometry itself at the far plane, including batched particles and
-    /// large tiles whose combined bounds still intersect the view.
+impl SceneProjection {
+    /// Clip the geometry itself, including tiles and particles whose combined
+    /// bounds intersect the view. Preserve each lens's rounding at the far plane.
     fn finite(&self, mut matrix: Mat4) -> Mat4 {
-        let projection = &self.0;
-        // Reverse depth: near maps to one and far maps to zero.
-        let scale = projection.near / (projection.far - projection.near);
-        matrix.z_axis.z = scale;
-        matrix.w_axis.z = projection.far * scale;
-        aligned_projection(matrix, projection.aspect_ratio)
+        let p = &self.0;
+        if self.1 == Framing::Battle {
+            let range = 1. / (p.far - p.near);
+            matrix.z_axis.z = p.near * range;
+            matrix.w_axis.z = (p.far * p.near) * range;
+        } else {
+            let scale = p.near / (p.far - p.near);
+            matrix.z_axis.z = scale;
+            matrix.w_axis.z = p.far * scale;
+        }
+        aligned_projection(matrix, p.aspect_ratio)
     }
 }
 
@@ -65,12 +126,15 @@ mod tests {
     #[test]
     fn projection_clips_distant_vertices_without_changing_screen_coordinates() {
         for aspect_ratio in [4. / 3., 16. / 9.] {
-            let projection = TitleProjection(PerspectiveProjection {
-                near: 100.,
-                far: 12800.,
-                aspect_ratio,
-                ..default()
-            });
+            let projection = SceneProjection(
+                PerspectiveProjection {
+                    near: 100.,
+                    far: 12800.,
+                    aspect_ratio,
+                    ..default()
+                },
+                Framing::Scene,
+            );
             let matrix = projection.get_clip_from_view();
             let base = aligned_projection(projection.0.get_clip_from_view(), aspect_ratio);
             for (distance, visible) in [(99., false), (101., true), (12799., true), (12801., false)]

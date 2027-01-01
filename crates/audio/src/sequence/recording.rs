@@ -1,6 +1,6 @@
 //! Offline music rendering. Musical boundaries come from the live sequencer;
 //! PCM is written incrementally without collecting a soundtrack in memory.
-use super::{LiveControls, stream::Stream};
+use super::{BusFrame, LiveControls, stream::Stream};
 use crate::{BLOCK_FRAMES, CONTROLS_PER_BLOCK, SOURCE_RATE, package::Loaded, reverb::Studio};
 use anyhow::{Result, ensure};
 use std::{
@@ -17,7 +17,7 @@ const MAX_BOUNDARIES: usize = 128;
 
 struct Boundary {
     frame: u64,
-    samples: Vec<[i32; 8]>,
+    samples: Vec<(BusFrame, [i32; 2])>,
 }
 
 #[derive(Debug)]
@@ -67,17 +67,15 @@ fn render_bounded<B: Read + Write + Seek>(
     let mut frames = 0;
     let mut written = 0;
     let mut block = [[[0; 2]; 3]; BLOCK_FRAMES];
-    let mut history = VecDeque::new();
-    // Hold only the lookahead window. Once a recurring boundary is verified,
-    // its following frames have not yet been committed to the FLAC.
-    let mut pending = VecDeque::<[i16; 2]>::new();
-    let mut measuring = Vec::<Boundary>::new();
+    // A single sliding window straddles the next possible cut. The second
+    // half is uncommitted PCM, shared by every overlapping candidate.
+    let mut history = VecDeque::<(BusFrame, [i32; 2])>::with_capacity(2 * WINDOW_FRAMES);
+    let mut measuring = VecDeque::new();
     let mut boundaries = Vec::<Boundary>::new();
     scratch.seek(SeekFrom::Start(0))?;
     let mut scratch = BufWriter::with_capacity(64 * 1024, scratch);
     let mut replay = None::<Replay>;
-    let mut source_repeat = None;
-    loop {
+    'blocks: loop {
         ensure!(!cancelled(), "music rendering cancelled");
         let length = if let Some(replay) = &mut replay {
             for buses in &mut block {
@@ -91,8 +89,11 @@ fn render_bounded<B: Read + Write + Seek>(
         for (index, buses) in block.iter().enumerate() {
             if !looping && index >= length && studio.is_silent() {
                 ensure!(frames != 0, "music recording is empty");
-                for frame in pending.drain(..) {
-                    write(frame)?;
+                for &(_, pcm) in history
+                    .iter()
+                    .skip(history.len().saturating_sub(WINDOW_FRAMES))
+                {
+                    write(super::pcm16(pcm))?;
                 }
                 return Ok(Rendered {
                     frames,
@@ -102,7 +103,8 @@ fn render_bounded<B: Read + Write + Seek>(
             }
             ensure!(
                 frames < limit,
-                "music exceeds bounded rendering duration at {frames} source frames; selected dry passage: {source_repeat:?}"
+                "music exceeds bounded rendering duration at {frames} source frames; selected dry passage: {:?}",
+                replay.as_ref().map(|r| &r.source)
             );
             let at_boundary = replay
                 .as_ref()
@@ -113,15 +115,12 @@ fn render_bounded<B: Read + Write + Seek>(
                 }
                 // Recurrence itself verifies the cut. An extra traversal for
                 // an arbitrary warm-up time would only lengthen the recording.
-                if history.len() == WINDOW_FRAMES {
+                if history.len() >= WINDOW_FRAMES {
                     ensure!(
                         boundaries.len() + measuring.len() < MAX_BOUNDARIES,
                         "music has no recurring rendered boundary within {MAX_BOUNDARIES} musical passes"
                     );
-                    measuring.push(Boundary {
-                        frame: frames,
-                        samples: history.iter().copied().collect(),
-                    });
+                    measuring.push_back(frames);
                 }
             }
             if looping && replay.is_none() {
@@ -129,91 +128,74 @@ fn render_bounded<B: Read + Write + Seek>(
                     scratch.write_all(&sample.to_le_bytes())?;
                 }
             }
-            let pcm = studio.process(*buses);
-            let state = [
-                buses[0][0],
-                buses[0][1],
-                buses[1][0],
-                buses[1][1],
-                buses[2][0],
-                buses[2][1],
-                pcm[0],
-                pcm[1],
-            ];
-            for boundary in &mut measuring {
-                boundary.samples.push(state);
-            }
-            history.push_back(state);
-            if history.len() > WINDOW_FRAMES {
+            if history.len() == 2 * WINDOW_FRAMES {
                 history.pop_front();
             }
-            pending.push_back(pcm.map(|s| s.clamp(i16::MIN as i32, i16::MAX as i32) as i16));
-            if pending.len() > WINDOW_FRAMES {
-                write(pending.pop_front().unwrap())?;
-                written += 1;
-            }
+            history.push_back((*buses, studio.process(*buses)));
             frames += 1;
-            while measuring
-                .first()
-                .is_some_and(|b| b.samples.len() == WINDOW_FRAMES * 2)
+            if history.len() <= WINDOW_FRAMES {
+                continue;
+            }
+            write(super::pcm16(history[history.len() - WINDOW_FRAMES - 1].1))?;
+            written += 1;
+            if measuring.front() != Some(&(frames - WINDOW_FRAMES as u64)) {
+                continue;
+            }
+            let current = Boundary {
+                frame: measuring.pop_front().unwrap(),
+                samples: history.iter().copied().collect(),
+            };
+            // The native clock can need several musical passes to return
+            // to the same event/sample phase. Match both sides of the cut,
+            // including every dry/aux bus and the final studio output.
+            // No crossfade, rounding of the repeat length or PCM rewriting.
+            if let Some(previous) = boundaries.iter().find(|b| b.samples == current.samples) {
+                ensure!(
+                    written == current.frame,
+                    "music lookahead was committed before its boundary"
+                );
+                return Ok(Rendered {
+                    frames: written,
+                    repeat: Some(previous.frame..current.frame),
+                    source_repeat: replay.map(|r| r.source),
+                });
+            }
+            if replay.is_none()
+                && let Some(previous) = boundaries.iter().find(|b| {
+                    b.samples
+                        .iter()
+                        .zip(&current.samples)
+                        .all(|(a, b)| a.0 == b.0)
+                })
             {
-                let current = measuring.remove(0);
-                // The native clock can need several musical passes to return
-                // to the same event/sample phase. Match both sides of the cut,
-                // including every dry/aux bus and the final studio output.
-                // No crossfade, rounding of the repeat length or PCM rewriting.
-                if let Some(previous) = boundaries.iter().find(|b| b.samples == current.samples) {
-                    ensure!(
-                        written == current.frame,
-                        "music lookahead was committed before its boundary"
-                    );
-                    return Ok(Rendered {
-                        frames: written,
-                        repeat: Some(previous.frame..current.frame),
-                        source_repeat,
-                    });
-                }
-                if replay.is_none()
-                    && let Some(previous) = boundaries.iter().find(|b| {
-                        b.samples
-                            .iter()
-                            .zip(&current.samples)
-                            .all(|(a, b)| a[..6] == b[..6])
-                    })
-                {
-                    // The chosen dry performance is already a valid loop. Its
-                    // effects must be baked against that repeated input, not
-                    // against a different later synthesizer traversal. Replay
-                    // the exact saved buses through the continuing studio until
-                    // its state also recurs. No sample is crossfaded or retimed.
-                    let source = previous.frame..current.frame;
-                    // A valid source passage found near the search limit must
-                    // still be allowed to repeat through the studio. Bound this
-                    // separate phase by two periods plus the effect tail, within
-                    // the same one-hour ceiling accepted by the FLAC reader.
-                    let tail = ((2. * reverbs[0][2].max(reverbs[1][2]) + 0.2) * SOURCE_RATE as f32)
-                        .ceil() as u64;
-                    limit = limit
-                        .max(
-                            source.end
-                                + 2 * (source.end - source.start)
-                                + tail
-                                + (2 * WINDOW_FRAMES) as u64,
-                        )
-                        .min(recording_limit);
-                    scratch.flush()?;
-                    replay = Some(Replay::new(source.clone(), frames));
-                    source_repeat = Some(source);
-                    boundaries.clear();
-                    measuring.clear();
-                    boundaries.push(current);
-                    break;
-                }
+                // The chosen dry performance is already a valid loop. Its
+                // effects must be baked against that repeated input, not
+                // against a different later synthesizer traversal. Replay
+                // the exact saved buses through the continuing studio until
+                // its state also recurs. No sample is crossfaded or retimed.
+                let source = previous.frame..current.frame;
+                // A valid source passage found near the search limit must
+                // still be allowed to repeat through the studio. Bound this
+                // separate phase by two periods plus the effect tail, within
+                // the same one-hour ceiling accepted by the FLAC reader.
+                let tail = ((2. * reverbs[0][2].max(reverbs[1][2]) + 0.2) * SOURCE_RATE as f32)
+                    .ceil() as u64;
+                limit = limit
+                    .max(
+                        source.end
+                            + 2 * (source.end - source.start)
+                            + tail
+                            + (2 * WINDOW_FRAMES) as u64,
+                    )
+                    .min(recording_limit);
+                scratch.flush()?;
+                replay = Some(Replay::new(source, frames));
+                boundaries.clear();
+                measuring.clear();
                 boundaries.push(current);
+                continue 'blocks;
             }
-            if replay.as_ref().is_some_and(|r| r.started_at == frames) {
-                break;
-            }
+            boundaries.push(current);
         }
     }
 }
@@ -222,8 +204,7 @@ struct Replay {
     source: Range<u64>,
     position: u64,
     next_boundary: u64,
-    started_at: u64,
-    buffer: Vec<super::BusFrame>,
+    buffer: Vec<u8>,
     cursor: usize,
 }
 
@@ -234,7 +215,6 @@ impl Replay {
             position: source.start + (frame - source.end) % length,
             next_boundary: source.end + ((frame - source.end) / length + 1) * length,
             source,
-            started_at: frame,
             buffer: Vec::new(),
             cursor: 0,
         }
@@ -247,27 +227,17 @@ impl Replay {
             }
             let count = (self.source.end - self.position).min(4096) as usize;
             scratch.seek(SeekFrom::Start(self.position * 24))?;
-            let mut bytes = vec![0u8; count * 24];
-            scratch.read_exact(&mut bytes)?;
-            self.buffer = bytes
-                .as_chunks::<24>()
-                .0
-                .iter()
-                .map(|frame| {
-                    std::array::from_fn(|bus| {
-                        std::array::from_fn(|channel| {
-                            let at = (bus * 2 + channel) * 4;
-                            i32::from_le_bytes(frame[at..at + 4].try_into().unwrap())
-                        })
-                    })
-                })
-                .collect();
+            self.buffer.resize(count * 24, 0);
+            scratch.read_exact(&mut self.buffer)?;
             self.cursor = 0;
         }
-        let frame = self.buffer[self.cursor];
-        self.cursor += 1;
+        let bytes = &self.buffer[self.cursor..self.cursor + 24];
+        self.cursor += 24;
         self.position += 1;
-        Ok(frame)
+        let words = bytes.as_chunks::<4>().0;
+        Ok(std::array::from_fn(|bus| {
+            std::array::from_fn(|channel| i32::from_le_bytes(words[bus * 2 + channel]))
+        }))
     }
 }
 

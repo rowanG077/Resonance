@@ -1,17 +1,16 @@
 //! One descriptor drives discovery, script types and final typed admission.
 use super::*;
+use crate::prelude::*;
 use serde_json::Value;
 use std::any::{Any, TypeId as RustTypeId};
 use symphonia_script::schema::{AssetSchema, Field, Graph, Shape, TypeId};
 
 pub(crate) type Erased = Arc<dyn Any + Send + Sync>;
-pub(crate) type Admitted = Box<dyn Any + Send + Sync>;
-type NativeEntries = fn(&Erased) -> Box<dyn Iterator<Item = (u32, &str)> + '_>;
 
-type Admit = Box<dyn Fn(&Value) -> Result<Admitted> + Send + Sync>;
-type Collect = fn(Vec<(String, Admitted)>) -> Result<Erased>;
-type Links = Box<dyn Fn(&Erased, &str, &crate::library::Library) -> Result<()> + Send + Sync>;
-pub(crate) type Predicate = Box<dyn Fn(&Erased, &str) -> Result<()> + Send + Sync>;
+type Admit = Box<dyn Fn(&Value) -> Result<Erased> + Send + Sync>;
+type Collect = fn(Vec<(String, Erased)>) -> Result<Erased>;
+type Links = Box<dyn Fn(&Library, &[String]) -> Result<()> + Send + Sync>;
+pub(crate) type Predicate = Box<dyn Fn(&dyn Any) -> Result<()> + Send + Sync>;
 
 /// Context-dependent selectors can match a key without defining its arithmetic identity.
 pub(crate) enum Selectors<T> {
@@ -20,16 +19,19 @@ pub(crate) enum Selectors<T> {
     Checked(fn(&T) -> Result<()>),
 }
 
-pub(crate) struct NativeAdapter {
+/// Native identities are local to a fully admitted library.
+pub(crate) type NativeIndex = std::collections::BTreeSet<((usize, usize), u32, bool)>;
+pub(crate) struct NativeDomain {
     pub path: String,
-    pub target: fn(&Erased, u32) -> Option<&str>,
-    pub entries: NativeEntries,
-    pub projects_original: bool,
-    pub check: Option<Predicate>,
+    pub family: usize,
+    pub bind: Box<dyn Fn(&Library, &str, &mut NativeIndex) -> Result<()> + Send + Sync>,
 }
 
 pub(crate) enum Pattern {
     Resource {
+        family: &'static str,
+        collect: Collect,
+        lookup: for<'a> fn(&'a Erased, &str) -> Option<(usize, &'a dyn Any)>,
         root: &'static str,
         entry: &'static str,
     },
@@ -41,10 +43,25 @@ pub(crate) enum Pattern {
 }
 
 impl Pattern {
+    pub(crate) fn family(&self) -> Option<&'static str> {
+        match self {
+            Self::Resource { family, .. } => Some(family),
+            _ => None,
+        }
+    }
+
+    fn filename(&self) -> Option<&str> {
+        match self {
+            Self::Single(path) => path.rsplit('/').next(),
+            Self::Resource { entry, .. } => Some(entry),
+            Self::Documents { entry, .. } => entry.as_deref(),
+        }
+    }
+
     pub(crate) fn key<'a>(&self, path: &'a str) -> Option<&'a str> {
         let (directory, filename) = path.rsplit_once('/').unwrap_or(("", path));
         match self {
-            Self::Resource { root, entry } => {
+            Self::Resource { root, entry, .. } => {
                 (filename == *entry && contains_directory(root, directory)).then_some(directory)
             }
             Self::Documents { roots, entry } => (entry
@@ -62,15 +79,14 @@ impl Pattern {
             Self::Resource { entry, .. } => format!("{key}/{entry}"),
             _ => key.to_owned(),
         };
-        ensure!(self.key(&path) == Some(key), "invalid metadata owner {key}");
+        (self.key(&path) == Some(key)).require_with(|| format!("invalid metadata owner {key}"))?;
         Ok(path)
     }
 }
 
 pub(crate) struct Descriptor {
+    pub id: usize,
     pub field: String,
-    pub family: Option<&'static str>,
-    pub aliases: BTreeMap<String, Option<Predicate>>,
     pub pattern: Pattern,
     // Different documents can export the same schema under distinct names.
     #[cfg(feature = "media-export")]
@@ -79,9 +95,7 @@ pub(crate) struct Descriptor {
     pub collection: TypeId,
     pub rust_type: RustTypeId,
     pub admit: Admit,
-    pub catalogue: Option<Collect>,
     pub links: Option<Links>,
-    pub native: Vec<NativeAdapter>,
 }
 
 /// Checks are attached to the exact supporting document that supplied their Rust type.
@@ -96,7 +110,7 @@ fn admission<T: de::DeserializeOwned + Send + Sync + 'static>(
     Box::new(move |value| {
         let document = T::deserialize(value)?;
         validate(&document)?;
-        Ok(Box::new(document))
+        Ok(Arc::new(document))
     })
 }
 
@@ -109,12 +123,12 @@ impl<T: de::DeserializeOwned + Send + Sync + 'static> DocumentRegistration<'_, T
 
     /// Resolve links against the complete set of admitted documents and catalogues.
     pub fn validate_links(self, check: fn(&T, &str, &crate::library::Library) -> Result<()>) {
-        self.descriptor.links = Some(Box::new(move |value, path, library| {
-            check(
-                value.downcast_ref::<T>().expect("registered document type"),
-                path,
-                library,
-            )
+        self.descriptor.links = Some(Box::new(move |library, paths| {
+            for path in paths {
+                check(library.document::<T>(path)?, path, library)
+                    .map_err(|error| library.attribute(path, error))?;
+            }
+            Ok(())
         }));
     }
 }
@@ -123,45 +137,96 @@ impl<T: de::DeserializeOwned + Send + Sync + 'static> DocumentRegistration<'_, T
 pub struct Registry {
     pub(crate) graph: Graph,
     pub(crate) descriptors: Vec<Descriptor>,
-    families: BTreeMap<String, usize>,
-    // Domain -> (family descriptor, selector within that family).
-    native_domains: BTreeMap<String, (usize, usize)>,
+    // Check only exact filename candidates and directory wildcards. Distinct
+    // patterns may overlap, so ambiguity is still diagnosed on the real path.
+    filenames: BTreeMap<String, Vec<usize>>,
+    wildcards: Vec<usize>,
+    // Each alias can impose its own semantic check on the canonical family.
+    families: BTreeMap<String, (usize, Option<Predicate>)>,
+    pub(crate) native_domains: BTreeMap<String, NativeDomain>,
 }
 
 impl Registry {
+    pub(crate) fn owner<'a>(&self, path: &'a str) -> Result<(&Descriptor, &'a str)> {
+        let filename = path.rsplit('/').next().unwrap();
+        let mut matches = self
+            .filenames
+            .get(filename)
+            .into_iter()
+            .flatten()
+            .chain(&self.wildcards)
+            .filter_map(|&id| {
+                let owner = &self.descriptors[id];
+                Some((owner, owner.pattern.key(path)?))
+            });
+        let owner = matches
+            .next()
+            .with_context(|| format!("unregistered metadata entry {path}"))?;
+        matches
+            .next()
+            .is_none()
+            .require_with(|| format!("ambiguous metadata ownership {path}"))?;
+        Ok(owner)
+    }
+
     pub(crate) fn family_descriptor(&self, name: &str) -> Option<&Descriptor> {
-        self.families.get(name).map(|&id| &self.descriptors[id])
+        Some(&self.descriptors[self.families.get(name)?.0])
     }
 
-    pub(crate) fn native_selector(&self, domain: &str) -> Option<(&Descriptor, &NativeAdapter)> {
-        let &(family, selector) = self.native_domains.get(domain)?;
-        let descriptor = &self.descriptors[family];
-        Some((descriptor, &descriptor.native[selector]))
+    pub(crate) fn alias_check(&self, name: &str) -> Option<&Predicate> {
+        self.families.get(name)?.1.as_ref()
     }
 
-    fn add(&mut self, descriptor: Descriptor) -> Result<&mut Descriptor> {
-        ensure!(
-            !descriptor.field.is_empty()
-                && descriptor.field.bytes().enumerate().all(|(i, byte)| {
-                    byte == b'_' || byte.is_ascii_alphabetic() || i > 0 && byte.is_ascii_digit()
-                }),
-            "invalid Library field {}",
-            descriptor.field
-        );
-        ensure!(
-            self.descriptors
-                .iter()
-                .all(|previous| previous.field != descriptor.field)
-                && descriptor
-                    .family
-                    .is_none_or(|family| !self.families.contains_key(family)),
-            "duplicate metadata family or Library field {}",
-            descriptor.field
-        );
-        if let Some(family) = descriptor.family {
-            self.families.insert(family.into(), self.descriptors.len());
+    fn install<T, Collection>(
+        &mut self,
+        field: &str,
+        pattern: Pattern,
+        script_type: &str,
+    ) -> Result<DocumentRegistration<'_, T>>
+    where
+        T: de::DeserializeOwned + AssetSchema + Send + Sync + 'static,
+        Collection: AssetSchema,
+    {
+        let schema = self.graph.register::<T>();
+        self.graph
+            .export(script_type, schema)
+            .map_err(anyhow::Error::msg)?;
+        let collection = self.graph.register::<Collection>();
+        crate::script_identifier(field)
+            .require_with(|| format!("invalid Library field {field}"))?;
+        (self
+            .descriptors
+            .iter()
+            .all(|previous| previous.field != field)
+            && pattern
+                .family()
+                .is_none_or(|family| !self.families.contains_key(family)))
+        .require_with(|| format!("duplicate metadata family or Library field {field}"))?;
+        let id = self.descriptors.len();
+        if let Some(family) = pattern.family() {
+            self.families.insert(family.into(), (id, None));
         }
-        Ok(self.descriptors.push_mut(descriptor))
+        if let Some(filename) = pattern.filename() {
+            self.filenames.entry(filename.into()).or_default().push(id);
+        } else {
+            self.wildcards.push(id);
+        }
+        let descriptor = self.descriptors.push_mut(Descriptor {
+            id,
+            field: field.into(),
+            pattern,
+            #[cfg(feature = "media-export")]
+            script_type: script_type.into(),
+            schema,
+            collection,
+            rust_type: RustTypeId::of::<T>(),
+            admit: admission::<T>(|_| Ok(())),
+            links: None,
+        });
+        Ok(DocumentRegistration {
+            descriptor,
+            marker: PhantomData,
+        })
     }
 
     pub fn register<T: Resource + AssetSchema>(
@@ -170,51 +235,41 @@ impl Registry {
         script_type: &str,
     ) -> Result<()> {
         crate::library::validate_path(T::ROOT)?;
-        ensure!(
-            T::ENTRY.ends_with(".jsonc") && !T::ENTRY.contains('/'),
-            "invalid resource entry"
-        );
-        let schema = self.graph.register::<T>();
-        self.graph
-            .export(script_type, schema)
-            .map_err(anyhow::Error::msg)?;
-        let collection = self.graph.register::<BTreeMap<Key<T>, T>>();
-        self.add(Descriptor {
-            field: field.into(),
-            family: Some(T::FAMILY),
-            aliases: BTreeMap::new(),
-            pattern: Pattern::Resource {
-                root: T::ROOT,
-                entry: T::ENTRY,
+        (T::ENTRY.ends_with(".jsonc") && !T::ENTRY.contains('/'))
+            .require("invalid resource entry")?;
+        let pattern = Pattern::Resource {
+            family: T::FAMILY,
+            root: T::ROOT,
+            entry: T::ENTRY,
+            lookup: |catalogue, name| {
+                let rows = catalogue.downcast_ref::<Catalogue<T>>()?;
+                let index = rows.search(name).ok()?;
+                Some((index, &*rows.entries[index].1))
             },
-            #[cfg(feature = "media-export")]
-            script_type: script_type.into(),
-            schema,
-            collection,
-            rust_type: RustTypeId::of::<T>(),
-            admit: admission(T::validate),
-            catalogue: Some(|entries| {
-                let mut rows = entries
+            // The VM's collection is a BTreeMap. Keep its key order so
+            // runtime handles and script iteration agree without re-sorting.
+            collect: |entries| {
+                let rows = entries
                     .into_iter()
                     .map(|(key, value)| {
                         let entry = value.downcast::<T>().expect("registered resource type");
-                        Ok((Key::<T>::new(key)?, *entry))
+                        Ok((Key::<T>::new(key)?, entry))
                     })
                     .collect::<Result<Vec<_>>>()?;
-                rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                Ok(Arc::new(Catalogue(Arc::new(rows))))
-            }),
-            links: Some(Box::new(|value, _, library| {
-                let catalogue = value.downcast_ref::<Catalogue<T>>().unwrap();
-                for (key, entry) in catalogue.iter() {
-                    entry
-                        .validate_links(key, library)
-                        .map_err(|error| library.attribute(&key.entry_path(), error))?;
-                }
-                Ok(())
-            })),
-            native: Vec::new(),
-        })?;
+                Ok(Arc::new(Catalogue::ordered(rows)))
+            },
+        };
+        let resource = self
+            .install::<T, BTreeMap<Key<T>, T>>(field, pattern, script_type)?
+            .validate(T::validate);
+        resource.descriptor.links = Some(Box::new(|library, _| {
+            for (key, entry) in library.catalogue::<T>()?.iter() {
+                entry
+                    .validate_links(key, library)
+                    .map_err(|error| library.attribute(&key.entry_path(), error))?;
+            }
+            Ok(())
+        }));
         Ok(())
     }
 
@@ -227,30 +282,18 @@ impl Registry {
         authored_type: &str,
         check: Option<Predicate>,
     ) -> Result<()> {
-        ensure!(
-            !self.families.contains_key(authored_type),
-            "duplicate resource alias {authored_type}"
-        );
-        let &id = self
+        (!self.families.contains_key(authored_type))
+            .require_with(|| format!("duplicate resource alias {authored_type}"))?;
+        let &(id, _) = self
             .families
             .get(T::FAMILY)
             .context("resource aliases require a registered family")?;
-        self.descriptors[id]
-            .aliases
-            .insert(authored_type.into(), check);
-        self.families.insert(authored_type.into(), id);
+        self.families.insert(authored_type.into(), (id, check));
         Ok(())
     }
 
     fn predicate<T: Resource>(validate: fn(&T) -> Result<()>) -> Predicate {
-        Box::new(move |value, key| {
-            validate(
-                value
-                    .downcast_ref::<Catalogue<T>>()
-                    .unwrap()
-                    .get(&Key::new(key)?)?,
-            )
-        })
+        Box::new(move |row| validate(row.downcast_ref::<T>().expect("registered resource type")))
     }
 
     pub fn alias_checked<T: Resource>(
@@ -275,12 +318,10 @@ impl Registry {
         for root in roots {
             crate::library::validate_path(root)?;
         }
-        ensure!(
-            !roots.is_empty()
-                && entry.is_none_or(|entry| entry.ends_with(".jsonc") && !entry.contains('/')),
-            "invalid document pattern"
-        );
-        self.supporting(
+        (!roots.is_empty()
+            && entry.is_none_or(|entry| entry.ends_with(".jsonc") && !entry.contains('/')))
+        .require("invalid document pattern")?;
+        self.install::<T, BTreeMap<String, T>>(
             field,
             Pattern::Documents {
                 roots: roots.iter().map(|root| (*root).into()).collect(),
@@ -300,47 +341,9 @@ impl Registry {
         T: de::DeserializeOwned + AssetSchema + Send + Sync + 'static,
     {
         crate::library::validate_path(path)?;
-        ensure!(path.ends_with(".jsonc"), "metadata entry must use .jsonc");
-        self.supporting(field, Pattern::Single(path.into()), script_type)
-    }
-
-    fn supporting<T>(
-        &mut self,
-        field: &str,
-        pattern: Pattern,
-        script_type: &str,
-    ) -> Result<DocumentRegistration<'_, T>>
-    where
-        T: de::DeserializeOwned + AssetSchema + Send + Sync + 'static,
-    {
-        let schema = self.graph.register::<T>();
-        self.graph
-            .export(script_type, schema)
-            .map_err(anyhow::Error::msg)?;
-        let collection = if matches!(pattern, Pattern::Single(_)) {
-            self.graph.register::<Option<T>>()
-        } else {
-            self.graph.register::<BTreeMap<String, T>>()
-        };
-        let descriptor = self.add(Descriptor {
-            field: field.into(),
-            family: None,
-            aliases: BTreeMap::new(),
-            pattern,
-            #[cfg(feature = "media-export")]
-            script_type: script_type.into(),
-            schema,
-            collection,
-            rust_type: RustTypeId::of::<T>(),
-            admit: Box::new(|value| Ok(Box::new(T::deserialize(value)?))),
-            catalogue: None,
-            links: None,
-            native: Vec::new(),
-        })?;
-        Ok(DocumentRegistration {
-            descriptor,
-            marker: PhantomData,
-        })
+        path.ends_with(".jsonc")
+            .require("metadata entry must use .jsonc")?;
+        self.install::<T, Option<T>>(field, Pattern::Single(path.into()), script_type)
     }
 
     /// Register the typed binding document and its selector domain together.
@@ -352,42 +355,43 @@ impl Registry {
         path: &str,
         selectors: Selectors<T>,
     ) -> Result<()> {
-        ensure!(
-            !self.native_domains.contains_key(domain),
-            "duplicate native selector domain {domain}"
-        );
-        let &family = self
+        (!self.native_domains.contains_key(domain))
+            .require_with(|| format!("duplicate native selector domain {domain}"))?;
+        let &(family, _) = self
             .families
             .get(T::FAMILY)
-            .filter(|&&id| self.descriptors[id].family == Some(T::FAMILY))
+            .filter(|&&(id, _)| self.descriptors[id].pattern.family() == Some(T::FAMILY))
             .context("native adapters require a registered resource family")?;
         self.document::<NativeBindings<T>>(
             &format!("{field}_bindings"),
             path,
             &format!("assets::{name}Bindings"),
         )?;
-        let adapters = &mut self.descriptors[family].native;
-        self.native_domains
-            .insert(domain.into(), (family, adapters.len()));
-        adapters.push(NativeAdapter {
-            path: path.into(),
-            target: |value, id| {
-                value
-                    .downcast_ref::<NativeBindings<T>>()
-                    .unwrap()
-                    .find(id)
-                    .map(Key::as_str)
+        let bind = move |library: &Library, path: &str, index: &mut NativeIndex| {
+            let Some(table) = library.optional_document::<NativeBindings<T>>(path)? else {
+                return Ok(());
+            };
+            let catalogue = library.catalogue::<T>()?;
+            let original = !matches!(selectors, Selectors::Forward);
+            for (id, key) in table.iter() {
+                let (slot, row) = catalogue.lookup(key)?;
+                if let Selectors::Checked(check) = selectors {
+                    let result = check(row).map_err(|e| library.attribute(&key.entry_path(), e));
+                    property(format!("$[\"{id}\"]"), result)
+                        .map_err(|e| library.attribute(path, e))?;
+                }
+                index.insert(((family, slot), id, original));
+            }
+            Ok(())
+        };
+        self.native_domains.insert(
+            domain.into(),
+            NativeDomain {
+                family,
+                path: path.into(),
+                bind: Box::new(bind),
             },
-            entries: |value| {
-                let bindings = value.downcast_ref::<NativeBindings<T>>().unwrap();
-                Box::new(bindings.iter().map(|(id, key)| (id, key.as_str())))
-            },
-            projects_original: !matches!(selectors, Selectors::Forward),
-            check: match selectors {
-                Selectors::Checked(check) => Some(Self::predicate::<T>(check)),
-                _ => None,
-            },
-        });
+        );
         Ok(())
     }
 
@@ -415,6 +419,12 @@ impl Registry {
         self.graph
             .export("assets::Library", root)
             .map_err(anyhow::Error::msg)?;
+        // Check the script defaults once when this immutable schema is built.
+        let empty = self
+            .graph
+            .normalize(root, Value::Object(Default::default()))
+            .map_err(anyhow::Error::msg)?;
+        empty.is_object().require("invalid Library schema")?;
         Ok(root)
     }
 }

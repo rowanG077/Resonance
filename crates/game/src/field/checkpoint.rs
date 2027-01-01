@@ -1,5 +1,4 @@
 use super::*;
-use anyhow::Context;
 use resonance_events::SavedProgress;
 
 /// A normal field restart at the player's saved location, shared by player saves
@@ -20,17 +19,18 @@ pub struct FieldCheckpoint {
 }
 impl FieldSession {
     pub(super) fn endgame_checkpoint(&self) -> Result<FieldCheckpoint> {
-        let mut progress = self.events.save_progress()?;
-        ensure!(
-            progress.party.new_game_plus.cleared,
-            "endgame menu requires clear data"
-        );
+        let mut progress = self.live.events.save_progress()?;
+        progress
+            .party
+            .new_game_plus
+            .cleared
+            .require("endgame menu requires clear data")?;
         // The setup script selects its New Game Plus branch with story counter 1.
         let data = self
+            .live
             .events
             .resources()
-            .session_data
-            .as_ref()
+            .session()
             .context("New Game Plus requires session definitions")?;
         progress.write_global(data, 0x10, 1)?;
         Ok(FieldCheckpoint {
@@ -41,89 +41,46 @@ impl FieldSession {
             heading: 0.,
             camera: None,
             progress,
-            played_ticks: self.play_time.total(),
+            played_ticks: self.live.play_time.total(),
         })
     }
     pub fn checkpoint(&self) -> Result<FieldCheckpoint> {
-        self.player_menu_checkpoint()
-    }
-
-    pub(super) fn player_menu_checkpoint(&self) -> Result<FieldCheckpoint> {
-        ensure!(
-            !self.events.battle_pending(),
-            "checkpoint unavailable during battle"
-        );
-        ensure!(
-            self.authored_entry.is_none(),
-            "checkpoint unavailable before an authored entry event"
-        );
-        ensure!(
-            self.active_skit.is_none() && self.events.world.skit_request.is_none(),
-            "checkpoint unavailable during skit playback"
-        );
-        ensure!(
-            !self.menu_is_open() && self.events.world.menu_request.is_none(),
-            "checkpoint unavailable while a menu is open"
-        );
-        let world = &self.events.world;
-        ensure!(
-            world
-                .actors
-                .get(&world.controlled_actor)
-                .is_none_or(|actor| { !self.player_movement.sliding(actor) }),
-            "checkpoint unavailable while sliding"
-        );
-        ensure!(
-            !world.menu_blocked(),
-            "checkpoint unavailable while a field effect owns the menu"
-        );
-        ensure!(
-            world.field_transition.is_none() && world.world_transition.is_none(),
-            "checkpoint unavailable during a field transition"
-        );
-        ensure!(
-            !world.blocked_by_movie(),
-            "checkpoint unavailable during a movie"
-        );
-        ensure!(
-            self.events.player_has_control(),
-            "checkpoint unavailable during a scripted event"
-        );
-        ensure!(
-            !self.events.control_handoff_pending(),
-            "checkpoint unavailable during a control handoff"
-        );
-        ensure!(
-            world.dialogue.values().all(|d| {
-                !d.operation.is_pending()
-                    || d.flags & resonance_events::dialogue::flags::NON_MODAL != 0
-            }) && world.choices.values().all(|c| !c.operation.is_pending()),
-            "checkpoint unavailable during dialogue or a choice"
-        );
-        ensure!(
-            world
-                .fade
-                .as_ref()
-                .is_none_or(|fade| world.tick >= fade.start_tick.saturating_add(fade.duration)),
-            "checkpoint unavailable during a scene fade"
-        );
+        use resonance_events::dialogue::flags::NON_MODAL;
+        let world = &self.live.events.world;
+        let player = super::player(world);
+        // Evaluate in priority order, reporting the first service that owns control.
+        macro_rules! blocked {
+            ($($condition:expr => $reason:literal;)+) => {
+                $(anyhow::ensure!(!($condition), concat!("checkpoint unavailable ", $reason));)+
+            }
+        }
+        blocked! {
+            self.live.events.battle_pending() => "during battle";
+            self.authored_entry.is_some() => "before an authored entry event";
+            self.live.active_skit.is_some() || world.skit_request.is_some() => "during skit playback";
+            self.menu_is_open() || world.menu_request.is_some() => "while a menu is open";
+            player.is_some_and(|a| self.player_movement.sliding(a)) => "while sliding";
+            world.menu_blocked() => "while a field effect owns the menu";
+            transitioning(world) => "during a field transition";
+            world.blocked_by_movie() => "during a movie";
+            !self.live.events.player_has_control() => "during a scripted event";
+            self.live.events.control_handoff_pending() => "during a control handoff";
+            world.dialogue.values().any(|d| d.operation.is_pending() && d.flags & NON_MODAL == 0)
+                || crate::choice::pending_slot(world).is_some() => "during dialogue or a choice";
+            fading(world) => "during a scene fade";
+        }
         self.menu_checkpoint()
     }
 
     /// Script-opened menus can edit party progress while an event owns the field.
     /// The player menu applies its additional restrictions above.
     pub(super) fn menu_checkpoint(&self) -> Result<FieldCheckpoint> {
-        let world = &self.events.world;
-        let actor = world
-            .actors
-            .get(&world.controlled_actor)
-            .context("controlled actor is missing")?;
-        ensure!(
-            actor.visible
-                && actor.position.iter().all(|v| v.is_finite())
-                && actor.heading.is_finite(),
-            "controlled actor has no valid field position"
-        );
+        let world = &self.live.events.world;
+        let actor = player(world).context("controlled actor is missing")?;
+        (actor.visible
+            && actor.position.iter().all(|v| v.is_finite())
+            && actor.heading.is_finite())
+        .require("controlled actor has no valid field position")?;
         Ok(FieldCheckpoint {
             allow_incomplete_scripts: self.allow_incomplete_scripts,
             field: self.field.clone(),
@@ -138,8 +95,8 @@ impl FieldSession {
                 .context("field camera is missing")?
                 .settings(world.controlled_actor)
                 .ok(),
-            progress: self.events.save_progress()?,
-            played_ticks: self.play_time.total(),
+            progress: self.live.events.save_progress()?,
+            played_ticks: self.live.play_time.total(),
         })
     }
 }
@@ -153,7 +110,7 @@ impl FieldCheckpoint {
             position: [0.; 3],
             heading: 0.,
             camera: None,
-            progress: SavedProgress::new(crate::menu_fixture::fixture().2),
+            progress: SavedProgress::new(crate::menu_fixture::fixture().1),
             played_ticks: 0,
         }
     }
@@ -161,66 +118,126 @@ impl FieldCheckpoint {
     pub fn starts_new_game_plus(&self) -> bool {
         self.new_game_plus && self.progress.party.new_game_plus.cleared
     }
+    fn valid_pose(&self) -> bool {
+        self.position.iter().all(|v| v.is_finite())
+            && self.heading.is_finite()
+            && (0.0..360.0).contains(&self.heading)
+    }
+
     pub(crate) fn validate_location(&self) -> Result<()> {
-        ensure!(
-            (!self.new_game_plus || self.progress.party.new_game_plus.cleared)
-                && self.position.iter().all(|v| v.is_finite())
-                && self.heading.is_finite()
-                && (0.0..360.0).contains(&self.heading),
-            "invalid saved field location"
-        );
+        ((!self.new_game_plus || self.progress.party.new_game_plus.cleared) && self.valid_pose())
+            .require("invalid saved field location")?;
         if let Some(camera) = &self.camera {
             camera.validate().map_err(anyhow::Error::msg)?;
         }
         Ok(())
     }
-    /// Check the saved pose after setup restores platforms and placed blocks.
-    pub fn validate_ground(&self, field: &FieldSession) -> Result<()> {
+    /// Wait for a complete normal tick between two valid checkpoints. A pose
+    /// update can queue another touch event even after control first returns.
+    pub fn settle(&self, field: &mut FieldSession) -> Result<()> {
+        let mut controlled = field.checkpoint().is_ok();
+        for tick in 1..=120 {
+            let world = &field.events.world;
+            (!world.blocked_by_movie()
+                && world.dialogue.values().all(|d| !d.operation.is_pending())
+                && world.choices.values().all(|c| !c.operation.is_pending())
+                && world.field_transition.is_none())
+            .require("saved progression restarts a foreground event")?;
+            field.step(FieldInput::default())?;
+            let next = field.checkpoint();
+            if controlled && next.is_ok() {
+                break;
+            }
+            if tick == 120 {
+                next.context("saved field did not return player control")?;
+                anyhow::bail!("saved field did not keep control through a complete update");
+            }
+            controlled = next.is_ok();
+        }
+        // Unplaced blocks and platforms can change the walkable area during setup.
         if !self.starts_new_game_plus() {
             let ground = field.walkmesh.with_world_actors(&field.events.world);
-            ensure!(
-                ground.resolve_motion(self.position).is_some(),
-                "saved player position is outside the field ground"
-            );
+            ground
+                .resolve_motion(self.position)
+                .is_some()
+                .require("saved player position is outside the field ground")?;
         }
+        // Setup builds transient actors and services against a private copy of the
+        // saved progress. Its writes and random draws are construction-only. Keep
+        // the event clock advancing so waits and effect timestamps stay coherent,
+        // then publish the captured progress before ordinary gameplay resumes.
+        let data = field
+            .events
+            .resources()
+            .session()
+            .cloned()
+            .context("missing saved field session")?;
+        field.events.restore_progress(&self.progress, &data)?;
+        let world = &mut field.events.world;
+        let player = world
+            .actors
+            .get_mut(&world.controlled_actor)
+            .context("saved field has no controlled actor")?;
+        // Setup advances ground correction. A save made while walking on a slope
+        // must resume at its captured pose, before the next ordinary physics step.
+        player.position = self.position;
+        player.face(self.heading);
+        player.motion = None;
+        if let Some(animation) = &mut player.animation {
+            animation.blend_ticks = 0;
+        }
+        world
+            .field_camera
+            .as_mut()
+            .context("saved field has no camera")?
+            .snap_follow_view(&world.actors);
+        // restore_progress also reinstates the saved party's travel clocks.
+        field.play_time = crate::clock::PlayTime::resume(self.played_ticks);
         Ok(())
     }
 
     pub fn entry(
         self,
-        assets: &FieldAssets,
-        data: Arc<resonance_content::session::SessionData>,
+        field: &Prepared,
         available_fields: resonance_content::field::document::Catalogue,
     ) -> Result<FieldEntry> {
         self.validate_location()?;
-        ensure!(
-            self.field == assets.key,
-            "saved field differs from prepared field"
-        );
+        (self.field == field.assets.key).require("saved field differs from prepared field")?;
+        let kind = if self.starts_new_game_plus() {
+            EntryKind::Arrival
+        } else {
+            EntryKind::Restore
+        };
+        self.instantiate(&field.menu.session, available_fields, kind)
+    }
+
+    /// Scripted arrivals can start above the floor, without save-only
+    /// progression and scene checks.
+    pub fn arrival(
+        self,
+        data: &resonance_content::session::SessionData,
+        available_fields: resonance_content::field::document::Catalogue,
+    ) -> Result<FieldEntry> {
+        self.valid_pose().require("invalid scene entry location")?;
+        self.instantiate(data, available_fields, EntryKind::Arrival)
+    }
+
+    fn instantiate(
+        self,
+        data: &resonance_content::session::SessionData,
+        available_fields: resonance_content::field::document::Catalogue,
+        kind: EntryKind,
+    ) -> Result<FieldEntry> {
         Ok(FieldEntry {
-            effect_palette: Default::default(),
-            rising_light_destination: None,
-            services: None,
-            attachments: Default::default(),
             allow_incomplete_scripts: self.allow_incomplete_scripts,
-            kind: if self.starts_new_game_plus() {
-                super::EntryKind::Arrival
-            } else {
-                super::EntryKind::Restore
-            },
+            kind,
             play_time: crate::clock::PlayTime::resume(self.played_ticks),
-            persistent: self.progress.into_state(&data)?,
-            data: Some(data),
-            menu_data: None,
-            menu_files: Default::default(),
-            menu_scripts: None,
-            skits: None,
-            text: Default::default(),
+            persistent: self.progress.into_state(data)?,
             available_fields,
             position: self.position,
             heading: self.heading,
-            idle_animation: None,
             camera: self.camera.map(super::CameraEntry::Restore),
+            ..Default::default()
         })
     }
 }
@@ -230,13 +247,13 @@ mod tests {
     use super::FieldCheckpoint;
     use resonance_events::{
         GameplayRandom,
-        camera::{CameraRig, EntryCamera},
+        camera::{CameraRig, FieldCamera},
     };
 
     #[test]
     fn checkpoint_roundtrip_requires_playtime_and_gameplay_random() {
         let mut camera = CameraRig::default();
-        *camera.current_mut() = EntryCamera::following(1).camera;
+        *camera.current_mut() = FieldCamera::following(1);
         let mut checkpoint = FieldCheckpoint::fixture();
         checkpoint.camera = Some(camera.settings(1).unwrap());
         checkpoint.played_ticks = 1234;

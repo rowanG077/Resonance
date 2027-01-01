@@ -1,112 +1,18 @@
 //! Replay a free-control save offline or through a silent live window.
-use anyhow::{Context as ContextExt, Result, ensure};
-use std::path::PathBuf;
+#[path = "common/replay.rs"]
+mod replay;
 
-struct Args {
-    save: PathBuf,
-    spec: PathBuf,
-    output: PathBuf,
-    root: PathBuf,
-    resolution: resonance_presentation::Resolution,
-    save_directory: Option<PathBuf>,
-    mods: Vec<PathBuf>,
-    paranoid: bool,
-    window: bool,
-}
-
-impl Args {
-    fn parse(mut args: impl Iterator<Item = String>) -> Result<Self> {
-        let mut positionals = Vec::new();
-        let mut save_directory = None;
-        let mut mods = Vec::new();
-        let mut paranoid = false;
-        let mut window = false;
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "--window" => {
-                    ensure!(!window, "duplicate --window");
-                    window = true;
-                }
-                "--mod" => {
-                    let path = args.next().context("--mod PATH")?;
-                    ensure!(!path.starts_with("--"), "--mod PATH");
-                    mods.push(PathBuf::from(path));
-                }
-                "--save-directory" => {
-                    ensure!(save_directory.is_none(), "duplicate --save-directory");
-                    let path = args.next().context("--save-directory PATH")?;
-                    ensure!(!path.starts_with("--"), "--save-directory PATH");
-                    save_directory = Some(PathBuf::from(path));
-                }
-                "--paranoid" => {
-                    ensure!(!paranoid, "duplicate --paranoid");
-                    paranoid = true;
-                }
-                _ => {
-                    ensure!(!arg.starts_with("--"), "unknown option {arg}");
-                    positionals.push(arg);
-                }
-            }
-        }
-        let mut args = positionals.into_iter();
-        let save = args.next().context(
-            "SAVE REPLAY.json OUTPUT [COOKED_ROOT] [WIDTHxHEIGHT] [--mod PATH] [--save-directory PATH] [--paranoid] [--window]",
-        )?.into();
-        let spec = args.next().context("REPLAY.json")?.into();
-        let output = args.next().context("OUTPUT")?.into();
-        let root = args
-            .next()
-            .unwrap_or_else(|| "local/steam-assets".into())
-            .into();
-        let resolution = args
-            .next()
-            .map(|s| s.parse())
-            .transpose()
-            .map_err(anyhow::Error::msg)?
-            .unwrap_or_default();
-        ensure!(args.next().is_none(), "unexpected replay argument");
-        Ok(Self {
-            save,
-            spec,
-            output,
-            root,
-            resolution,
-            save_directory,
-            mods,
-            paranoid,
-            window,
-        })
-    }
-}
-
-fn main() -> Result<()> {
-    let args = Args::parse(std::env::args().skip(1))?;
-    let record = if args.window {
-        resonance_presentation::record_checkpoint_window
-    } else {
-        resonance_presentation::record_checkpoint
-    };
-    record(
-        &args.root,
-        &args.save,
-        &args.output,
-        &serde_json::from_slice(&std::fs::read(args.spec)?)?,
-        resonance_presentation::CheckpointRecordingOptions {
-            resolution: args.resolution,
-            save_directory: args.save_directory.as_deref(),
-            mods: &args.mods,
-            paranoid: args.paranoid,
-            gamepad: false,
-        },
-    )
+fn main() -> anyhow::Result<()> {
+    replay::run(true)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::path::PathBuf;
 
-    fn parse(args: &[&str]) -> Result<Args> {
-        Args::parse(args.iter().map(|arg| (*arg).to_owned()))
+    fn parse(args: &[&str]) -> anyhow::Result<resonance_presentation::CheckpointRecordingOptions> {
+        super::replay::parse(args.iter().map(|arg| (*arg).to_owned()), true)
+            .map(|(options, _)| options)
     }
 
     #[test]
@@ -129,12 +35,11 @@ mod tests {
             "patch",
         ])
         .unwrap();
-        assert!(strict.paranoid);
-        assert_eq!(strict.mods, [PathBuf::from("base"), PathBuf::from("patch")]);
-        assert_eq!(strict.save_directory, Some(PathBuf::from("slots")));
-        assert_eq!(
-            strict.resolution,
-            resonance_presentation::Resolution::default()
+        resonance_content::observe!(
+            strict.paranoid,
+            strict.mods => [PathBuf::from("base"), PathBuf::from("patch")],
+            strict.saves.directory => Some(PathBuf::from("slots")),
+            strict.resolution => resonance_presentation::Resolution::default(),
         );
     }
 

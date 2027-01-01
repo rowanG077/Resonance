@@ -1,9 +1,12 @@
 //! The shared sprite UVs and timings match. Only the artwork needs replacing.
-use crate::{compression, field_settings, output};
-use anyhow::Result;
-use std::path::Path;
+use crate::prelude::*;
+use crate::{compression, field_settings};
 
-pub(super) fn install(source: &mut super::Disc, _: &Path, output: &Path) -> Result<usize> {
+pub(super) fn install(
+    source: &mut super::Disc,
+    _: output::Inputs<'_>,
+    output: &Path,
+) -> Result<usize> {
     let effects = compression::cabinet(&source.read("effect.cab")?)?;
     let sand = source.read("sand.tpl")?;
     write_atlas(output, "dust", &sand, 0)?;
@@ -20,5 +23,5 @@ pub(super) fn install(source: &mut super::Disc, _: &Path, output: &Path) -> Resu
 
 fn write_atlas(output: &Path, role: &str, tpl: &[u8], index: usize) -> Result<()> {
     let bytes = super::lossless_texture(tpl, index)?;
-    output::write(&output.join(field_settings::path(role)), &bytes)
+    output.save_bytes(field_settings::path(role), &bytes)
 }

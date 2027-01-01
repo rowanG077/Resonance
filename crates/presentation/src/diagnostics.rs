@@ -10,16 +10,16 @@ pub(crate) fn policy(world: &bevy::prelude::World) -> resonance_content::diagnos
     )
 }
 
+use crate::prelude::*;
 use bevy::prelude::*;
 use std::{
     collections::VecDeque,
     fmt::{self, Write as _},
-    path::PathBuf,
-    sync::{Arc, Mutex, OnceLock, RwLock},
-    time::{Duration, Instant},
+    sync::{Mutex, RwLock},
 };
 
-static CRASH_CONTEXT: OnceLock<RwLock<CrashContext>> = OnceLock::new();
+static CRASH_CONTEXT: std::sync::LazyLock<RwLock<CrashContext>> =
+    std::sync::LazyLock::new(Default::default);
 const STARTUP: &str = "No game snapshot yet (startup), or snapshot is being updated";
 
 /// Retained outside the app so its original error and backtrace survive world teardown.
@@ -27,24 +27,19 @@ const STARTUP: &str = "No game snapshot yet (startup), or snapshot is being upda
 pub(super) struct FatalErrors(Arc<Mutex<Option<anyhow::Error>>>);
 
 impl FatalErrors {
-    fn record(&self, scope: &str, error: anyhow::Error) {
-        let error = report_error(scope, error);
+    fn retained(&self) -> std::sync::MutexGuard<'_, Option<anyhow::Error>> {
         self.0
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get_or_insert(error);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn record(&self, scope: &str, error: anyhow::Error) {
+        let error = report_error(scope, error);
+        self.retained().get_or_insert(error);
     }
 
     pub(super) fn finish(&self, result: anyhow::Result<()>) -> anyhow::Result<()> {
-        if let Some(error) = self
-            .0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take()
-        {
-            return Err(error);
-        }
-        result
+        self.retained().take().map_or(result, Err)
     }
 }
 
@@ -119,15 +114,8 @@ impl fmt::Write for Text {
         }
         const MARKER: &str = "\n[context truncated]";
         let budget = self.limit.saturating_sub(MARKER.len());
-        let mut end = self.value.len().min(budget);
-        while !self.value.is_char_boundary(end) {
-            end -= 1;
-        }
-        self.value.truncate(end);
-        let mut end = text.len().min(budget - self.value.len());
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
+        self.value.truncate(self.value.floor_char_boundary(budget));
+        let end = text.floor_char_boundary(budget - self.value.len());
         self.value.push_str(&text[..end]);
         self.value.push_str(MARKER);
         self.truncated = true;
@@ -190,22 +178,21 @@ impl CrashContext {
     }
 }
 
-fn context() -> &'static RwLock<CrashContext> {
-    CRASH_CONTEXT.get_or_init(|| RwLock::new(CrashContext::default()))
+fn context() -> std::sync::RwLockWriteGuard<'static, CrashContext> {
+    CRASH_CONTEXT
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub(super) fn remember_failure(scope: &str, error: &dyn std::fmt::Display) {
     let failure = Text::format(1024, format_args!("{scope}: {error}"));
-    context()
-        .write()
-        .unwrap_or_else(|error| error.into_inner())
-        .remember_failure(failure);
+    context().remember_failure(failure);
 }
 
 /// Publish the latest completed snapshot for the separate native crash monitor.
 /// The path belongs to its private temporary directory, removed on normal exit.
 pub fn write_crash_context_to(path: PathBuf) -> std::io::Result<()> {
-    let mut state = context().write().unwrap_or_else(|error| error.into_inner());
+    let mut state = context();
     state.file = Some(path);
     state.publish(&state.snapshot())
 }
@@ -213,7 +200,7 @@ pub fn write_crash_context_to(path: PathBuf) -> std::io::Result<()> {
 /// Copied ahead of time, never inspect Bevy worlds from a panic/signal handler.
 /// A render or preparation thread can panic while the main world is borrowed.
 pub fn crash_context() -> String {
-    context()
+    CRASH_CONTEXT
         .try_read()
         .map_or_else(|_| STARTUP.into(), |state| state.snapshot())
 }
@@ -257,25 +244,26 @@ fn describe(world: &World) -> String {
         let _ = writeln!(snapshot, "Presentation tick: {}", clock.0.tick());
     }
     if let Some(session) = world.get_resource::<crate::new_game::Session>() {
-        let events = session.events();
+        let events = &session.events;
         owners = Some(events);
-        let player = events.world.actors.get(&events.world.controlled_actor);
+        let scene = &events.world;
+        let player = scene.actors.get(&scene.controlled_actor);
+        let name = if session.is_field() {
+            "field"
+        } else {
+            "overworld"
+        };
         let _ = writeln!(
             snapshot,
             "Actors: {}; controlled actor: {}; position: {:?}; party: {:?}",
-            events.world.actors.len(),
-            events.world.controlled_actor,
+            scene.actors.len(),
+            scene.controlled_actor,
             player.map(|actor| actor.position),
-            events.world.party.as_ref().map(|party| &party.formation)
+            scene.party.as_ref().map(|party| &party.formation)
         );
         let _ = writeln!(
             snapshot,
-            "Scene: {}; field: {}; event tick: {}; story: {:?}; player control: {}; ready: {}\nMenu: {:?}\nTransitions: field={:?}, world={:?}",
-            if session.is_field() {
-                "field"
-            } else {
-                "overworld"
-            },
+            "Scene: {name}; field: {}; event tick: {}; story: {:?}; player control: {}; ready: {}\nMenu: {:?}\nTransitions: field={:?}, world={:?}",
             session.scene_name(),
             events.tick(),
             events.memory().read(
@@ -285,8 +273,8 @@ fn describe(world: &World) -> String {
             events.player_has_control(),
             session.ready_for_field,
             session.menu().map(resonance_game::menu::Menu::page),
-            events.world.field_transition,
-            events.world.world_transition
+            scene.field_transition,
+            scene.world_transition
         );
     } else if let Some(events) = world.get_resource::<crate::Events>() {
         let _ = writeln!(snapshot, "Scene: title; tick: {}", events.0.tick());
@@ -335,10 +323,7 @@ fn describe(world: &World) -> String {
 /// Force a breadcrumb at a publication or recovery boundary.
 pub(super) fn record(world: &World, log: bool) {
     let scene = describe(world);
-    let snapshot = context()
-        .write()
-        .unwrap_or_else(|error| error.into_inner())
-        .record(scene);
+    let snapshot = context().record(scene);
     if log {
         info!(target: "resonance::context", "Game context:\n{snapshot}");
     }
@@ -347,12 +332,13 @@ pub(super) fn record(world: &World, log: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestApp;
 
     #[test]
     fn first_fatal_error_survives_world_teardown_with_its_cause_and_backtrace() {
         let mut app = App::new();
         install(&mut app);
-        let failures = app.world().resource::<FatalErrors>().clone();
+        let failures = app.read_resource::<FatalErrors>().clone();
         let error = anyhow::Error::new(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "bad movie frame",
@@ -377,7 +363,7 @@ mod tests {
     fn system_failure_preserves_the_error_without_a_logging_subscriber() {
         let mut app = App::new();
         install(&mut app);
-        let failures = app.world().resource::<FatalErrors>().clone();
+        let failures = app.read_resource::<FatalErrors>().clone();
         app.add_systems(Update, |mut failure: Fatal| {
             failure.fail(
                 "title script",
@@ -425,8 +411,7 @@ mod tests {
         // Failure paths can hold a removed owner, then retire its scene.
         context.remember_failure("battle: state=Active; setup=Formation(77); seed=1234".into());
         let failure = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(failure, context.snapshot());
-        assert!(failure.contains("map: 332"));
+        resonance_content::observe!(failure => context.snapshot(), failure.contains("map: 332"));
         context.record("Scene: title".into());
         let snapshot = context.snapshot();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), snapshot);

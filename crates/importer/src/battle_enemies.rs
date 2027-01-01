@@ -1,0 +1,146 @@
+//! Steam enemy packages contain a halfword section directory and absolute member pointers.
+use crate::{
+    battle_martial::Catalogue, battle_profiles, battle_voices, monsters::Enemy, prelude::*,
+};
+use resonance_content::{
+    action, arte,
+    battle_action::{EnemyActions, EnemyEvent, EnemyExecution},
+};
+
+mod carried;
+mod commands;
+mod owner;
+mod poses;
+mod presentation;
+mod rules;
+pub(crate) use carried::{bind_effects as bind_carried_effects, trail_material};
+pub(crate) use owner::cook;
+
+type ArteKeys = NativeBindings<arte::document::Entry>;
+
+struct ActionBindings<'a> {
+    job: Import<'a>,
+    banks: battle_voices::EnemyBanks,
+    martial: &'a Catalogue,
+    artes: &'a crate::techniques::Artes,
+    audio: &'a crate::battle_audio::Audio<'a>,
+}
+
+fn action_key(owner: &str, index: usize) -> Result<action::Key> {
+    action::Key::new(format!("battle/artes/enemies/{owner}/action-{}", index + 1))
+}
+
+fn byte(data: &[u8], at: usize) -> Result<u8> {
+    data.get(at).copied().context("truncated enemy byte")
+}
+fn float(data: &[u8], at: usize) -> Result<f32> {
+    le::Floats(data, "native enemy number").get(at)
+}
+
+fn attachment_slot(name: &str) -> Option<u8> {
+    let (prefix, suffix) = name.split_at_checked(2)?;
+    if prefix.eq_ignore_ascii_case("kk") {
+        suffix.get(..2)?.parse().ok()
+    } else {
+        None
+    }
+}
+
+fn physical_effect(bytes: &[u8], effect: u16) -> Result<u16> {
+    let start = word(bytes, 0x1cc)? as usize;
+    (start >= 0x1f8).require("physical contact has no enemy effect bank")?;
+    // Aliases may address the original bounded package tail beyond the bank's
+    // declared roots. Do not bound this read by the next member.
+    let bank = lookup!(bytes[start..] => "enemy effect bank exceeds package")?;
+    (bank.starts_with(b"ef1\0") && bank.len() >= 40).require("invalid enemy effect bank")?;
+    if effect < u16::from(bank[4]) {
+        return Ok(effect);
+    }
+    let table = word(bank, 24)? as usize;
+    let offset = half(bank, table + usize::from(effect) * 2)? as i16;
+    (offset == half(bank, table)? as i16)
+        .require_with(|| format!("physical contact effect {effect} is not an empty alias"))?;
+    let program = (word(bank, 12)? as usize)
+        .checked_add_signed(isize::from(offset))
+        .context("physical contact alias exceeds bank")?;
+    (bank.get(program..program + 8) == Some(&[0, 0, 254, 0, 0, 0, 0, 0]))
+        .require_with(|| format!("physical contact effect {effect} aliases a nonempty program"))?;
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focused_update_retires_only_changed_enemy_action_translations() -> Result<()> {
+        use crate::{Language, translations};
+        use crate::{
+            descriptor,
+            publication::{cook_library, update_library},
+        };
+        use resonance_content::{library::Library, localization};
+
+        let source = tempfile::tempdir()?;
+        let library = tempfile::tempdir()?;
+        let root = library.path();
+        let changed = action_key("test", 0)?;
+        let removed = action_key("test", 1)?;
+        let other = action_key("other", 0)?;
+        let track = |text: &str| -> Result<EnemyExecution> {
+            let notice = serde_json::json!({"notice":{"text":text,"duration":5}});
+            Ok(serde_json::from_value(serde_json::json!({"attack":{
+                "duration":10,"recovery_ticks":2,"recovery_pose":{"clip":"idle"},
+                "events":[[0,{"skill_presentation":{"event":notice}}]]
+            }}))?)
+        };
+        let publish = |stage: &Path, keys: &[&action::Key], text: &str| -> Result<()> {
+            for key in keys {
+                let track = Box::new(track(text)?);
+                stage.action(key, action::Execution::Enemy { track })?;
+            }
+            Ok(())
+        };
+        cook_library(source.path(), root, |stage| {
+            descriptor::cook(stage)?;
+            let keys = [&changed, &removed, &other];
+            publish(stage, &keys, "Incoming")?;
+            translations::stage(Language::French, stage, |localized| {
+                publish(localized, &keys, "Attention")
+            })
+        })?;
+        assert!(root.join("battle/enemies/test.collection.jsonc").is_file());
+        let french = |key: &action::Key| localization::path(Language::French, &key.entry_path());
+        update_library(source.path(), root, |inputs, stage| {
+            assert!(inputs.optional_bytes(&french(&changed))?.is_some());
+            publish(stage, &[&changed], "Stop")?;
+            Ok(vec![removed.entry_path()])
+        })?;
+        assert!(root.optional_bytes(&removed.entry_path())?.is_none());
+        for key in [&changed, &removed] {
+            assert!(root.optional_bytes(&french(key))?.is_none());
+        }
+        let localized = Library::open_with_languages(root, &[], "french", "english")?;
+        for (key, expected) in [(&changed, "Stop"), (&other, "Attention")] {
+            let action = localized.snapshot().capture_resource(key)?;
+            observe!(
+                action.enemy().context("missing attack")?.events() => track(expected)?.events(),
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn physical_effect_aliases_require_the_original_empty_program() -> Result<()> {
+        let mut bytes = native_row!(0x1f8; 0x1cc => 0x1f8u32).to_vec();
+        bytes.extend(native_row!(64;
+            0 => u32::from_le_bytes(*b"ef1\0"), 4 => 2u8, 12 => 40u32, 24 => 48u32,
+            42 => 254u8, 54 => 8u16,
+        ));
+        let lookup = |id| physical_effect(&bytes, id);
+        observe!(lookup(1)? => 1, lookup(2)? => 0, lookup(3).is_err());
+        bytes[0x1f8 + 42] = 0;
+        assert!(physical_effect(&bytes, 2).is_err());
+        Ok(())
+    }
+}

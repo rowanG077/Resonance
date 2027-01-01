@@ -1,8 +1,6 @@
 //! Health-triggered speech retains combat while ducking other actors' voices.
-use crate::{
-    Actor, ActorId, ActorSet, Battle, BattlePhase, Cue, PreparedBattle, Side, Sound, VoicePriority,
-};
-use anyhow::{Result, ensure};
+use crate::prelude::*;
+use crate::{ActorSet, BattlePhase, PreparedBattle, VoicePriority};
 use resonance_content::battle_enemy::ConversationTiming;
 
 const LINE_TAIL: u32 = 30;
@@ -31,17 +29,17 @@ pub(crate) struct State {
 
 #[derive(Clone)]
 struct Playing {
-    definition: EnemyConversation,
-    next: usize,
+    owner: ActorId,
+    spaced: bool,
+    lines: std::vec::IntoIter<EnemyConversationLine>,
+    previous: Option<ActorId>,
     remaining: u32,
     auto_disabled: bool,
 }
 
 impl State {
     pub(crate) fn active(&self, actor: ActorId) -> bool {
-        self.playing
-            .as_ref()
-            .is_some_and(|playing| playing.definition.actor == actor)
+        self.playing.as_ref().is_some_and(|p| p.owner == actor)
     }
 
     pub(crate) fn new(pending: Vec<EnemyConversation>) -> Self {
@@ -51,39 +49,9 @@ impl State {
         }
     }
 
-    fn advance(&mut self, actors: &mut [Actor], voice_busy: Option<ActorSet>, cues: &mut Vec<Cue>) {
-        if let Some(playing) = &mut self.playing {
-            if playing.advance(actors, voice_busy, cues) {
-                self.finish(actors, cues);
-            }
-        } else if let Some(index) = self.pending.iter().position(|definition| {
-            let actor = &actors[definition.actor.index()];
-            actor.available() && actor.hp_percent() <= i16::from(definition.hp_percent)
-        }) {
-            let definition = self.pending.remove(index);
-            let owner = definition.actor;
-            let spaced = definition.timing == ConversationTiming::Spaced;
-            voice_volumes(
-                actors.len(),
-                if spaced { DUCK_PERCENT } else { 50 },
-                (!spaced).then_some(owner),
-                cues,
-            );
-            self.playing = Some(Playing {
-                definition,
-                next: 0,
-                remaining: 0,
-                auto_disabled: std::mem::replace(
-                    &mut actors[owner.index()].guard.auto_disabled,
-                    true,
-                ),
-            });
-        }
-    }
-
     pub(crate) fn finish(&mut self, actors: &mut [Actor], cues: &mut Vec<Cue>) {
         if let Some(playing) = self.playing.take() {
-            actors[playing.definition.actor.index()].guard.auto_disabled = playing.auto_disabled;
+            actors[playing.owner].guard.auto_disabled = playing.auto_disabled;
             voice_volumes(actors.len(), 100, None, cues);
         }
     }
@@ -91,40 +59,95 @@ impl State {
 
 impl PreparedBattle {
     pub fn with_enemy_conversations(mut self, definitions: Vec<EnemyConversation>) -> Result<Self> {
-        let mut owners = std::collections::BTreeSet::new();
+        let mut owners = ActorSet::default();
         for definition in &definitions {
-            ensure!(
-                self.actors
-                    .get(definition.actor.index())
-                    .is_some_and(|a| a.side == Side::Enemy)
-                    && owners.insert(definition.actor)
-                    && definition.hp_percent <= 100
-                    && !definition.lines.is_empty()
-                    && definition
-                        .lines
-                        .iter()
-                        .all(|line| self.actors.get(line.speaker.index()).is_some()),
-                "invalid enemy conversation owner, health or speaker"
-            );
+            let owner = self.actors.get(definition.actor.index());
+            let known = |line: &EnemyConversationLine| line.speaker.index() < self.actors.len();
+            (owner.is_some_and(|a| a.side == Side::Enemy)
+                && !owners.contains(definition.actor)
+                && definition.hp_percent <= 100
+                && !definition.lines.is_empty()
+                && definition.lines.iter().all(known))
+            .require("invalid enemy conversation owner, health or speaker")?;
+            owners.insert(definition.actor);
         }
-        self.resources.enemy_conversations = definitions;
+        self.enemy_conversations = definitions;
         Ok(self)
     }
 }
 
 impl Battle {
-    pub(crate) fn advance_enemy_conversations(
-        &mut self,
-        voice_busy: Option<ActorSet>,
-        cues: &mut Vec<Cue>,
-    ) {
+    pub(crate) fn advance_enemy_conversations(&mut self, voice_busy: Option<ActorSet>) {
         if self.phase() != BattlePhase::Combat || self.unison.active() {
             return;
         }
-        let first_cue = cues.len();
-        self.enemy_conversations
-            .advance(&mut self.actors, voice_busy, cues);
-        self.record_voice_requests(&cues[first_cue..]);
+        let actors = &mut self.actors;
+        let state = &mut self.enemy_conversations;
+        let Some(p) = &mut state.playing else {
+            let ready = |d: &EnemyConversation| {
+                let actor = &actors[d.actor];
+                actor.available() && actor.hp_percent() <= i16::from(d.hp_percent)
+            };
+            if let Some(i) = state.pending.iter().position(ready) {
+                let d = state.pending.remove(i);
+                let owner = d.actor;
+                let spaced = d.timing == ConversationTiming::Spaced;
+                let guard = &mut actors[owner].guard;
+                let p = Playing {
+                    owner,
+                    spaced,
+                    lines: d.lines.into_iter(),
+                    previous: None,
+                    remaining: 0,
+                    auto_disabled: std::mem::replace(&mut guard.auto_disabled, true),
+                };
+                p.duck(actors.len(), (!spaced).then_some(owner), &mut self.cues);
+                state.playing = Some(p);
+            }
+            return;
+        };
+        p.remaining = p.remaining.saturating_sub(1);
+        if p.remaining > 0 {
+            return;
+        }
+        // Continuous speech releases combat on the update after the final request,
+        // while its audio continues independently.
+        if p.lines.as_slice().is_empty() {
+            state.finish(actors, &mut self.cues);
+            return;
+        }
+        if !p.spaced
+            && p.previous
+                .zip(voice_busy)
+                .is_some_and(|(id, busy)| busy.contains(id))
+        {
+            return;
+        }
+        let line = p.lines.next().unwrap();
+        let id = line.speaker;
+        let previous = p.previous.replace(id).unwrap_or(p.owner);
+        if p.spaced || previous != id {
+            p.duck(actors.len(), Some(id), &mut self.cues);
+        }
+        p.remaining = match (p.spaced, voice_busy, p.lines.len()) {
+            (true, ..) => u32::from(line.ticks) + LINE_TAIL,
+            (false, None, 1..) => u32::from(line.ticks),
+            _ => 0,
+        };
+        if actors[id].available()
+            && let Some(sound) = line.sound
+        {
+            let cue = self.actors[id].voice(
+                id,
+                sound,
+                VoicePriority::Conversation,
+                None,
+                true,
+                Default::default(),
+            );
+            self.record_voice(id);
+            self.cues.push(cue);
+        }
     }
 }
 
@@ -139,76 +162,43 @@ fn voice_volumes(actors: usize, percent: u8, speaker: Option<ActorId>, cues: &mu
 }
 
 impl Playing {
-    fn advance(
-        &mut self,
-        actors: &[Actor],
-        voice_busy: Option<ActorSet>,
-        cues: &mut Vec<Cue>,
-    ) -> bool {
-        let owner = self.definition.actor;
-        let spaced = self.definition.timing == ConversationTiming::Spaced;
-        self.remaining = self.remaining.saturating_sub(1);
-        if self.remaining != 0 {
-            return false;
-        }
-        // Continuous speech releases combat on the update after the final request,
-        // while its audio continues independently.
-        let Some(line) = self.definition.lines.get(self.next) else {
-            return true;
-        };
-        let previous = self
-            .next
-            .checked_sub(1)
-            .map(|index| self.definition.lines[index].speaker);
-        let voice_playing =
-            previous.is_some_and(|speaker| voice_busy.is_some_and(|busy| busy.contains(speaker)));
-        if !spaced && voice_playing {
-            return false;
-        }
-        if spaced || previous.unwrap_or(owner) != line.speaker {
-            voice_volumes(
-                actors.len(),
-                if spaced { DUCK_PERCENT } else { 50 },
-                Some(line.speaker),
-                cues,
-            );
-        }
-        let speaker = &actors[line.speaker.index()];
-        if speaker.available()
-            && let Some(sound) = line.sound
-        {
-            cues.push(Cue::Voice {
-                action: None,
-                actor: line.speaker,
-                sound,
-                priority: VoicePriority::Conversation,
-                position: speaker.audio_position(),
-                centered: true,
-                timing: Default::default(),
-            });
-        }
-        self.next += 1;
-        self.remaining = if spaced {
-            u32::from(line.ticks) + LINE_TAIL
-        } else if voice_busy.is_none() && self.next < self.definition.lines.len() {
-            u32::from(line.ticks)
-        } else {
-            0
-        };
-        false
+    fn duck(&self, n: usize, speaker: Option<ActorId>, cues: &mut Vec<Cue>) {
+        let percent = if self.spaced { DUCK_PERCENT } else { 50 };
+        voice_volumes(n, percent, speaker, cues);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ActorAvailability, BattleInput};
+    use crate::tests::prelude::*;
+    use crate::{
+        ActorAvailability::Dead,
+        BattleInput,
+        Side::{Enemy, Party},
+    };
+    use ConversationTiming::{Continuous, Spaced};
+
+    const PLAYER: ActorId = ActorId(0);
+    const BOSS: ActorId = ActorId(1);
+    const OTHER: ActorId = ActorId(2);
+
+    fn restored_volume() -> [Cue; 2] {
+        [PLAYER, BOSS].map(|actor| Cue::VoiceVolume {
+            actor,
+            percent: 100,
+        })
+    }
+
+    fn exchange() -> Result<Battle> {
+        battle(&[Party, Enemy], vec![conversation(BOSS, &[BOSS, PLAYER])])
+    }
 
     fn conversation(actor: ActorId, speakers: &[ActorId]) -> EnemyConversation {
         EnemyConversation {
             actor,
             hp_percent: 100,
-            timing: ConversationTiming::Continuous,
+            timing: Continuous,
             lines: speakers
                 .iter()
                 .enumerate()
@@ -222,199 +212,114 @@ mod tests {
     }
 
     fn battle(sides: &[Side], conversations: Vec<EnemyConversation>) -> Result<Battle> {
-        PreparedBattle::new(
-            sides
-                .iter()
-                .map(|&side| (crate::tests::actor(side), Default::default()))
-                .collect(),
-            Default::default(),
-            1,
-        )?
-        .with_enemy_conversations(conversations)?
-        .finish()
+        prepare_actors(sides.iter().copied(), 1)
+            .with_enemy_conversations(conversations)?
+            .finish()
     }
 
-    #[test]
-    fn continuous_exchange_waits_between_lines_and_releases_combat_during_the_final_line()
-    -> Result<()> {
-        let mut battle = battle(
-            &[Side::Party, Side::Enemy],
-            vec![conversation(ActorId(1), &[ActorId(1), ActorId(0)])],
-        )?;
-        let step = |battle: &mut Battle, speaker: Option<ActorId>| -> Result<Vec<Cue>> {
-            let mut busy = crate::ActorSet::default();
-            if let Some(speaker) = speaker {
-                busy.insert(speaker);
-            }
-            Ok(battle
-                .step(BattleInput {
-                    voice_busy: Some(busy),
-                    ..Default::default()
-                })?
-                .cues)
+    use crate::BattleResult::{Defeat, Escaped, Victory};
+    use std::iter::repeat_n;
+
+    fn voices(b: &mut Battle, speaker: Option<ActorId>) -> Result<Vec<Cue>> {
+        let mut busy = crate::ActorSet::default();
+        if let Some(id) = speaker {
+            busy.insert(id);
+        }
+        let input = BattleInput {
+            voices: Some(crate::VoiceActivity {
+                announcements: busy,
+                occupied: busy,
+            }),
+            ..Default::default()
         };
-        step(&mut battle, None)?;
-        assert!(step(&mut battle, None)?.iter().any(|cue| matches!(
-            cue,
-            Cue::Voice {
-                actor: ActorId(1),
-                ..
-            }
-        )));
-        for _ in 0..5 {
-            assert!(step(&mut battle, Some(ActorId(1)))?.is_empty());
-        }
-        let cues = step(&mut battle, None)?;
-        assert!(cues.iter().any(|cue| matches!(
-            cue,
-            Cue::Voice {
-                actor: ActorId(0),
-                ..
-            }
-        )));
-        assert!(cues.iter().any(|cue| matches!(
-            cue,
-            Cue::VoiceVolume {
-                actor: ActorId(0),
-                percent: 100
-            }
-        )));
-        assert!(battle.enemy_conversations.active(ActorId(1)));
-        assert!(battle.actors[1].guard.auto_disabled);
-        assert_eq!(
-            step(&mut battle, Some(ActorId(0)))?,
-            vec![
-                Cue::VoiceVolume {
-                    actor: ActorId(0),
-                    percent: 100
-                },
-                Cue::VoiceVolume {
-                    actor: ActorId(1),
-                    percent: 100
-                },
-            ]
-        );
-        assert!(!battle.enemy_conversations.active(ActorId(1)));
-        assert!(!battle.actors[1].guard.auto_disabled);
-        for _ in 0..5 {
-            assert!(step(&mut battle, Some(ActorId(0)))?.is_empty());
-        }
-        Ok(())
+        Ok(b.step(input)?.cues)
     }
 
-    #[test]
-    fn simultaneous_thresholds_serialize_and_preserve_existing_guard_settings() -> Result<()> {
-        let mut battle = battle(
-            &[Side::Party, Side::Enemy, Side::Enemy],
-            vec![
-                conversation(ActorId(1), &[ActorId(1)]),
-                conversation(ActorId(2), &[ActorId(2)]),
-            ],
-        )?;
-        battle.actors[1].guard.auto_disabled = true;
-        let mut heard = Vec::new();
-        for _ in 0..12 {
-            let frame = battle.step(BattleInput::default())?;
-            for cue in frame.cues {
-                if let Cue::Voice { actor, .. } = cue {
-                    heard.push(actor);
+    scenarios! {
+        continuous_exchange_waits_between_lines_and_releases_combat_during_the_final_line(
+            b = exchange()?
+        ) {
+            {
+                voices(b, None)?;
+                assert_cue!(voices(b, None)?, Cue::Voice { actor: BOSS, .. });
+                for _ in 0..5 { assert!(voices(b, Some(BOSS))?.is_empty()); }
+                let cues = voices(b, None)?;
+                assert_cue!(cues, Cue::Voice { actor: PLAYER, .. });
+                assert_cue!(cues, Cue::VoiceVolume { actor: PLAYER, percent: 100 });
+            } => [b.enemy_conversations.active(BOSS), b.actors[BOSS].guard.auto_disabled];
+            {} => [
+                voices(b, Some(PLAYER))? => restored_volume(),
+                !b.enemy_conversations.active(BOSS), !b.actors[BOSS].guard.auto_disabled,
+            ];
+            {
+                let mut remaining = vec![];
+                for _ in 0..5 { remaining.extend(voices(b, Some(PLAYER))?); }
+            } => [remaining.is_empty()];
+        }
+        simultaneous_thresholds_serialize_and_preserve_existing_guard_settings(
+            b = battle(&[Party, Enemy, Enemy], vec![
+                conversation(BOSS, &[BOSS]), conversation(OTHER, &[OTHER]),
+            ])?
+        ) {
+            {
+                b.actors[BOSS].guard.auto_disabled = true;
+                let cues = b.record([Wait(12)])?;
+                let heard: Vec<_> = cue_values!(cues, Cue::Voice { actor, .. } => *actor).collect();
+            } => [
+                heard => [BOSS, OTHER], b.actors[BOSS].guard.auto_disabled,
+                !b.actors[OTHER].guard.auto_disabled,
+            ];
+        }
+        ending_combat_restores_conversation_state_before_the_next_world_update(
+            b = exchange()?; result in [Victory, Defeat, Escaped]
+        ) {
+            { b.idle()?; b.idle()?; } => [
+                b.enemy_conversations.active(BOSS), b.actors[BOSS].guard.auto_disabled,
+            ];
+            {
+                match result {
+                    Victory => b.actors[BOSS].availability = Dead,
+                    Defeat => b.actors[PLAYER].availability = Dead,
+                    Escaped => b.recognize_escape(true)?,
                 }
-            }
+            } => [
+                b.recognize_result() => Some(result), !b.enemy_conversations.active(BOSS),
+                !b.actors[BOSS].guard.auto_disabled, b.play(Pause)?.cues => restored_volume(),
+                b.record([Wait(5)])?.is_empty(),
+            ];
         }
-        assert_eq!(heard, [ActorId(1), ActorId(2)]);
-        assert!(battle.actors[1].guard.auto_disabled);
-        assert!(!battle.actors[2].guard.auto_disabled);
-        Ok(())
-    }
-
-    #[test]
-    fn ending_combat_restores_conversation_state_before_the_next_world_update() -> Result<()> {
-        use crate::BattleResult;
-        for result in [
-            BattleResult::Victory,
-            BattleResult::Defeat,
-            BattleResult::Escaped,
-        ] {
-            let mut battle = battle(
-                &[Side::Party, Side::Enemy],
-                vec![conversation(ActorId(1), &[ActorId(1), ActorId(0)])],
-            )?;
-            battle.step(BattleInput::default())?;
-            battle.step(BattleInput::default())?;
-            assert!(battle.enemy_conversations.active(ActorId(1)));
-            assert!(battle.actors[1].guard.auto_disabled);
-
-            match result {
-                BattleResult::Victory => battle.actors[1].availability = ActorAvailability::Dead,
-                BattleResult::Defeat => battle.actors[0].availability = ActorAvailability::Dead,
-                BattleResult::Escaped => battle.recognize_escape(true)?,
-            }
-            assert_eq!(battle.recognize_result(), Some(result));
-            assert!(!battle.enemy_conversations.active(ActorId(1)));
-            assert!(!battle.actors[1].guard.auto_disabled);
-            let frame = battle.step(BattleInput {
-                paused: true,
-                ..Default::default()
-            })?;
-            assert_eq!(
-                frame.cues,
-                vec![
-                    Cue::VoiceVolume {
-                        actor: ActorId(0),
-                        percent: 100
-                    },
-                    Cue::VoiceVolume {
-                        actor: ActorId(1),
-                        percent: 100
-                    },
-                ]
-            );
-            for _ in 0..5 {
-                assert!(battle.step(BattleInput::default())?.cues.is_empty());
-            }
-        }
-        Ok(())
     }
 
     #[test]
     fn health_exchange_keeps_order_waits_through_pause_and_runs_once() -> Result<()> {
-        for timing in [ConversationTiming::Spaced, ConversationTiming::Continuous] {
-            let mut definition = conversation(ActorId(2), &[ActorId(2), ActorId(0), ActorId(1)]);
+        for timing in [Spaced, Continuous] {
+            let mut definition = conversation(OTHER, &[OTHER, PLAYER, BOSS]);
             definition.hp_percent = 50;
             definition.timing = timing;
             definition.lines[1].ticks = 1;
             definition.lines[2].ticks = 0;
-            let mut battle = battle(&[Side::Party, Side::Party, Side::Enemy], vec![definition])?;
-            battle.actors[2].hp = 100;
-            assert!(battle.step(BattleInput::default())?.cues.is_empty());
-            battle.actors[2].hp = 50;
+            let mut b = battle(&[Party, Party, Enemy], vec![definition])?;
+            b.actors[OTHER].hp = 100;
+            assert!(b.idle()?.cues.is_empty());
+            b.actors[OTHER].hp = 50;
             let mut volumes = [100; 3];
-            for cue in battle.step(BattleInput::default())?.cues {
-                if let Cue::VoiceVolume { actor, percent } = cue {
-                    volumes[actor.index()] = percent;
+            let mut hear = |cues: &[Cue]| {
+                for cue in cues {
+                    if let Cue::VoiceVolume { actor, percent } = cue {
+                        volumes[actor.index()] = *percent;
+                    }
                 }
-            }
-            assert!(battle.actors[2].guard.auto_disabled);
-            for _ in 0..3 {
-                assert!(
-                    battle
-                        .step(BattleInput {
-                            paused: true,
-                            ..Default::default()
-                        })?
-                        .cues
-                        .is_empty()
-                );
-            }
-            battle.actors[1].hp = 0;
-            battle.actors[1].availability = ActorAvailability::Dead;
+                volumes
+            };
+            hear(&b.idle()?.cues);
+            assert!(b.actors[OTHER].guard.auto_disabled);
+            assert!(b.record(repeat_n(Pause, 3))?.is_empty());
+            b.actors[BOSS].mark_dead();
             let mut heard = Vec::new();
             for tick in 0..150 {
-                let frame = battle.step(BattleInput::default())?;
-                for cue in frame.cues {
-                    if let Cue::VoiceVolume { actor, percent } = cue {
-                        volumes[actor.index()] = percent;
-                    }
+                let frame = b.idle()?;
+                let volumes = hear(&frame.cues);
+                for cue in &frame.cues {
                     if let Cue::Voice {
                         actor,
                         sound,
@@ -423,49 +328,34 @@ mod tests {
                         ..
                     } = cue
                     {
-                        assert_eq!(priority, VoicePriority::Conversation);
-                        assert!(centered);
-                        heard.push((tick, actor, sound));
+                        assert_eq!(*priority, VoicePriority::Conversation);
+                        assert!(*centered);
+                        heard.push((tick, *actor, *sound));
                     }
                 }
                 if tick == 0 {
-                    assert_eq!(
-                        volumes,
-                        if timing == ConversationTiming::Spaced {
-                            [60, 60, 100]
-                        } else {
-                            [50, 50, 100]
-                        }
-                    );
-                    // Healing and crossing the threshold again cannot restart speech.
-                    battle.actors[2].hp = 100;
+                    let level = if timing == Spaced { 60 } else { 50 };
+                    assert_eq!(volumes, [level, level, 100]);
+                    // Crossing the threshold again cannot restart speech.
+                    b.actors[OTHER].hp = 100;
                 }
                 if tick == 110 {
-                    battle.actors[2].hp = 50;
+                    b.actors[OTHER].hp = 50;
                 }
-                if timing == ConversationTiming::Continuous && tick == 4 {
-                    assert!(!battle.enemy_conversations.active(ActorId(2)));
-                    assert!(!battle.actors[2].guard.auto_disabled);
+                if timing == Continuous && tick == 4 {
+                    assert!(!b.enemy_conversations.active(OTHER));
+                    assert!(!b.actors[OTHER].guard.auto_disabled);
                     assert_eq!(volumes, [100; 3]);
                 }
-                assert_eq!(battle.recognize_result(), None);
+                assert_eq!(b.recognize_result(), None);
             }
-            assert_eq!(
-                heard,
-                vec![
-                    (0, ActorId(2), Sound::Stream(7)),
-                    (
-                        if timing == ConversationTiming::Spaced {
-                            32
-                        } else {
-                            2
-                        },
-                        ActorId(0),
-                        Sound::Stream(8)
-                    ),
-                ]
-            );
-            assert!(!battle.actors[2].guard.auto_disabled);
+            let reply = if timing == Spaced { 32 } else { 2 };
+            let expected = [
+                (0, OTHER, Sound::Stream(7)),
+                (reply, PLAYER, Sound::Stream(8)),
+            ];
+            assert_eq!(heard, expected);
+            assert!(!b.actors[OTHER].guard.auto_disabled);
             assert_eq!(volumes, [100; 3]);
         }
         Ok(())

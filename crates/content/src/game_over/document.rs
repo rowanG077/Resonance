@@ -1,6 +1,6 @@
 use super::Art;
-use crate::{library::Snapshot, preparation};
-use anyhow::{Context, Result, ensure};
+use crate::{Required, library::Snapshot, preparation};
+use anyhow::{Context, Result};
 
 pub const PATH: &str = "ui/game-over/game-over.jsonc";
 
@@ -26,27 +26,19 @@ impl Art {
     }
 }
 
-pub fn capture(
-    snapshot: &mut Snapshot,
-    diagnostics: &crate::diagnostics::Diagnostics,
-    cancelled: &impl Fn() -> bool,
-) -> Result<()> {
-    ensure!(!cancelled(), "game-over preparation cancelled");
+pub fn capture(snapshot: &mut Snapshot) -> Result<()> {
+    let policy = snapshot.diagnostics.clone();
     let art = snapshot.document::<Art>(PATH)?.clone();
     let art = art.prepare(
         |path| snapshot.read(path, preparation::ASSET_LIMIT),
-        diagnostics,
+        &policy,
     )?;
-    ensure!(!cancelled(), "game-over preparation cancelled");
+    snapshot.check()?;
     let font = preparation::font(snapshot, &art.font)?;
-    ensure!(
-        std::iter::once(&art.caption)
-            .chain(&art.choices)
-            .flat_map(|text| text.chars())
-            .all(|c| font.glyphs.contains_key(&c)),
-        "game-over text needs a missing glyph in {}",
-        art.font
-    );
-    ensure!(!cancelled(), "game-over preparation cancelled");
-    Ok(())
+    std::iter::once(&art.caption)
+        .chain(&art.choices)
+        .flat_map(|text| text.chars())
+        .all(|c| font.glyphs.contains_key(&c))
+        .require_with(|| format!("game-over text needs a missing glyph in {}", art.font))?;
+    snapshot.check()
 }

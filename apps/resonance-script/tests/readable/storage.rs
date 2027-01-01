@@ -1,0 +1,226 @@
+use crate::*;
+
+const PROGRAMS: &str = include_str!("storage.tsv");
+
+#[test]
+fn globals_stop_at_the_field_local_memory_boundary() {
+    assert_eq!(
+        compile_body("result = globals[239];"),
+        compile_body("result = memory::i32[0x03fc];")
+    );
+    for index in [-1, 240, 255] {
+        let input = source(&format!("result = globals[{index}];"));
+        assert!(scenario::compile("global", &input, definitions()).is_err());
+    }
+    render_body(Field, "result = memory::i32[0x0400];")
+        .shows(&["memory::i32[0x0400]"])
+        .omits(&["globals["]);
+}
+
+#[test]
+fn asgard_leader_miswrite_alias_preserves_wrong_addresses_and_exact_scene_scope() {
+    let bytes = compile_body(
+        "if ((memory::i32[0x082c] % 2)) {
+            native::set_event_bit(u16(172));
+        } else {
+            native::clear_event_bit(170);
+        }
+        result = native::test_event_bit(171);",
+    );
+    let result = render(FieldScene(214), &bytes).shows(&[
+        "u16(story::Field0214Flag::LeaderLowBitSaveMiswrite)",
+        "clear_event_bit(bit: story::Field0214Flag::RestoredFieldLeaderBit2)",
+        "memory::i32[0x082C] % 2",
+    ]);
+    result.any(|id| {
+        id.domain == "story::Field0214Flag"
+            && id.value == 172
+            && id.native == "set_event_bit"
+            && id.symbolic
+    });
+
+    for context in [FieldScene(215), World, Unspecified] {
+        let result = render(context, &bytes).omits(&["LeaderLowBitSaveMiswrite"]);
+        if context == World {
+            result.has("story::WorldFlag::Exploration12Caravan0247TransferMarked");
+        } else {
+            result.identity("story::StoryFlag", 172, false);
+        }
+        if context == FieldScene(215) {
+            result.has("story::Field0215Flag::RestoredFieldLeaderBit1");
+        }
+    }
+
+    let renamed = ModuleEdits::default().replace_members(
+        "std::story",
+        &[(
+            "LeaderLowBitSaveMiswrite = 172",
+            "OriginalSaveBugForMod = 172",
+        )],
+    );
+    render_with(FieldScene(214), &bytes, &renamed)
+        .shows(&["story::Field0214Flag::OriginalSaveBugForMod"]);
+}
+
+#[test]
+fn retained_field_story_stages_override_only_declared_values_in_the_selected_scene() {
+    let bytes = compile_body(
+        "result = (globals[story::GlobalId::Story] = 1601000);
+        if ((globals[story::GlobalId::Story] == (1600000 + 2000))) { result = 0; }
+        if ((1603000 <= globals[story::GlobalId::Story])) { result = 0; }
+        result = (globals[story::GlobalId::Story] = 903000);
+        result = (globals[story::GlobalId::ColetteAngelProgress] = 1601000);
+        result = (globals[story::GlobalId::Story] += 1601000);
+        result = (memory::i32[0x0810] = 1601000);",
+    );
+    for field in [370, 371] {
+        let domain = format!("story::Field{field:04}StoryStage");
+        let result = render(FieldScene(field), &bytes)
+            .shows(&[
+                &format!("{domain}::DirkFoundAlive"),
+                &format!("{domain}::GenisKeyCrestRepairNightAgreed"),
+                &format!("{domain}::GenisKeyCrestFittedAndDepartureComplete"),
+                &format!("encoded({domain}::GenisKeyCrestRepairNightAgreed, 1600000 + 2000)"),
+                "story::StoryStage::IseliaExile",
+                "ColetteAngelProgress] = 1601000",
+                "Story] += 1601000",
+                "memory::i32[0x0810] = 1601000",
+            ])
+            .omits(&["PalmacostaFirstArrivalComplete"]);
+        result.any(|id| {
+            id.native == "memory::constant32"
+                && id.domain == domain
+                && id.value == 1601000
+                && id.symbolic
+        });
+    }
+    for context in [Unspecified, Field, FieldScene(55), World, Battle, Skit] {
+        render(context, &bytes)
+            .shows(&[
+                "story::StoryStage::PalmacostaFirstArrivalComplete",
+                "story::StoryStage::PalmaPotionReplacementAgreed",
+            ])
+            .omits(&["DirkFoundAlive"]);
+    }
+}
+
+#[test]
+fn unused_global_stage_writes_keep_their_original_pc_and_scoped_name() {
+    let bytes = binary::assemble(
+        ".code_base 4\n.word 4\n.word 0\n.word 0\n.word 0\nend\nload.s32 64\npush.s32 1601000\ncalc 0x10\ncalc 0\nret\n",
+    ).unwrap();
+    assert!(Program::decode(&bytes).unwrap().instruction(1).is_none());
+    let (load, diagnostics) = binary::decode_at(&bytes, 1).unwrap();
+    assert!(diagnostics.is_empty() && !load.encoding.is_raw());
+    assert_eq!(load.encoding.mnemonic(), "load.s32");
+    assert_eq!(load.operand, 64);
+    let result =
+        render(FieldScene(370), &bytes).shows(&["story::Field0370StoryStage::DirkFoundAlive"]);
+    result.any(|id| {
+        id.pc == 1
+            && id.native == "memory::constant32"
+            && id.parameter == "0x40/0x10"
+            && id.domain == "story::Field0370StoryStage"
+            && id.value == 1601000
+            && id.symbolic
+    });
+}
+
+#[test]
+fn main_story_reader_bounds_preserve_inclusive_timer_overlap() {
+    let result = projections(PROGRAMS, "story_limits", 8).render(Unspecified);
+    for (value, operator) in [
+        (20000000, "0x25"),
+        (20000000, "0x22"),
+        (20000000, "0x23"),
+        (21306000, "0x25"),
+        (21306000, "0x23"),
+    ] {
+        result.any(|id| {
+            id.domain == "story::StoryStage"
+                && id.value == value
+                && id.parameter == format!("0x40/{operator}")
+                && id.symbolic
+        });
+    }
+}
+
+#[test]
+fn named_global_counters_coordinates_and_indexed_status_keep_scalar_operations() {
+    let result = projections(PROGRAMS, "global_counters", 17).render(Unspecified);
+    result.all(|id| {
+        !matches!(
+            id.native.as_str(),
+            "memory::constant32" | "memory::snapshot32"
+        )
+    });
+}
+
+#[test]
+fn narrow_address_names_preserve_signed_widths_indices_and_scalar_values() {
+    let program = projections(PROGRAMS, "narrow_memory", 14);
+    let result = program.render(Unspecified);
+    result.all(|id| !id.native.starts_with("memory::"));
+
+    let mut modules = ModuleEdits::default();
+    modules.remove_enums("std::story", &["ByteOffset", "HalfwordOffset"]);
+    modules
+        .edit("std::story")
+        .push_str("\npub enum ArbitraryAddress { SameByte = 336, SameHalf = 308 }\n");
+    let selected = modules.definitions();
+    let raw = render_with(Unspecified, &program.bytes, &selected)
+        .shows(&["memory::i8[0x0150] = -1", "memory::i16[0x0134]++"]);
+    assert!(!raw.source.contains("ByteOffset::") && !raw.source.contains("HalfwordOffset::"));
+    assert!(!raw.source.contains("ArbitraryAddress::"));
+}
+
+#[test]
+fn narrow_offsets_follow_mod_definitions_and_keep_partial_write_snapshot_invalidation() {
+    let bytes = compile_body(
+        "result = (memory::i8[0x0150] = 1); result = (memory::i16[0x0134] = 2);
+         result = (memory::i32[0x0810] = memory::i32[0x0128]);
+         goto before; before: result = (memory::i32[0x0810] == 3000);
+         result = (memory::i8[0x0813] = 0);
+         goto after; after: result = (memory::i32[0x0810] == 3000);",
+    );
+    let mut modules = ModuleEdits::default();
+    let story = modules.edit("std::story");
+    *story = story
+        .replace("SavedFormation0 = 336", "ModPartyByte = 336")
+        .replace(
+            "PalmacostaOrienteeringCheckpointCount = 308",
+            "ModCheckpointCount = 308",
+        )
+        .replace(
+            "pub enum ByteOffset {",
+            "pub enum ByteOffset { ModSnapshotHighByte = 2067,",
+        );
+    let selected = modules.definitions();
+    let result = render_with(Unspecified, &bytes, &selected)
+        .shows(&[
+            "memory::i8[story::ByteOffset::ModPartyByte] = 1",
+            "memory::i16[story::HalfwordOffset::ModCheckpointCount] = 2",
+            "memory::i8[story::ByteOffset::ModSnapshotHighByte] = 0",
+            "memory::i32[0x0810] == story::KateRescueStage::ColiseumRescueRegistrationAccepted",
+            "memory::i32[0x0810] == 3000",
+        ])
+        .omits(&[
+            "ByteOffset::SavedFormation0",
+            "HalfwordOffset::PalmacostaOrienteeringCheckpointCount",
+        ]);
+    result.matching(1, |id| id.native == "memory::snapshot32" && id.symbolic);
+}
+
+#[test]
+fn portrait_input_ids_stay_named_while_returned_handle_comparisons_stay_scalar() {
+    let result = projections(PROGRAMS, "portrait_handles", 8).render(Battle);
+    let portraits = result.domain("skits::PortraitId");
+    let loader = symphonia_script::semantics::NativeProcedure::get(0x58).unwrap();
+    symphonia_script::observe!("portrait loader";
+        portraits.count() => 3;
+        loader.result_type => None;
+        result.domain("skits::PortraitId").all(|id| {
+            id.native == "load_portrait" && id.parameter == "resource_id"
+        });
+    );
+}

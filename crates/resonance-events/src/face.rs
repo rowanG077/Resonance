@@ -1,5 +1,5 @@
-use crate::{Actor, EventRuntime, Face, GameWorld, ResourceLibrary};
-use anyhow::{Context, Result};
+use crate::prelude::*;
+use crate::{EventRuntime, Face};
 use resonance_content::{appearance, effect::BlinkCycle};
 
 impl ResourceLibrary {
@@ -15,7 +15,7 @@ impl ResourceLibrary {
         match owner {
             Some(key) => Ok(self
                 .entry(key)
-                .map_err(anyhow::Error::msg)?
+                .runtime()?
                 .native_role
                 .map(|role| role as u32)),
             None => Ok(actor.native_resource),
@@ -84,12 +84,14 @@ impl GameWorld {
         previous: &resonance_content::costumes::Key,
         selected: resonance_content::costumes::Key,
     ) -> Result<()> {
-        let party = self.party.as_mut().context("costume party is missing")?;
-        let index = party.member_index(owner).map_err(anyhow::Error::msg)?;
-        anyhow::ensure!(
-            &party.members[index].costume == previous,
-            "costume changed while its preparation was pending"
-        );
+        let party = self
+            .story
+            .party
+            .as_mut()
+            .context("costume party is missing")?;
+        let index = party.member_index(owner).runtime()?;
+        (&party.members[index].costume == previous)
+            .require("costume changed while its preparation was pending")?;
         party.members[index].costume = selected;
         for actor in self.actors.values_mut() {
             if actor.party_member
@@ -102,23 +104,21 @@ impl GameWorld {
         self.update_costumes(resources)
     }
     pub(crate) fn update_costumes(&mut self, resources: &ResourceLibrary) -> Result<()> {
-        for (&id, actor) in &mut self.actors {
+        for actor in self.actors.values_mut() {
             if actor.party_member
                 && actor.costume_override.is_none()
                 && let Some(member) = actor
                     .character
                     .as_ref()
-                    .and_then(|key| self.party.as_ref()?.member(key))
+                    .and_then(|key| self.story.party.as_ref()?.member(key))
             {
-                let selected = resources
-                    .costume_model(&member.costume)
-                    .map_err(anyhow::Error::msg)?;
+                let selected = resources.costume_model(&member.costume).runtime()?;
                 let previous_model = actor.model_resource();
                 if previous_model != Some(selected) {
                     let model = resources
                         .model(selected)
                         .context("selected costume model is missing")?;
-                    Self::retain_sampled_actor(&mut self.retained_field_models, id, actor);
+                    actor.retain_field_model();
                     // A costume can change in the same event tick as a spawn.
                     // Keep the current pose and clock, using the new model's local clip.
                     if let Some(animation) = &mut actor.animation
@@ -127,7 +127,7 @@ impl GameWorld {
                         && let Some(clip) = model.clips.get(&animation.slot)
                     {
                         animation.resource = selected;
-                        animation.duration_ticks = clip.duration_ticks;
+                        animation.duration_ticks = *clip;
                     }
                     actor.appearance.model = Some(selected);
                     actor.native_resource = model.native_resource;
@@ -139,15 +139,15 @@ impl GameWorld {
             }
             let role = resources.appearance_role(actor)?;
             actor.appearance.costume_frame = role.map_or(0, |resource| {
-                appearance::costume_frame(resource, &self.event_flags)
+                appearance::costume_frame(resource, &self.story.event_flags)
             });
-            if let Some(name) =
-                role.and_then(|resource| appearance::hidden_accessory(resource, &self.event_flags))
-                && let Some(model) = resources.actor_model(actor)
+            if let Some(name) = role.and_then(|resource| {
+                appearance::hidden_accessory(resource, &self.story.event_flags)
+            }) && let Some(model) = resources.actor_model(actor)
                 && let Some(index) = model.names.iter().position(|node| node == name)
                 && !actor.appearance.hidden_nodes.contains(&(index as u16))
             {
-                Self::retain_sampled_actor(&mut self.retained_field_models, id, actor);
+                actor.retain_field_model();
                 actor.appearance.hidden_nodes.insert(index as u16);
             }
         }
@@ -159,7 +159,7 @@ impl GameWorld {
         resources: &ResourceLibrary,
         colette_progress: i32,
     ) -> Result<()> {
-        for (&id, actor) in &mut self.actors {
+        for actor in self.actors.values_mut() {
             if !actor.visible || !resources.actor_model(actor).is_some_and(|m| m.has_eyes) {
                 continue;
             }
@@ -180,15 +180,16 @@ impl GameWorld {
                     .as_ref()
                     .context("eye blink animation is not cooked")?;
                 let eyes = actor.appearance.eyes.get_or_insert_with(|| {
-                    EyeBlink::new(cycle, crate::world::random(&mut self.random_state))
+                    EyeBlink::new(cycle, crate::world::random(&mut self.story.random_state))
                 });
                 eyes.step(cycle);
                 // A bone or accessory edit retains the model through this render.
                 // Its blink still advances with the actor that owns the eyes.
-                if let Some(model) = self.retained_field_models.get_mut(&id)
+                let frame = actor.scripted_eye_frame();
+                if let Some(model) = &mut actor.held_model
                     && model.instance == actor.instance
                 {
-                    model.rendered_eye_frame = Some(actor.scripted_eye_frame());
+                    model.rendered_eye_frame = Some(frame);
                 }
             }
         }

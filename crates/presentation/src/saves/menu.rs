@@ -3,13 +3,10 @@ mod metadata;
 use super::*;
 use base64::prelude::*;
 use bevy::tasks::{AsyncComputeTaskPool, Task, futures::check_ready};
+use resonance_content::Required;
 use resonance_game::menu::{Command, Menu, Page, Slot, SlotDirectory};
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
-enum Completion {
-    Slots(SlotDirectory, Option<Previews>),
-    Saved(usize, Slot),
-}
 #[derive(Resource)]
 struct Previews {
     store: Store,
@@ -19,45 +16,24 @@ struct Previews {
     reads: BTreeMap<usize, Task<Slot>>,
 }
 
+/// One outstanding command. Its task carries exactly the value that gets
+/// installed on success. A pending thumbnail also needs render submissions.
 #[derive(Resource)]
-struct Pending {
-    job: loading::Task<Completion>,
-    readback: Option<Entity>,
+enum Pending {
+    List(loading::Task<(SlotDirectory, Option<Previews>)>),
+    Save(usize, loading::Task<Slot>, Option<Entity>),
 }
-#[derive(Resource)]
-struct Loading(loading::Pending);
-
-pub(super) fn loading(world: &World) -> bool {
-    world.contains_resource::<Loading>()
-        || world.contains_resource::<crate::overworld::warm::Candidate>()
-}
-
-pub(super) fn preparing(world: &World) -> bool {
-    // A thumbnail readback needs further render submissions, even in replay.
-    world
-        .get_resource::<Pending>()
-        .is_some_and(|task| task.readback.is_none() && task.job.is_running())
-        || world.get_resource::<Previews>().is_some_and(|p| {
-            !p.reads.is_empty() && p.reads.values().all(|task| !task.is_finished())
-        })
-        || world
-            .get_resource::<Loading>()
-            .is_some_and(|task| task.0.is_running())
-}
-
-pub(super) fn update(world: &mut World) {
-    if let Some(pending) = world.get_resource::<Pending>() {
-        let result = match pending.job.poll() {
-            Ok(None) => return,
-            Ok(Some(result)) => result,
-            Err(error) => Err(error),
-        };
-        if let Some(entity) = pending.readback {
-            world.despawn(entity);
+impl Pending {
+    fn preparing(&self) -> bool {
+        match self {
+            Self::List(task) => task.is_running(),
+            Self::Save(_, task, readback) => readback.is_none() && task.is_running(),
         }
-        world.remove_resource::<Pending>();
-        match result {
-            Ok(Completion::Slots(slots, previews)) => {
+    }
+
+    fn publish(&self, world: &mut World) -> Option<Result<()>> {
+        Some(match self {
+            Self::List(task) => task.result()?.map(|(slots, previews)| {
                 if let Some(mut menu) = recipient(world) {
                     menu.slots = Some(slots.into());
                     menu.finish(None);
@@ -65,32 +41,53 @@ pub(super) fn update(world: &mut World) {
                         world.insert_resource(previews);
                     }
                 }
-            }
-            Ok(Completion::Saved(index, slot)) => {
-                let notice =
-                    world.resource::<loading::Resident>().menu_labels()["slot_success"].clone();
-                if let Some(mut menu) = recipient(world)
-                    && let Some(slots) = &mut menu.slots
-                {
-                    Arc::make_mut(slots).insert(index, slot);
-                    menu.finish(Some(notice));
+            }),
+            Self::Save(index, task, readback) => {
+                let result = task.result()?;
+                if let Some(entity) = readback {
+                    world.despawn(*entity);
                 }
+                result.map(|slot| {
+                    let notice =
+                        world.resource::<loading::Resident>().menu_labels()["slot_success"].clone();
+                    if let Some(mut menu) = recipient(world)
+                        && let Some(slots) = &mut menu.slots
+                    {
+                        Arc::make_mut(slots).insert(*index, slot);
+                        menu.finish(Some(notice));
+                    }
+                })
             }
-            Err(error) => failed(world, error),
-        }
+        })
     }
-    if let Some(pending) = world.get_resource::<Loading>() {
-        let result = match pending.0.poll() {
-            Ok(None) => return,
-            Ok(Some(result)) => result,
-            Err(error) => Err(error),
+}
+
+pub(super) fn loading(world: &World) -> bool {
+    world
+        .get_resource::<new_game::Request>()
+        .is_some_and(new_game::Request::restoring)
+}
+
+pub(super) fn preparing(world: &World) -> bool {
+    world
+        .get_resource::<Pending>()
+        .is_some_and(Pending::preparing)
+        || world.get_resource::<Previews>().is_some_and(|p| {
+            !p.reads.is_empty() && p.reads.values().all(|task| !task.is_finished())
+        })
+}
+
+pub(super) fn update(world: &mut World) {
+    if world.contains_resource::<new_game::Request>() {
+        return;
+    }
+    if let Some(result) = world.try_resource_scope(|world, job: Mut<Pending>| job.publish(world)) {
+        let Some(result) = result else {
+            return;
         };
-        world.remove_resource::<Loading>();
-        match result {
-            Ok(candidate) => {
-                install_loaded(world, candidate);
-            }
-            Err(error) => failed(world, error),
+        world.remove_resource::<Pending>();
+        if let Err(error) = result {
+            failed(world, error);
         }
     }
     let ready = loading::startup::ready(world);
@@ -132,7 +129,7 @@ fn recipient(world: &mut World) -> Option<Mut<'_, Menu>> {
     // a time, so a replacement browser still has its initial ReadSlots queued.
     current(world).filter(|menu| matches!(menu.page(), Page::Slots(_)) && menu.command().is_none())
 }
-pub(super) fn failed(world: &mut World, error: anyhow::Error) {
+pub(crate) fn failed(world: &mut World, error: anyhow::Error) {
     warn!("Save menu operation failed: {error:#}");
     let message = world.resource::<loading::Resident>().menu_labels()["slot_failure"].clone();
     if let Some(mut menu) = recipient(world) {
@@ -142,11 +139,11 @@ pub(super) fn failed(world: &mut World, error: anyhow::Error) {
 }
 fn start(world: &mut World, command: Command) -> Result<()> {
     let store = world.resource::<Persistence>().store.clone();
-    match command {
+    let pending = match command {
         Command::ReadSlots => {
             world.remove_resource::<Previews>();
             let resident = world.resource::<loading::Resident>().clone();
-            let assets = world.resource::<super::super::RunOptions>().assets.clone();
+            let assets = world.resource::<crate::RunOptions>().assets.clone();
             let active = world
                 .get_resource::<new_game::Session>()
                 .map(|s| s.data().clone());
@@ -164,26 +161,20 @@ fn start(world: &mut World, command: Command) -> Result<()> {
                     window: 0..0,
                     reads: BTreeMap::new(),
                 });
-                Ok(Completion::Slots(slots, previews))
+                Ok((slots, previews))
             })?;
-            world.insert_resource(Pending {
-                job,
-                readback: None,
-            });
+            Pending::List(job)
         }
         Command::Save(index) => {
             let session = world.resource::<new_game::Session>();
             let menu = session.menu().context("save menu is closed")?;
-            ensure!(menu.at_save_point, "saving is unavailable here");
+            menu.at_save_point.require("saving is unavailable here")?;
             let slot_state = menu
                 .slots
                 .as_ref()
                 .context("save slots unavailable")?
                 .get(index);
-            ensure!(
-                !matches!(slot_state, Slot::Loading(_)),
-                "save preview pending"
-            );
+            (!matches!(slot_state, Slot::Loading(_))).require("save preview pending")?;
             let vacant = matches!(slot_state, Slot::Empty);
             let checkpoint = menu
                 .checkpoint
@@ -192,7 +183,7 @@ fn start(world: &mut World, command: Command) -> Result<()> {
             let (location, synopsis) = metadata::describe(&checkpoint, session.data())?;
             let played_ticks = checkpoint.played_ticks();
             let header = Header {
-                version: resonance_persistence::VERSION,
+                version: resonance_formats::save::VERSION,
                 label: format!("Save {}", index + 1),
                 location: location.clone(),
                 played_ticks,
@@ -201,14 +192,13 @@ fn start(world: &mut World, command: Command) -> Result<()> {
             let slot = slot_id(index)?;
             let (readback, capture) = thumbnail::request(world).unzip();
             let job = loading::Task::spawn(format!("write save slot {index}"), move |_| {
-                let mut screenshot = capture.and_then(|capture| match capture.png() {
-                    Ok(png) => Some(png),
-                    Err(error) => {
-                        warn!("Omitting save preview: {error:#}");
-                        None
-                    }
+                let mut screenshot = capture.and_then(|capture| {
+                    capture
+                        .png()
+                        .inspect_err(|error| warn!("Omitting save preview: {error:#}"))
+                        .ok()
                 });
-                let bytes = resonance_persistence::encode_with_screenshot(
+                let bytes = resonance_formats::save::encode_with_screenshot(
                     &header,
                     &checkpoint,
                     screenshot.as_ref().map(|png| BASE64_STANDARD.encode(png)),
@@ -216,7 +206,7 @@ fn start(world: &mut World, command: Command) -> Result<()> {
                 .or_else(|error| {
                     screenshot.take().context(error)?;
                     // A large checkpoint can use the entire save budget.
-                    resonance_persistence::encode(&header, &checkpoint)
+                    resonance_formats::save::encode(&header, &checkpoint)
                 })?;
                 let party = checkpoint.into_progress().party;
                 if vacant {
@@ -224,39 +214,35 @@ fn start(world: &mut World, command: Command) -> Result<()> {
                 } else {
                     store.write(&slot, &bytes)?;
                 }
-                Ok(Completion::Saved(
-                    index,
-                    Slot::Saved {
-                        location,
-                        saved_at: metadata::saved_at(&header),
-                        synopsis,
-                        screenshot: screenshot.map(Into::into),
-                        played_ticks,
-                        party: party.into(),
-                    },
-                ))
+                Ok(Slot::Saved {
+                    location,
+                    saved_at: metadata::saved_at(&header),
+                    synopsis,
+                    screenshot: screenshot.map(Into::into),
+                    played_ticks,
+                    party,
+                })
             })
             .inspect_err(|_| {
                 if let Some(entity) = readback {
                     world.despawn(entity);
                 }
             })?;
-            world.insert_resource(Pending { job, readback });
+            Pending::Save(index, job, readback)
         }
         Command::Load(index) => {
             let slot = slot_id(index)?;
-            // Decode again at load time: another process may have replaced the
-            // selected file since its summary was read.
-            let bytes = store.read(&slot)?;
-            let pending = loading::Pending::start(
-                world.resource::<super::super::RunOptions>().assets.clone(),
-                Some(bytes),
-                None,
+            let task = loading::Pending::restore(
+                &world.resource::<crate::RunOptions>().assets,
                 world.resource::<loading::Resident>(),
+                super::calendar_time(world),
+                move || store.read(&slot),
             )?;
-            world.insert_resource(Loading(pending));
+            world.insert_resource(new_game::Request::Preparing(new_game::Source::Menu, task));
+            return Ok(());
         }
-    }
+    };
+    world.insert_resource(pending);
     Ok(())
 }
 
@@ -265,7 +251,7 @@ pub(super) fn has_save_data(store: &Store) -> Result<bool> {
 }
 
 fn slot_id(index: usize) -> Result<SlotId> {
-    ensure!(index < i32::MAX as usize, "save slot is out of range");
+    (index < i32::MAX as usize).require("save slot is out of range")?;
     SlotId::new(format!("{:03}", index + 1))
 }
 
@@ -279,12 +265,12 @@ fn player_slots(store: &Store) -> Result<impl Iterator<Item = (usize, SlotId)>> 
 }
 
 fn preview(
-    save: &resonance_persistence::Save<SceneCheckpoint>,
+    save: &resonance_formats::save::Save<SceneCheckpoint>,
     data: &resonance_content::session::SessionData,
 ) -> Result<Slot> {
     let checkpoint = &save.state;
     let state = checkpoint.validate(data)?;
-    let party = state.party.context("saved party is missing")?;
+    let party = state.story.party.context("saved party is missing")?;
     let (location, synopsis) = metadata::describe(checkpoint, data)?;
     Ok(Slot::Saved {
         location,
@@ -292,7 +278,7 @@ fn preview(
         synopsis,
         screenshot: save.screenshot.as_deref().and_then(thumbnail::preview),
         played_ticks: checkpoint.played_ticks(),
-        party: party.into(),
+        party,
     })
 }
 
@@ -366,22 +352,18 @@ impl Previews {
             let data = self.data.clone();
             let damaged = self.damaged.clone();
             let pool = AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::new);
-            self.reads.insert(
-                row,
-                pool.spawn(async move {
-                    let id = slot_id(row).expect("bounded preview row");
-                    store
-                        .read(&id)
-                        .and_then(|bytes| {
-                            let save = resonance_persistence::decode::<SceneCheckpoint>(&bytes)?;
-                            preview(&save, &data)
-                        })
-                        .unwrap_or_else(|error| {
-                            warn!("Cannot read save slot {}: {error:#}", id.as_str());
-                            Slot::Invalid(damaged)
-                        })
-                }),
-            );
+            let task = pool.spawn(async move {
+                let id = slot_id(row).expect("bounded preview row");
+                let read = || {
+                    let bytes = store.read(&id)?;
+                    preview(&resonance_formats::save::decode(&bytes)?, &data)
+                };
+                read().unwrap_or_else(|error| {
+                    warn!("Cannot read save slot {}: {error:#}", id.as_str());
+                    Slot::Invalid(damaged)
+                })
+            });
+            self.reads.insert(row, task);
         }
     }
 }

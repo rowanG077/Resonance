@@ -3,9 +3,10 @@
 use super::{
     FieldInput, Key, Menu, Page, ServiceCue,
     catalog::Caller,
-    catalog::tests::{library, prepare},
+    catalog::tests::{library, main_screen, prepare},
     press,
 };
+use crate::menu_fixture::fixture;
 use anyhow::Result;
 use resonance_events::input::Button;
 use std::sync::Arc;
@@ -14,13 +15,10 @@ fn state_menu(declarations: &str, body: &str) -> Result<Menu> {
     let source = format!(
         "script menu; use game::ui; use game::ui::Action; {declarations} pub task run() {{ {body} }}"
     );
-    let files = library(&[
-        ("menus/main/screen.jsonc", r#"{"module":"main"}"#),
-        ("scripts/main.sym", &source),
-    ])?;
-    let mut menu = Menu::new(Page::Main, None, false);
-    menu.install_scripts(Arc::new(prepare(&files)?))?;
-    Ok(menu)
+    main_screen(&menu_pack! {
+        screen "main" => "main";
+        script "main" => &source;
+    })
 }
 
 #[track_caller]
@@ -45,17 +43,15 @@ fn choose_load(menu: &mut Menu) {
 
 #[test]
 fn challenger_picker_returns_pack_index_and_reserve_slot_after_filtering() -> Result<()> {
-    use crate::menu_fixture::{character, fixture, item, library_with};
+    use crate::menu_fixture::{character, item, library_with};
     use resonance_content::library::{Library, Source};
     use resonance_events::input::Button::{Accept, Down};
-    use std::{collections::BTreeMap, path::Path};
+    use std::path::Path;
 
     let (base, _) = library_with(|_| Ok(()))?;
     let mods = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mods");
     let picker = Source::directory(&mods.join("trans-dimensional-challengers"))?;
-    let mut files: BTreeMap<_, _> = resonance_script_content::menu_files()
-        .map(|(path, src)| (path, Arc::from(src.as_bytes())))
-        .collect();
+    let mut files = super::catalog::stock_files();
     let scripts = resonance_script_content::files();
     for path in ["std/story.sym", "field/treasure_types.sym"] {
         files.insert(
@@ -113,7 +109,7 @@ fn challenger_picker_returns_pack_index_and_reserve_slot_after_filtering() -> Re
     let library = Library::from_sources(Source::directory(base.path())?, &layers)?;
     let catalog = Arc::new(prepare(&library)?);
     let key = Key::new("menus/challengers")?;
-    let sources = resonance_content::preparation::scripts(&mut library.snapshot(), &|| false)?;
+    let sources = resonance_content::preparation::scripts(&mut library.snapshot())?;
     let desk = crate::authored::compile_field("challengers::desk", &sources)?;
     catalog.check_event_links(&desk)?;
     let caller = desk.authored().unwrap();
@@ -122,26 +118,23 @@ fn challenger_picker_returns_pack_index_and_reserve_slot_after_filtering() -> Re
         values: vec![0.into()],
     };
 
-    let (mut session, data, mut party) = fixture();
-    let items = &mut Arc::make_mut(&mut session).items;
+    let (mut session, mut party) = fixture();
+    let items = &mut crate::menu_fixture::rules_mut(&mut session).items;
     for id in [1, 2] {
         let doll = items.get_mut(&item(id)).unwrap();
-        doll.equipment_kind = Some(resonance_content::session::NARIKIRI_KIND);
-        doll.allowed_characters =
+        doll.category = symphonia_constants::ItemCategory::Doll;
+        doll.properties.battle_form = Some(crate::menu_fixture::battle_form().into());
+        doll.characters =
             resonance_content::items::Characters::Named(vec![character(2), character(7)]);
     }
     party.travel.named_flags.insert("test/Open".into());
     party.formation.swap(5, 6);
-    let mut menu = super::field_menu(Page::Main, (session, data, party), Some(catalog));
+    let mut menu = super::field_menu(Page::Main, (session, party), Some(catalog));
     menu.open_root(key, Caller::Event, Some(&request))?;
     menu.prime()?;
     menu.step_with_caller(press(Down), None)?;
     menu.step_with_caller(press(Accept), None)?;
-    let rows = &menu.script_frame().unwrap().commands;
-    assert!(
-        rows.iter()
-            .any(|row| matches!(row, super::Draw::Text { text, .. } if text == "Open rematch"))
-    );
+    assert!(crate::menu_fixture::text(&menu).contains(&"Open rematch"));
     for button in [Accept, Down, Accept] {
         menu.step_with_caller(press(button), None)?;
     }
@@ -153,7 +146,7 @@ fn challenger_picker_returns_pack_index_and_reserve_slot_after_filtering() -> Re
 
 #[test]
 fn system_event_returns_only_after_its_approved_destination_closes() -> Result<()> {
-    let base = super::field_menu(Page::Main, crate::menu_fixture::fixture(), None);
+    let base = super::field_menu(Page::Main, fixture(), None);
     let system = Key::new(Page::System.screen())?;
     let request = super::ScreenRequest {
         interface: Arc::new(super::editor::INTERFACE.clone()),
@@ -164,7 +157,7 @@ fn system_event_returns_only_after_its_approved_destination_closes() -> Result<(
         let mut catalog = super::Catalog::stock()?;
         if missing {
             Arc::make_mut(&mut catalog)
-                .programs
+                .screens
                 .remove(&Key::new("menus/load")?);
         }
         menu.install_scripts(catalog)?;
@@ -173,18 +166,16 @@ fn system_event_returns_only_after_its_approved_destination_closes() -> Result<(
         choose_load(&mut menu);
         assert!(menu.script_reply().is_none());
         if missing {
-            assert!(menu.closed && menu.command().is_none());
-            assert_eq!(menu.script_key(), Some(&system));
-            assert!(format!("{:#}", menu.take_failure().unwrap()).contains("menus/load"));
+            observe!(menu.closed && menu.command().is_none(), menu.script_key() => Some(&system));
+            menu.expect_fault("menus/load");
         } else {
             active(&menu, "menus/load");
             assert_eq!(menu.take_command(), Some(crate::menu::Command::ReadSlots));
             menu.finish(None);
             menu.step(press(Button::Cancel));
-            assert!(menu.closed && menu.take_failure().is_none());
-            assert_eq!(
-                menu.script_reply().unwrap(),
-                &[1, 1].map(super::NativeValue::from)
+            observe!("returned System operation";
+                menu.closed && menu.take_failure().is_none();
+                menu.script_reply().unwrap() => &[1, 1].map(super::NativeValue::from);
             );
         }
     }
@@ -193,49 +184,36 @@ fn system_event_returns_only_after_its_approved_destination_closes() -> Result<(
 
 #[test]
 fn returning_from_load_cannot_strand_a_pending_read_on_main() -> Result<()> {
-    let catalog = super::Catalog::stock_overlay(&[(
-        "scripts/menu/load.sym",
-        "script menu; pub task run() {}",
-    )])?;
-    let mut menu = super::field_menu(
-        Page::Main,
-        crate::menu_fixture::fixture(),
-        Some(Arc::new(catalog)),
-    );
+    let catalog = super::Catalog::stock_overlay(&menu_pack! {
+        script "menu/load" => "script menu; pub task run() {}";
+    })?;
+    let mut menu = super::field_menu(Page::Main, fixture(), Some(Arc::new(catalog)));
     menu.prepare_scripts()?;
     menu.select_main(Page::System);
     menu.step(press(Button::Accept));
     active(&menu, "menus/system");
     choose_load(&mut menu);
     assert!(menu.closed && !menu.busy && menu.command().is_none());
-    assert!(format!("{:#}", menu.take_failure().unwrap()).contains("pending"));
+    menu.expect_fault("pending");
     Ok(())
 }
 
 #[test]
 fn nested_typed_screens_resume_each_waiter_once_with_its_own_locals() -> Result<()> {
-    let files = library(&[
-        ("menus/start/screen.jsonc", r#"{"module":"start"}"#),
-        (
-            "scripts/start.sym",
-            r#"script menu;
+    let files = library(&menu_pack! {
+        screen "start" => "start";
+        script "start" => r#"script menu;
             use api::Request;
             pub task run(rows: [i32; 63]) -> Request {
                 return Request { row: rows[62], nested: true };
-            }"#,
-        ),
-        ("menus/main/screen.jsonc", r#"{"module":"main"}"#),
-        ("menus/party/screen.jsonc", r#"{"module":"details"}"#),
-        (
-            "scripts/api.sym",
-            r#"script library;
+            }"#;
+        screen "main" => "main";
+        screen "party" => "details";
+        script "api" => r#"script library;
             pub struct Request { row: i32, nested: bool }
             pub enum Answer { Cancelled, Selected(i32) }
-            "#,
-        ),
-        (
-            "scripts/main.sym",
-            &r#"script menu;
+            "#;
+        script "main" => &r#"script menu;
             use game::page;
             use game::strategy;
             use game::tech;
@@ -263,11 +241,8 @@ fn nested_typed_screens_resume_each_waiter_once_with_its_own_locals() -> Result<
                 }
             }
             "#
-            .replace("ROWS", &"3,".repeat(63)),
-        ),
-        (
-            "scripts/details.sym",
-            r#"script menu;
+            .replace("ROWS", &"3,".repeat(63));
+        script "details" => r#"script menu;
             use game::ui;
             use game::ui::Action;
             use api::Request;
@@ -287,10 +262,9 @@ fn nested_typed_screens_resume_each_waiter_once_with_its_own_locals() -> Result<
                 if ui::route().entering || ui::action() == Action::Cancel { return Answer::Cancelled; }
                 return Answer::Selected(selected);
             }
-            "#,
-        ),
-    ])?;
-    let mut menu = super::field_menu(Page::Main, crate::menu_fixture::fixture(), None);
+            "#;
+    })?;
+    let mut menu = super::field_menu(Page::Main, fixture(), None);
     menu.install_scripts(Arc::new(prepare(&files)?))?;
     menu.prime_page()?;
     let root = menu.script_instance();
@@ -356,14 +330,15 @@ fn failed_typed_update_or_layout_publishes_neither_writes_nor_reply() -> Result<
             }}
             "#
         );
-        let files = library(&[
-            ("menus/details/screen.jsonc", r#"{"module":"details"}"#),
-            ("scripts/details.sym", &body),
-        ])?;
+        let files = library(&menu_pack! {
+            screen "details" => "details";
+            script "details" => &body;
+        })?;
         let catalog = Arc::new(prepare(&files)?);
         let key = Key::new("menus/details")?;
         let request = super::ScreenRequest {
-            interface: catalog.programs[&key]
+            interface: catalog.screens[&key]
+                .program
                 .authored()
                 .unwrap()
                 .screen
@@ -371,7 +346,7 @@ fn failed_typed_update_or_layout_publishes_neither_writes_nor_reply() -> Result<
                 .unwrap(),
             values: vec![9.into()],
         };
-        let mut menu = super::field_menu(Page::Main, crate::menu_fixture::fixture(), None);
+        let mut menu = super::field_menu(Page::Main, fixture(), None);
         menu.install_scripts(catalog)?;
         menu.open_root(key, Caller::Event, Some(&request))?;
         menu.prime_page()?;
@@ -384,18 +359,13 @@ fn failed_typed_update_or_layout_publishes_neither_writes_nor_reply() -> Result<
 
 #[test]
 fn failed_child_rolls_back_only_the_standalone_parents_current_tick() -> Result<()> {
-    let catalog = Arc::new(prepare(&library(&[
-        ("menus/main/screen.jsonc", r#"{"module":"main"}"#),
-        ("menus/child/screen.jsonc", r#"{"module":"child"}"#),
-        (
-            "scripts/child.sym",
-            "script menu; use game::paint; pub task run() {
+    let catalog = Arc::new(prepare(&library(&menu_pack! {
+        screen "main" => "main";
+        screen "child" => "child";
+        script "child" => "script menu; use game::paint; pub task run() {
                 paint::frame(0.0, 0.0, -1.0, 32.0, false, false, paint::WindowStyle::Normal);
-            }",
-        ),
-        (
-            "scripts/main.sym",
-            r#"script menu;
+            }";
+        script "main" => r#"script menu;
             use game::ui;
             use game::party;
             asset Child: ui::Screen = "menus/child";
@@ -411,15 +381,10 @@ fn failed_child_rolls_back_only_the_standalone_parents_current_tick() -> Result<
                 failed = true;
                 if !party::exchange(party::position(first), party::position(second)) { return; }
                 let answer = await ui::push(Child);
-            }"#,
-        ),
-    ])?)?);
+            }"#;
+    })?)?);
     for prime in [false, true] {
-        let mut menu = super::field_menu(
-            Page::Main,
-            crate::menu_fixture::fixture(),
-            Some(catalog.clone()),
-        );
+        let mut menu = super::field_menu(Page::Main, fixture(), Some(catalog.clone()));
         if prime {
             menu.prime_page()?;
         } else {
@@ -440,8 +405,7 @@ fn failed_child_rolls_back_only_the_standalone_parents_current_tick() -> Result<
 #[track_caller]
 fn expect_failure(menu: &mut Menu, reason: &str) {
     assert_eq!(menu.step(Default::default()), Some(ServiceCue::Error.raw()));
-    let error = menu.take_failure().expect("script failure");
-    assert!(format!("{error:#}").contains(reason), "{error:#}");
+    menu.expect_fault(reason);
     assert!(menu.closed && menu.script_reply().is_none());
 }
 
@@ -467,8 +431,7 @@ fn invalid_remembered_value_reports_the_declared_field() -> Result<()> {
     )?;
     menu.ui.retain("main::enabled", 2);
     expect_failure(&mut menu, "invalid script state: main::enabled");
-    assert!(menu.script_frame().is_none());
-    assert_eq!(menu.script_result(), 0);
+    observe!(menu.script_frame().is_none(), menu.script_result() => 0);
     Ok(())
 }
 
@@ -493,8 +456,7 @@ fn menu_state_limits_allow_updates_but_reject_new_keys_atomically() -> Result<()
         menu.prime_page()?;
         assert_eq!(menu.script_frame().unwrap().value("main::key0"), Some(8));
         expect_failure(&mut menu, reason);
-        assert_eq!(menu.ui.get("main::key0", -1), 8);
-        assert_eq!(menu.ui.get("main::overflow", -1), -1);
+        observe!(menu.ui.get("main::key0", -1) => 8, menu.ui.get("main::overflow", -1) => -1);
     }
     Ok(())
 }

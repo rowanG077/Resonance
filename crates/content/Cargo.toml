@@ -4,29 +4,28 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 [dependencies]
-resonance-formats.workspace = true
 symphonia-constants = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 glam.workspace = true
-gltf = { version = "=1.4.1", default-features = false, features = ["utils", "names", "extras"] }
+gltf.workspace = true
 indexmap = { version = "2", features = ["serde"] }
-resonance-asset-writer.workspace = true
+smallvec = { version = "1", features = ["serde", "union"] }
+resonance-formats = { workspace = true, features = ["media"] }
 resonance-audio.workspace = true
-symphonia-script.workspace = true
-symphonia-script-compiler.workspace = true
-symphonia-script-vm.workspace = true
+symphonia-script = { workspace = true, features = ["compiler"] }
 diffy = { version = "=0.5.2", features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
 
 [features]
-media-export = ["resonance-asset-writer/flac-encode"]
-test-support = []
+media-export = ["resonance-formats/flac-encode"]
+test-support = ["symphonia-script/test-support"]
 
 [dev-dependencies]
-resonance-asset-writer = { workspace = true, features = ["flac-encode"] }
+symphonia-script = { workspace = true, features = ["test-support"] }
+resonance-formats = { workspace = true, features = ["flac-encode"] }
 tempfile = "3"

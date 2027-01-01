@@ -1,35 +1,11 @@
 //! Only startup's fixed common set owns bindings. Encounters cannot grow it.
 use super::*;
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Key {
-    color: Option<AssetId<Image>>,
-    alpha: Option<AssetId<Image>>,
-    pub(super) regions: [Option<[u32; 4]>; 2],
-    state: MaterialKey,
-}
-
-impl Key {
-    pub(super) fn new(
-        mut state: MaterialKey,
-        color: Option<&Handle<Image>>,
-        alpha: Option<&Handle<Image>>,
-    ) -> Self {
-        // Encounter resource IDs and atlas indices are local. Actual texture
-        // identity and immutable render state determine a reusable binding.
-        state.atlas = None;
-        Self {
-            color: color.map(Handle::id),
-            alpha: alpha.map(Handle::id),
-            regions: [None; 2],
-            state,
-        }
-    }
-}
+#[cfg(test)]
+use resonance_content::Required;
 
 #[derive(Resource, Default)]
 pub(crate) struct ResidentBindings {
-    bindings: BTreeMap<Key, Handle<TitleSurface>>,
+    bindings: BTreeMap<MaterialKey, Handle<TitleSurface>>,
     ready: bool,
     #[cfg(test)]
     hits: std::sync::atomic::AtomicU64,
@@ -38,7 +14,7 @@ pub(crate) struct ResidentBindings {
 }
 
 impl ResidentBindings {
-    pub(super) fn get(&self, key: &Key, warming: bool) -> Option<Handle<TitleSurface>> {
+    pub(super) fn get(&self, key: &MaterialKey, warming: bool) -> Option<Handle<TitleSurface>> {
         if !self.ready && !warming {
             return None;
         }
@@ -46,14 +22,14 @@ impl ResidentBindings {
         #[cfg(test)]
         self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(test)]
-        if key.color.is_some() {
+        if key.pages[0].is_some() {
             self.textured_hits
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         Some(binding.clone())
     }
 
-    pub(super) fn retain(&mut self, key: Key, surface: Handle<TitleSurface>) {
+    pub(super) fn retain(&mut self, key: MaterialKey, surface: Handle<TitleSurface>) {
         self.bindings.entry(key).or_insert(surface);
     }
 
@@ -91,22 +67,18 @@ impl ResidentBindings {
             let surface = surfaces
                 .get(handle)
                 .context("resident effect material was released")?;
-            ensure!(
-                key.color
-                    .into_iter()
-                    .chain(key.alpha)
-                    .all(|id| images.contains(id)),
-                "resident effect source image was released"
-            );
-            ensure!(
-                surface
-                    .color
-                    .iter()
-                    .chain(&surface.sampling)
-                    .chain(&surface.multiply)
-                    .all(|image| images.contains(image)),
-                "resident effect sampler view was released"
-            );
+            key.pages
+                .iter()
+                .flatten()
+                .all(|page| images.contains(&page.image))
+                .require("resident effect source image was released")?;
+            surface
+                .color
+                .iter()
+                .chain(&surface.sampling)
+                .chain(&surface.multiply)
+                .all(|image| images.contains(image))
+                .require("resident effect sampler view was released")?;
         }
         Ok(())
     }

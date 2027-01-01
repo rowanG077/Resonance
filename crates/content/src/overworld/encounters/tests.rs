@@ -44,41 +44,21 @@ fn named_regions_share_directly_and_later_changes_do_not_retarget_early_aliases(
         doc["sylvarant"]["regions"]["home"]["groups"].clone();
     doc["tethe_alla"]["regions"]["home"]["later"] = json!({"grassland":[pool(21),pool(22)]});
     let tables: EncounterTables = serde_json::from_value(doc.clone())?;
-    assert_eq!(
-        pools(&tables, false, 1, Terrain::Grassland),
-        [pool(11), pool(12)]
-    );
-    assert_eq!(
-        pools(&tables, true, 0, Terrain::Grassland),
-        [pool(21), pool(22)]
-    );
-    assert_eq!(
-        pools(&tables, true, 1, Terrain::Grassland),
-        [pool(11), pool(12)]
-    );
-    assert_eq!(
-        pools(&tables, true, 1, Terrain::Road),
-        [pool(500), pool(500)]
+    crate::observe!("terrain encounter pools";
+        pools(&tables, false, 1, Terrain::Grassland) => [pool(11), pool(12)];
+        pools(&tables, true, 0, Terrain::Grassland) => [pool(21), pool(22)];
+        pools(&tables, true, 1, Terrain::Grassland) => [pool(11), pool(12)];
+        pools(&tables, true, 1, Terrain::Road) => [pool(500), pool(500)];
     );
     doc["tethe_alla"]["regions"]["coast"]["later"] = json!("home");
     doc["tethe_alla"]["surface_terrain"] = json!({"grassland":null,"road":"beach"});
     let edited: EncounterTables = serde_json::from_value(doc.clone())?;
-    assert_eq!(serde_json::to_value(&edited)?, doc);
-    assert_eq!(
-        pools(&edited, true, 1, Terrain::Grassland),
-        [pool(21), pool(22)]
-    );
-    assert_eq!(
-        edited.terrain(World::Sylvarant, TerrainSurface::Grassland),
-        Some(Terrain::Grassland)
-    );
-    assert_eq!(
-        edited.terrain(World::TetheAlla, TerrainSurface::Grassland),
-        None
-    );
-    assert_eq!(
-        edited.terrain(World::TetheAlla, TerrainSurface::Road),
-        Some(Terrain::Beach)
+    crate::observe!("edited terrain tables";
+        serde_json::to_value(&edited)? => doc;
+        pools(&edited, true, 1, Terrain::Grassland) => [pool(21), pool(22)];
+        edited.terrain(World::Sylvarant, TerrainSurface::Grassland) => Some(Terrain::Grassland);
+        edited.terrain(World::TetheAlla, TerrainSurface::Grassland) => None;
+        edited.terrain(World::TetheAlla, TerrainSurface::Road) => Some(Terrain::Beach);
     );
     let reread: EncounterTables = serde_json::from_slice(&serde_json::to_vec(&edited)?)?;
     assert_eq!(
@@ -90,31 +70,18 @@ fn named_regions_share_directly_and_later_changes_do_not_retarget_early_aliases(
 
 #[test]
 fn invalid_region_references_ids_terrain_and_unused_native_fields_are_rejected() {
-    for (pointer, value) in [
-        ("/tethe_alla/regions/home/groups", json!("coast")),
-        ("/tethe_alla/regions/coast/groups", json!("missing")),
-        ("/tethe_alla/regions/coast/id", json!(0)),
-        ("/sylvarant/grid/0/0", json!(3)),
-        ("/sylvarant/regions/home/later", json!({})),
-        ("/surface_terrain/16", json!("grassland")),
-        ("/surface_terrain/grassland", json!("mountains")),
-        ("/sylvarant/arenas/volcano", json!("battle/arenas/case")),
-        ("/tile_loading_order", json!([])),
-    ] {
-        let mut doc = document();
-        let (parent, key) = pointer.rsplit_once('/').unwrap();
-        let parent = doc.pointer_mut(parent).unwrap();
-        if let Some(index) = parent
-            .as_array_mut()
-            .map(|a| &mut a[key.parse::<usize>().unwrap()])
-        {
-            *index = value;
-        } else {
-            parent[key] = value;
-        }
-        assert!(
-            serde_json::from_value::<EncounterTables>(doc).is_err(),
-            "{pointer}"
-        );
-    }
+    crate::check::reject_changes::<EncounterTables>(
+        &document(),
+        [
+            ("/tethe_alla/regions/home/groups", json!("coast")),
+            ("/tethe_alla/regions/coast/groups", json!("missing")),
+            ("/tethe_alla/regions/coast/id", json!(0)),
+            ("/sylvarant/grid/0/0", json!(3)),
+            ("/sylvarant/regions/home/later", json!({})),
+            ("/surface_terrain/16", json!("grassland")),
+            ("/surface_terrain/grassland", json!("mountains")),
+            ("/sylvarant/arenas/volcano", json!("battle/arenas/case")),
+            ("/tile_loading_order", json!([])),
+        ],
+    );
 }

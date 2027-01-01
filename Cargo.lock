@@ -61,7 +61,7 @@ dependencies = [
  "accesskit_consumer",
  "hashbrown 0.16.1",
  "objc2 0.5.3",
- "objc2-app-kit 0.2.2",
+ "objc2-app-kit",
  "objc2-foundation 0.2.2",
 ]
 
@@ -274,24 +274,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cab112f0a86d568ea0e627cc1d6be74a1e9cd55214684db5561995f6dad897c6"
 dependencies = [
  "num-traits",
-]
-
-[[package]]
-name = "arboard"
-version = "3.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aeb9553e62312c8756a5979254fc6d7da8bbeb5986a1e17037fab932f7037917"
-dependencies = [
- "clipboard-win",
- "log",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "parking_lot",
- "percent-encoding",
- "windows-sys 0.61.2",
- "wl-clipboard-rs",
- "x11rb",
 ]
 
 [[package]]
@@ -654,22 +636,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bevy_clipboard"
-version = "0.20.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d7460fdf16fd93c8c8d701969c0599a9a4090aa27cf4abf954b16c3e0dfe563"
-dependencies = [
- "arboard",
- "bevy_app",
- "bevy_ecs",
- "bevy_log",
- "bevy_platform",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
-]
-
-[[package]]
 name = "bevy_color"
 version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1014,9 +980,7 @@ dependencies = [
  "bevy_app",
  "bevy_asset",
  "bevy_camera",
- "bevy_clipboard",
  "bevy_color",
- "bevy_core_pipeline",
  "bevy_curve",
  "bevy_derive",
  "bevy_diagnostic",
@@ -1036,7 +1000,6 @@ dependencies = [
  "bevy_ptr",
  "bevy_reflect",
  "bevy_render",
- "bevy_scene",
  "bevy_shader",
  "bevy_shape",
  "bevy_state",
@@ -1149,7 +1112,7 @@ dependencies = [
  "approx",
  "bevy_reflect",
  "derive_more",
- "glam 0.33.12",
+ "glam",
  "libm",
  "rand",
  "serde",
@@ -1178,7 +1141,7 @@ dependencies = [
  "bytemuck",
  "derive_more",
  "encase",
- "glam 0.33.12",
+ "glam",
  "half",
  "hexasphere",
  "serde",
@@ -1246,7 +1209,7 @@ checksum = "9c1280bc12c975ddb041b8341b005415024994477479861ea4490b9b7f9f6185"
 dependencies = [
  "bytemuck",
  "critical-section",
- "foldhash 0.2.0",
+ "foldhash",
  "futures-channel",
  "futures-lite",
  "hashbrown 0.16.1",
@@ -1282,8 +1245,8 @@ dependencies = [
  "disqualified",
  "downcast-rs 2.0.2",
  "erased-serde",
- "foldhash 0.2.0",
- "glam 0.33.12",
+ "foldhash",
+ "glam",
  "indexmap",
  "inventory",
  "serde",
@@ -1347,7 +1310,7 @@ dependencies = [
  "derive_more",
  "downcast-rs 2.0.2",
  "encase",
- "glam 0.33.12",
+ "glam",
  "image",
  "indexmap",
  "itertools 0.14.0",
@@ -1374,40 +1337,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc8882ebeef5ed3b9f48d776fd01e36fded2d69574faf775fb25738298a4fbc7"
 dependencies = [
  "bevy_extract_macros",
- "bevy_macro_utils",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "bevy_scene"
-version = "0.20.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "afae77d736b996cc89f542510ded9923df7fabeeb2c8c1bddf8efa1397994c60"
-dependencies = [
- "bevy_app",
- "bevy_asset",
- "bevy_derive",
- "bevy_ecs",
- "bevy_log",
- "bevy_platform",
- "bevy_reflect",
- "bevy_scene_macros",
- "bevy_utils",
- "smallvec",
- "thiserror 2.0.21",
- "tracing",
- "variadics_please",
-]
-
-[[package]]
-name = "bevy_scene_macros"
-version = "0.20.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0461a8968b37cee3e1fa249323515f171ba9fe2daeb26cc2e75343ff10f50079"
-dependencies = [
- "bevy_ecs_macro_logic",
  "bevy_macro_utils",
  "proc-macro2",
  "quote",
@@ -1888,15 +1817,6 @@ name = "clap_lex"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
-
-[[package]]
-name = "clipboard-win"
-version = "5.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "052af7878466feccda12ba7a6a67d019d712f296809559b47c12c8cc196d3a9a"
-dependencies = [
- "error-code",
-]
 
 [[package]]
 name = "codespan-reporting"
@@ -2450,12 +2370,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "error-code"
-version = "3.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
-
-[[package]]
 name = "error-graph"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2566,12 +2480,6 @@ name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
-
-[[package]]
-name = "foldhash"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 
 [[package]]
 name = "foldhash"
@@ -2762,12 +2670,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "glam"
-version = "0.34.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc148d4ddd3930c52f9e5ae79b89805c6f07e9ff417e7b083e0348cea60a5aba"
-
-[[package]]
 name = "glob"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2868,22 +2770,13 @@ dependencies = [
 
 [[package]]
 name = "hashbrown"
-version = "0.15.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
-dependencies = [
- "foldhash 0.1.5",
-]
-
-[[package]]
-name = "hashbrown"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
 dependencies = [
  "allocator-api2",
  "equivalent",
- "foldhash 0.2.0",
+ "foldhash",
  "serde",
  "serde_core",
 ]
@@ -2894,7 +2787,7 @@ version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 dependencies = [
- "foldhash 0.2.0",
+ "foldhash",
 ]
 
 [[package]]
@@ -2943,7 +2836,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "163385eff5a0cf606ebe2c10b3a44ab02f4306e83fbd068a64f5e1d72a3049ac"
 dependencies = [
  "constgebra",
- "glam 0.33.12",
+ "glam",
  "tinyvec",
 ]
 
@@ -3711,15 +3604,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nom"
-version = "8.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df9761775871bdef83bee530e60050f7e54b1105350d6884eb0fb4f46c2f9405"
-dependencies = [
- "memchr",
-]
-
-[[package]]
 name = "nonmax"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3852,18 +3736,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "objc2-app-kit"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
-dependencies = [
- "bitflags 2.13.2",
- "objc2 0.6.5",
- "objc2-core-graphics",
- "objc2-foundation 0.3.2",
-]
-
-[[package]]
 name = "objc2-audio-toolbox"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3967,7 +3839,6 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e022c9d066895efa1345f8e33e584b9f958da2fd4cd116792e15e07e4720a807"
 dependencies = [
- "bitflags 2.13.2",
  "dispatch2",
  "objc2 0.6.5",
  "objc2-core-foundation",
@@ -4060,7 +3931,7 @@ checksum = "a1a1ae721c5e35be65f01a03b6d2ac13a54cb4fa70d8a5da293d7b0020261398"
 dependencies = [
  "block2 0.5.1",
  "objc2 0.5.3",
- "objc2-app-kit 0.2.2",
+ "objc2-app-kit",
  "objc2-foundation 0.2.2",
 ]
 
@@ -4221,16 +4092,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "os_pipe"
-version = "1.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
-dependencies = [
- "libc",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "owned_ttf_parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4285,17 +4146,6 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
-
-[[package]]
-name = "petgraph"
-version = "0.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8701b58ea97060d5e5b155d383a69952a60943f0e6dfe30b04c287beb0b27455"
-dependencies = [
- "fixedbitset",
- "hashbrown 0.15.5",
- "indexmap",
-]
 
 [[package]]
 name = "pin-project"
@@ -4645,8 +4495,8 @@ dependencies = [
  "object",
  "procfs-core",
  "resonance-content",
+ "resonance-formats",
  "resonance-game",
- "resonance-persistence",
  "resonance-presentation",
  "scroll",
  "tempfile",
@@ -4654,56 +4504,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "resonance-asset-writer"
-version = "0.7.0"
-dependencies = [
- "anyhow",
- "bcdec_rs",
- "flacenc",
- "image",
- "ktx2",
- "resonance-asset-writer",
- "ruzstd",
- "serde",
- "serde_json",
- "sha2",
- "structured-zstd",
- "texture-compressor",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "resonance-audio"
 version = "0.7.0"
 dependencies = [
  "anyhow",
- "resonance-asset-writer",
+ "cpal",
+ "crossbeam-queue",
  "resonance-content",
+ "resonance-formats",
  "self_cell",
  "serde",
  "serde_json",
  "symphonia",
  "symphonia-script",
-]
-
-[[package]]
-name = "resonance-audio-cook"
-version = "0.7.0"
-dependencies = [
- "anyhow",
- "resonance-audio",
- "serde",
- "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "resonance-audio-device"
-version = "0.7.0"
-dependencies = [
- "anyhow",
- "cpal",
- "resonance-playback",
 ]
 
 [[package]]
@@ -4711,7 +4526,7 @@ name = "resonance-battle"
 version = "0.7.0"
 dependencies = [
  "anyhow",
- "glam 0.34.1",
+ "glam",
  "resonance-content",
  "serde",
  "serde_json",
@@ -4723,18 +4538,16 @@ version = "0.7.0"
 dependencies = [
  "anyhow",
  "diffy",
- "glam 0.34.1",
+ "glam",
  "gltf",
  "indexmap",
- "resonance-asset-writer",
  "resonance-audio",
  "resonance-formats",
  "serde",
  "serde_json",
+ "smallvec",
  "symphonia-constants",
  "symphonia-script",
- "symphonia-script-compiler",
- "symphonia-script-vm",
  "tempfile",
  "tracing",
  "windows-sys 0.61.2",
@@ -4752,8 +4565,6 @@ dependencies = [
  "serde_json",
  "symphonia-constants",
  "symphonia-script",
- "symphonia-script-compiler",
- "symphonia-script-vm",
  "tempfile",
  "tracing",
 ]
@@ -4763,9 +4574,20 @@ name = "resonance-formats"
 version = "0.7.0"
 dependencies = [
  "anyhow",
+ "bcdec_rs",
+ "flacenc",
+ "image",
+ "ktx2",
+ "resonance-formats",
+ "ruzstd",
  "semver",
  "serde",
  "serde_json",
+ "sha2",
+ "structured-zstd",
+ "tempfile",
+ "texture-compressor",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4773,37 +4595,19 @@ name = "resonance-game"
 version = "0.7.0"
 dependencies = [
  "anyhow",
- "resonance-asset-writer",
+ "glam",
  "resonance-battle",
  "resonance-content",
  "resonance-events",
+ "resonance-formats",
  "resonance-script-content",
- "resonance-simulation-memory",
  "serde",
  "serde_json",
  "sha2",
  "symphonia-constants",
  "symphonia-script",
- "symphonia-script-compiler",
- "symphonia-script-vm",
  "tempfile",
  "time",
-]
-
-[[package]]
-name = "resonance-import-cli"
-version = "0.7.0"
-dependencies = [
- "anyhow",
- "clap",
- "resonance-content",
- "resonance-importer",
- "resonance-persistence",
- "resonance-steam-importer",
- "serde_json",
- "sha2",
- "symphonia-script",
- "tempfile",
 ]
 
 [[package]]
@@ -4812,20 +4616,23 @@ version = "0.7.0"
 dependencies = [
  "anyhow",
  "cab",
+ "clap",
  "encoding_rs",
- "glam 0.34.1",
+ "flate2",
+ "glam",
+ "image",
  "nod",
- "resonance-asset-writer",
  "resonance-audio",
- "resonance-audio-cook",
  "resonance-content",
+ "resonance-events",
+ "resonance-formats",
  "resonance-script-content",
  "same-file",
  "serde",
  "serde_json",
+ "sha2",
  "symphonia-constants",
  "symphonia-script",
- "symphonia-script-compiler",
  "tempfile",
 ]
 
@@ -4837,35 +4644,10 @@ dependencies = [
  "hound",
  "plmpeg",
  "resonance-audio",
- "resonance-audio-device",
  "resonance-content",
- "resonance-playback",
  "rubato",
  "serde_json",
  "tempfile",
-]
-
-[[package]]
-name = "resonance-media-tools"
-version = "0.7.0"
-dependencies = [
- "anyhow",
- "clap",
- "resonance-asset-writer",
- "resonance-content",
- "same-file",
- "serde_json",
-]
-
-[[package]]
-name = "resonance-model-behavior"
-version = "0.7.0"
-dependencies = [
- "anyhow",
- "resonance-content",
- "symphonia-script",
- "symphonia-script-compiler",
- "symphonia-script-vm",
 ]
 
 [[package]]
@@ -4875,37 +4657,23 @@ dependencies = [
  "anyhow",
  "clap",
  "ffv1",
+ "glam",
  "hound",
  "image",
  "libloading 0.9.0",
  "matroska-demuxer",
+ "resonance-battle",
  "resonance-content",
  "resonance-events",
+ "resonance-formats",
  "resonance-game",
- "resonance-persistence",
+ "resonance-importer",
  "serde",
  "serde_json",
  "sha2",
+ "symphonia-constants",
  "symphonia-script",
  "tempfile",
-]
-
-[[package]]
-name = "resonance-persistence"
-version = "0.7.0"
-dependencies = [
- "anyhow",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "resonance-playback"
-version = "0.7.0"
-dependencies = [
- "anyhow",
- "crossbeam-queue",
 ]
 
 [[package]]
@@ -4915,24 +4683,23 @@ dependencies = [
  "anyhow",
  "base64",
  "bevy",
+ "bevy_winit",
  "bytemuck",
+ "glam",
+ "gltf",
  "hound",
  "image",
  "libc",
+ "percent-encoding",
  "raw-window-handle",
- "resonance-asset-writer",
  "resonance-audio",
- "resonance-audio-device",
  "resonance-battle",
  "resonance-content",
  "resonance-events",
+ "resonance-formats",
  "resonance-game",
- "resonance-importer",
  "resonance-media",
- "resonance-model-behavior",
- "resonance-persistence",
- "resonance-playback",
- "resonance-simulation-memory",
+ "resonance-script-content",
  "serde",
  "serde_json",
  "sha2",
@@ -4950,16 +4717,14 @@ version = "0.7.0"
 dependencies = [
  "anyhow",
  "clap",
- "resonance-asset-writer",
  "resonance-content",
  "resonance-events",
+ "resonance-formats",
  "resonance-game",
- "resonance-model-behavior",
  "resonance-script-content",
  "serde_json",
+ "symphonia-constants",
  "symphonia-script",
- "symphonia-script-compiler",
- "symphonia-script-tools",
  "tempfile",
 ]
 
@@ -4968,36 +4733,7 @@ name = "resonance-script-content"
 version = "0.7.0"
 dependencies = [
  "symphonia-constants",
- "symphonia-script-compiler",
-]
-
-[[package]]
-name = "resonance-simulation-memory"
-version = "0.7.0"
-
-[[package]]
-name = "resonance-steam-importer"
-version = "0.7.0"
-dependencies = [
- "anyhow",
- "encoding_rs",
- "flate2",
- "glam 0.34.1",
- "hound",
- "image",
- "resonance-asset-writer",
- "resonance-audio",
- "resonance-content",
- "resonance-events",
- "resonance-importer",
- "serde",
- "serde_json",
- "sha2",
- "symphonia-constants",
  "symphonia-script",
- "symphonia-script-compiler",
- "symphonia-script-vm",
- "tempfile",
 ]
 
 [[package]]
@@ -5311,6 +5047,9 @@ name = "smallvec"
 version = "1.16.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "smart-default"
@@ -5491,44 +5230,11 @@ version = "0.7.0"
 dependencies = [
  "asset-schema-derive",
  "encoding_rs",
- "serde",
- "serde_json",
- "symphonia-constants",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "symphonia-script-compiler"
-version = "0.7.0"
-dependencies = [
- "encoding_rs",
+ "pastey",
  "serde",
  "serde_json",
  "sha2",
  "symphonia-constants",
- "symphonia-script",
- "symphonia-script-vm",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "symphonia-script-tools"
-version = "0.7.0"
-dependencies = [
- "resonance-script-content",
- "symphonia-constants",
- "symphonia-script",
- "symphonia-script-compiler",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "symphonia-script-vm"
-version = "0.7.0"
-dependencies = [
- "serde_json",
- "symphonia-script",
  "thiserror 2.0.21",
 ]
 
@@ -5818,17 +5524,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "tree_magic_mini"
-version = "3.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8765b90061cba6c22b5831f675da109ae5561588290f9fa2317adab2714d5a6"
-dependencies = [
- "memchr",
- "nom",
- "petgraph",
 ]
 
 [[package]]
@@ -6644,7 +6339,7 @@ dependencies = [
  "memmap2",
  "ndk",
  "objc2 0.5.3",
- "objc2-app-kit 0.2.2",
+ "objc2-app-kit",
  "objc2-foundation 0.2.2",
  "objc2-ui-kit",
  "orbclient",
@@ -6686,24 +6381,6 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
-
-[[package]]
-name = "wl-clipboard-rs"
-version = "0.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "959c7ac3b8afde864f7a7448ac16f29b2b83350b7eccbf77fb781c3999aa6848"
-dependencies = [
- "libc",
- "log",
- "os_pipe",
- "rustix 1.1.6",
- "thiserror 2.0.21",
- "tree_magic_mini",
- "wayland-backend",
- "wayland-client",
- "wayland-protocols",
- "wayland-protocols-wlr",
-]
 
 [[package]]
 name = "x11-dl"

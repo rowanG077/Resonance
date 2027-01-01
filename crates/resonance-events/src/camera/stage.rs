@@ -21,43 +21,6 @@ pub struct Camera {
     frame: Frame,
 }
 
-enum Command {
-    Place([f32; 3], f32, f32),
-    Move([f32; 3], i32),
-    Vertical(f32, i32, bool),
-    Heading(f32, i32, bool),
-    Lens(f32),
-}
-
-impl TryFrom<[i32; 7]> for Command {
-    type Error = String;
-
-    fn try_from(arguments: [i32; 7]) -> Result<Self, String> {
-        let timed = |value, counts: &[i32]| counts.iter().any(|count| value == (i32::MIN | *count));
-        use BattleCameraCommand::*;
-        Ok(
-            match (BattleCameraCommand::try_from(arguments[0]), arguments) {
-                (Ok(SetPose), [_, x, y, z, pitch, heading, _]) => {
-                    Self::Place([x as f32, y as f32, z as f32], pitch as f32, heading as f32)
-                }
-                (Ok(MoveTo), [_, x, y, z, timing, 0, 0]) if timed(timing, &[40, 60, 120]) => {
-                    Self::Move([x as f32, y as f32, z as f32], timing)
-                }
-                (Ok(command @ (PitchTo | PitchBy)), [_, angle, timing, ..]) => {
-                    Self::Vertical(angle as f32, timing, command == PitchBy)
-                }
-                (Ok(command @ (HeadingTo | HeadingBy)), [_, angle, timing, ..]) => {
-                    Self::Heading(angle as f32, timing, command == HeadingBy)
-                }
-                (Ok(SetFovTenths), [_, lens, ..]) if (1..1800).contains(&lens) => {
-                    Self::Lens(lens as f32 * 0.1)
-                }
-                _ => return Err(format!("unsupported battle camera command {arguments:?}")),
-            },
-        )
-    }
-}
-
 /// The original battle camera fixes its angular speed when a command arrives.
 /// Targets are ordinary, unwrapped angles, and another command may replace an
 /// active target using the current angle as its relative origin.
@@ -123,21 +86,35 @@ impl Camera {
     }
 
     pub(crate) fn command(&mut self, arguments: [i32; 7]) -> Result<(), String> {
-        match Command::try_from(arguments)? {
-            Command::Place(eye, pitch, heading) => {
-                self.eye = Tween::new(eye);
-                self.vertical = Angle::new(pitch);
-                self.heading = Angle::new(heading);
+        use BattleCameraCommand::*;
+        let command = BattleCameraCommand::try_from(arguments[0]);
+        match (command, arguments) {
+            (Ok(SetPose), [_, x, y, z, pitch, heading, _]) => {
+                self.eye = Tween::new([x, y, z].map(|v| v as f32));
+                self.vertical = Angle::new(pitch as f32);
+                self.heading = Angle::new(heading as f32);
             }
-            Command::Move(eye, timing) => request(&mut self.eye, eye, timing)?,
-            Command::Vertical(angle, timing, relative) => {
-                self.vertical.request(angle, timing, relative);
+            (Ok(MoveTo), [_, x, y, z, timing, 0, 0])
+                if timing < 0 && matches!(timing & i32::MAX, 40 | 60 | 120) =>
+            {
+                if !self.eye.settled() {
+                    return Err("battle camera channel is still moving".into());
+                }
+                self.eye.request([x, y, z].map(|v| v as f32), timing)?;
             }
-            Command::Heading(angle, timing, relative) => {
-                self.heading.request(angle, timing, relative);
+            (Ok(pitch @ (PitchTo | PitchBy)), [_, angle, timing, ..]) => {
+                self.vertical
+                    .request(angle as f32, timing, pitch == PitchBy);
+            }
+            (Ok(heading @ (HeadingTo | HeadingBy)), [_, angle, timing, ..]) => {
+                self.heading
+                    .request(angle as f32, timing, heading == HeadingBy);
             }
             // Lens changes take effect immediately.
-            Command::Lens(lens) => self.frame.vertical_fov_degrees = lens,
+            (Ok(SetFovTenths), [_, lens, ..]) if (1..1800).contains(&lens) => {
+                self.frame.vertical_fov_degrees = lens as f32 * 0.1;
+            }
+            _ => return Err(format!("unsupported battle camera command {arguments:?}")),
         }
         Ok(())
     }
@@ -157,17 +134,6 @@ impl Camera {
     }
 }
 
-fn request<const N: usize>(
-    channel: &mut Tween<N>,
-    target: [f32; N],
-    timing: i32,
-) -> Result<(), String> {
-    if !channel.settled() {
-        return Err("battle camera channel is still moving".into());
-    }
-    channel.request(target, timing)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,14 +149,12 @@ mod tests {
         camera
             .command([3, -4, 150, -102, i32::MIN | 120, 0, 0])
             .unwrap();
-        for _ in 0..60 {
-            camera.step();
+        for (frames, x) in [(60, 36.), (61, -4.)] {
+            for _ in 0..frames {
+                camera.step();
+            }
+            assert_eq!(camera.frame().eye, [x, 150., -102.]);
         }
-        assert_eq!(camera.frame().eye, [36., 150., -102.]);
-        for _ in 0..61 {
-            camera.step();
-        }
-        assert_eq!(camera.frame().eye, [-4., 150., -102.]);
         assert!((camera.frame().target[1] - 89.06533).abs() < 0.001);
 
         camera.command([2, 0, 390, -1022, 0, 0, 0]).unwrap();
@@ -215,24 +179,21 @@ mod tests {
         camera.step();
         assert_eq!((camera.vertical.value, camera.heading.value), (20., 350.));
         let mut fade = crate::battle_event::Fade::default();
-        fade.command([2, 1, 50, 0, 0, 0, 0]).unwrap();
-        for _ in 0..5 {
-            fade.step();
-        }
-        assert_eq!(fade.opacity, 250);
-        assert!(fade.command([1, 1, 50, 0, 0, 0, 0]).is_err());
-        fade.step();
-        assert_eq!(fade.opacity, 255);
-        fade.command([1, 1, 50, 0, 0, 0, 0]).unwrap();
-        fade.step();
-        assert_eq!(fade.opacity, 205);
-        for _ in 0..5 {
-            fade.step();
-        }
-        assert_eq!(fade.opacity, 0);
-        fade.command([2, 0, 26, 0, 0, 0, 0]).unwrap();
-        for _ in 0..10 {
-            fade.step();
+        // A fade reversal is rejected until the last opacity update has landed.
+        for ([mode, color, speed], accepted, samples) in [
+            ([2, 1, 50], true, &[(5, 250)][..]),
+            ([1, 1, 50], false, &[(1, 255)][..]),
+            ([1, 1, 50], true, &[(1, 205), (5, 0)][..]),
+            ([2, 0, 26], true, &[(10, 255)][..]),
+        ] {
+            let result = fade.command([mode, color, speed, 0, 0, 0, 0]);
+            assert_eq!(result.is_ok(), accepted, "fade mode {mode}");
+            for &(frames, opacity) in samples {
+                for _ in 0..frames {
+                    fade.step();
+                }
+                assert_eq!(fade.opacity, opacity, "mode {mode}, after {frames} frames");
+            }
         }
         assert_eq!((fade.color, fade.opacity), ([255; 3], 255));
         assert!(fade.command([4, 4, 0, 0, 0, 0, 0]).is_err());

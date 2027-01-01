@@ -1,4 +1,5 @@
 use super::*;
+use resonance_content::observe;
 use resonance_content::{CameraKey, TextureAnimation, overworld::*};
 
 #[test]
@@ -16,7 +17,8 @@ fn prepared_actor_tracks_control_layers_materials_opacity_and_uv_clocks() -> Res
                 texture: 0,
                 delay_ticks: 0,
                 loop_start: 0,
-                offsets: vec![[0., 0.], [0.5, 0.]],
+                sequence: resonance_content::TextureSequence::sampled(vec![[0., 0.], [0.5, 0.]])
+                    .unwrap(),
             },
         }],
     };
@@ -31,10 +33,7 @@ fn prepared_actor_tracks_control_layers_materials_opacity_and_uv_clocks() -> Res
         autoplay: false,
         reset_pose: false,
         texture_animations: vec![],
-        prepared_motions: None,
-        prepared_geometry: None,
-        bone_names: vec![],
-        material_nodes: vec![],
+        geometry: Default::default(),
         outline_color: None,
         secondary_motion: Default::default(),
     };
@@ -73,8 +72,7 @@ fn prepared_actor_tracks_control_layers_materials_opacity_and_uv_clocks() -> Res
     };
     definition.validate(|_| true)?;
     surface(&definition, 1, &mut material);
-    assert!(material.depth_write && material.depth_test);
-    assert_eq!(material.blend, Some(Blend::Alpha));
+    observe!(material.depth_write && material.depth_test, material.blend => Some(Blend::Alpha));
     surface(&definition, 2, &mut material);
     assert!(!material.depth_write && !material.depth_test);
     assert_eq!(material.blend, Some(Blend::Additive));
@@ -96,19 +94,18 @@ fn prepared_actor_tracks_control_layers_materials_opacity_and_uv_clocks() -> Res
             heading: 0.,
         },
     )?;
-    assert!(!uv_scrolls(&playback, 1, 0));
-    assert!(uv_scrolls(&playback, 2, 0));
-    assert_eq!(uv(&playback, 2, 0, 7), Vec2::new(0.5, 0.));
-    assert_eq!(uv(&playback, 2, 1, 7), Vec2::ZERO);
+    assert!(!uv(&playback, 1, 0, 7).1);
+    assert!(uv(&playback, 2, 0, 7).1);
+    assert_eq!(uv(&playback, 2, 0, 7).0, Vec2::new(0.5, 0.));
+    assert_eq!(uv(&playback, 2, 1, 7).0, Vec2::ZERO);
     let mut audio = vec![];
     playback.step(&mut audio)?;
     playback.step(&mut audio)?;
     assert_eq!(opacity(&playback, 2), 85. / 255.);
-    assert_eq!(uv(&playback, 2, 0, 7), Vec2::new(0.5, 0.));
-    assert_eq!(uv(&playback, 2, 0, 8), Vec2::ZERO);
+    assert_eq!(uv(&playback, 2, 0, 7).0, Vec2::new(0.5, 0.));
+    assert_eq!(uv(&playback, 2, 0, 8).0, Vec2::ZERO);
     playback.step(&mut audio)?;
     playback.step(&mut audio)?;
-    assert_eq!(opacity(&playback, 2), 0.);
-    assert_eq!(opacity(&playback, 1), 1.);
+    observe!(opacity(&playback, 2) => 0., opacity(&playback, 1) => 1.);
     Ok(())
 }

@@ -57,99 +57,86 @@ fn playback(definition: Cinematic) -> Result<Playback> {
     )
 }
 
-#[test]
-fn prepared_audio_preserves_phase_order_duplicates_and_owned_end_stop() -> Result<()> {
-    let mut definition = fixture();
-    let sound = CinematicAudio::Sound {
-        sound: resonance_content::sound::Key::new("audio/sounds/fixture-beat")?,
-        pan: 64,
-        volume: 127,
-        slot: None,
-        repeat: false,
-    };
-    definition.presentation.audio = vec![
-        CinematicAudioEvent {
-            tick: 2,
-            before_dialogue: true,
-            action: sound.clone(),
-        },
-        CinematicAudioEvent {
-            tick: 2,
-            before_dialogue: true,
-            action: CinematicAudio::Volume {
-                slot: 7,
-                volume: 32,
-            },
-        },
-        CinematicAudioEvent {
-            tick: 2,
-            before_dialogue: false,
-            action: sound.clone(),
-        },
-        CinematicAudioEvent {
-            tick: 2,
-            before_dialogue: false,
-            action: sound.clone(),
-        },
-        // Native tables can declare events after the camera has stopped.
-        CinematicAudioEvent {
-            tick: 5,
-            before_dialogue: false,
-            action: sound,
-        },
-    ];
-    let mut playback = playback(definition)?;
-    assert!(matches!(
-        playback.initial_audio().as_slice(),
-        [AudioCommand::Named(resonance_events::NamedAudioCommand::Sound {
-            sound, pan:20, volume:30, slot:Some(7), repeat:true,
-        })] if sound.as_str() == "audio/sounds/fixture-loop"
-    ));
-    let mut audio = vec![];
-    assert!(!playback.step(&mut audio)?);
-    assert!(audio.is_empty());
-    assert!(!playback.step(&mut audio)?);
-    assert!(matches!(
-        audio.as_slice(),
-        [
-            AudioCommand::Named(resonance_events::NamedAudioCommand::Sound {sound:a, ..}),
-            AudioCommand::SoundVolume {
-                slot: 7,
-                volume: 32
-            },
-            AudioCommand::Named(resonance_events::NamedAudioCommand::Voice {sound:v,..}),
-            AudioCommand::Named(resonance_events::NamedAudioCommand::Sound {sound:b,..}),
-            AudioCommand::Named(resonance_events::NamedAudioCommand::Sound {sound:c,..}),
-        ] if [a,b,c].iter().all(|key| key.as_str() == "audio/sounds/fixture-beat")
-            && v.as_str() == "audio/sounds/fixture-line"
-    ));
-    assert_eq!(playback.camera().position, [2.; 3]);
-    audio.clear();
-    assert!(!playback.step(&mut audio)?);
-    assert!(!playback.step(&mut audio)?);
-    assert!(matches!(audio.as_slice(), [AudioCommand::StopSound(7)]));
-    assert_eq!(playback.fade(), (0., true));
-    audio.clear();
-    assert!(!playback.step(&mut audio)?);
-    assert_eq!(playback.fade(), (128. / 255., true));
-    assert!(playback.step(&mut audio)?);
-    assert_eq!(playback.fade(), (1., true));
-    assert_eq!(playback.ticks(), 4);
-    assert!(audio.is_empty());
-    Ok(())
-}
-
-#[test]
-fn changed_fade_rate_controls_completion_without_a_scene_id_override() -> Result<()> {
-    let mut definition = fixture();
-    definition.presentation.fade.end_rate = 17;
-    let mut playback = playback(definition)?;
-    let mut audio = vec![];
-    for _ in 0..18 {
+resonance_content::scenarios! {
+    setup { let mut definition = fixture(); }
+    prepared_audio_preserves_phase_order_duplicates_and_owned_end_stop {
+        let sound = CinematicAudio::Sound {
+            sound: resonance_content::sound::Key::new("audio/sounds/fixture-beat")?,
+            pan: 64,
+            volume: 127,
+            slot: None,
+            repeat: false,
+        };
+        let event = |tick, before_dialogue, action| CinematicAudioEvent {
+            tick,
+            before_dialogue,
+            action,
+        };
+        definition.presentation.audio = vec![
+            event(2, true, sound.clone()),
+            event(
+                2,
+                true,
+                CinematicAudio::Volume {
+                    slot: 7,
+                    volume: 32,
+                },
+            ),
+            event(2, false, sound.clone()),
+            event(2, false, sound.clone()),
+            // Native tables can declare events after the camera has stopped.
+            event(5, false, sound),
+        ];
+        let mut playback = playback(definition)?;
+        assert!(matches!(
+            playback.initial_audio().as_slice(),
+            [AudioCommand::Named(resonance_events::NamedAudioCommand::Sound {
+                sound, pan:20, volume:30, slot:Some(7), repeat:true,
+            })] if sound.as_str() == "audio/sounds/fixture-loop"
+        ));
+        let mut audio = vec![];
         assert!(!playback.step(&mut audio)?);
+        assert!(audio.is_empty());
+        assert!(!playback.step(&mut audio)?);
+        assert!(matches!(
+            audio.as_slice(),
+            [
+                AudioCommand::Named(resonance_events::NamedAudioCommand::Sound {sound:a, ..}),
+                AudioCommand::SoundVolume {
+                    slot: 7,
+                    volume: 32
+                },
+                AudioCommand::Named(resonance_events::NamedAudioCommand::Voice {sound:v,..}),
+                AudioCommand::Named(resonance_events::NamedAudioCommand::Sound {sound:b,..}),
+                AudioCommand::Named(resonance_events::NamedAudioCommand::Sound {sound:c,..}),
+            ] if [a,b,c].iter().all(|key| key.as_str() == "audio/sounds/fixture-beat")
+                && v.as_str() == "audio/sounds/fixture-line"
+        ));
+        assert_eq!(playback.camera().position, [2.; 3]);
+        audio.clear();
+        for _ in 0..2 {
+            assert!(!playback.step(&mut audio)?);
+        }
+        assert!(matches!(audio.as_slice(), [AudioCommand::StopSound(7)]));
+        assert_eq!(playback.fade(), (0., true));
+        audio.clear();
+        for (done, fade) in [(false, 128. / 255.), (true, 1.)] {
+            assert_eq!(playback.step(&mut audio)?, done);
+            assert_eq!(playback.fade(), (fade, true));
+        }
+        assert_eq!(playback.ticks(), 4);
+        assert!(audio.is_empty());
     }
-    assert_eq!(playback.fade(), (238. / 255., true));
-    assert!(playback.step(&mut audio)?);
-    assert_eq!(playback.fade(), (1., true));
-    Ok(())
+
+    changed_fade_rate_controls_completion_without_a_scene_id_override {
+        definition.presentation.fade.end_rate = 17;
+        let mut playback = playback(definition)?;
+        let mut audio = vec![];
+        for _ in 0..18 {
+            assert!(!playback.step(&mut audio)?);
+        }
+        assert_eq!(playback.fade(), (238. / 255., true));
+        assert!(playback.step(&mut audio)?);
+        assert_eq!(playback.fade(), (1., true));
+    }
 }

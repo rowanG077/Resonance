@@ -1,5 +1,6 @@
 {
   "category": "battle_item",
+  "icon": "items/all-divide",
   "price": 250,
   "text": {
     "name": "All-Multiply",

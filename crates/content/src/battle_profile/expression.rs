@@ -1,22 +1,16 @@
 //! Expression channels keep their artwork, poses and blink settings together.
 use super::ProfileBody;
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use crate::prelude::*;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse(idle, active, rescue), omit_none, strict, PartialEq, Eq)]
 pub struct Expression {
     pub texture: ExpressionTexture,
     /// Number of vertically stacked frames in the texture.
     pub frames: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub idle: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub active: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub rescue: u8,
     /// Half-closed and closed frames; omission disables blinking on this channel.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blink: Option<[u8; 2]>,
     #[serde(
         default = "blink_exclude",
@@ -34,19 +28,14 @@ fn ordinary_blink_exclude(value: &[u8]) -> bool {
 
 /// Named costume roles or an explicit palette slot, shared across the body's parts.
 /// Distinct slots may deliberately reference the same image.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Copy, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum ExpressionTexture {
     Role(FacialTexture),
     Slot(usize),
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
 pub enum FacialTexture {
     Eyes,
     Mouth,
@@ -68,10 +57,7 @@ impl ExpressionTexture {
             FacialTexture::Mouth => appearance.mouth,
         }
         .context("body is missing the selected facial texture")?;
-        ensure!(
-            texture < primary.textures.len(),
-            "facial texture is outside the body palette"
-        );
+        (texture < primary.textures.len()).require("facial texture is outside the body palette")?;
         Ok(texture)
     }
 }
@@ -155,16 +141,16 @@ impl ProfileBody {
     }
 
     pub fn blinks(&self) -> Result<Vec<Blink>> {
-        ensure!(self.expressions.len() <= 4, "too many expression channels");
+        (self.expressions.len() <= 4).require("too many expression channels")?;
         self.expressions
             .iter()
             .enumerate()
             .filter_map(|(channel, expression)| {
                 expression.blink.map(|frames| {
-                    ensure!(
-                        frames.iter().all(|frame| *frame < expression.frames),
-                        "blink frame is outside its expression atlas"
-                    );
+                    frames
+                        .iter()
+                        .all(|frame| *frame < expression.frames)
+                        .require("blink frame is outside its expression atlas")?;
                     Ok(Blink {
                         channel: channel as u8,
                         frames,

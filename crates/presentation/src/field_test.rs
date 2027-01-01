@@ -1,9 +1,81 @@
 //! Field scenes with production event and audio stepping, without devices.
 use crate::new_game;
+use crate::test_support::prelude::*;
 use anyhow::{Context as ContextExt, Result};
 use resonance_events::input::{Button, Buttons};
 use resonance_game::field::{FieldEntry, FieldInput, FieldSession};
-use std::sync::Arc;
+
+/// Bind the same installed scenery and GLB as the field renderer, without
+/// constructing a script session or preparing unrelated party resources.
+pub(crate) fn scenery(
+    map: u32,
+    select: impl Fn(&resonance_content::ScenePart) -> bool,
+) -> Result<(
+    resonance_content::ScenePart,
+    resonance_content::animation::Skeleton,
+)> {
+    let installed = crate::test_support::Install::new()?;
+    let key = installed.base.native_key(map)?;
+    let mut snapshot = installed.base.snapshot();
+    let (_, field) = resonance_content::field::document::capture_scene(&mut snapshot, &key)?;
+    let part = field
+        .parts
+        .into_iter()
+        .find(select)
+        .context("missing scenery fixture")?;
+    let bytes = std::fs::read(installed.root.join(&part.mesh))?;
+    Ok((
+        part,
+        resonance_content::animation::Skeleton::from_glb(&bytes)?,
+    ))
+}
+
+pub(crate) fn model_entry(package: &new_game::FieldPackage) -> Result<FieldEntry> {
+    Ok(FieldEntry {
+        persistent: new_game::initial_progress(&package.menu().session, None)?,
+        ..Default::default()
+    })
+}
+
+pub(crate) fn model_content(package: &new_game::FieldPackage) -> resonance_game::menu::Resources {
+    let menu = package.menu();
+    resonance_game::menu::Resources::probe(menu.files.clone(), menu.session.clone()).unwrap()
+}
+
+pub(crate) fn unscripted(
+    package: &new_game::FieldPackage,
+    entry: FieldEntry,
+) -> Result<FieldSession> {
+    resonance_game::field::Prepared::new(
+        package.assets.clone(),
+        model_content(package),
+        resonance_game::field::PreparedProgram::decode(crate::test_support::EMPTY_SCRIPT)?,
+    )?
+    .enter(entry)
+}
+
+/// Assemble the production pose systems' resident data without a renderer.
+pub(crate) fn pose_app(
+    root: &std::path::Path,
+    package: &new_game::FieldPackage,
+) -> Result<bevy::prelude::App> {
+    use crate::{materials::TitleSurface, test_support::TestApp};
+    use bevy::prelude::*;
+    let mut app = crate::test_support::image_app(root);
+    let meshes = Assets::<Mesh>::default();
+    let mut surfaces = Assets::<TitleSurface>::default();
+    let effects = crate::field_effects::Artwork::load(
+        package,
+        &crate::model_asset::Loader::new(app.read_resource::<AssetServer>(), Default::default()),
+        &mut surfaces,
+        None,
+    )?;
+    app.init_resource::<crate::field_audit::Applied>()
+        .insert_resource(effects)
+        .insert_resource(meshes)
+        .insert_resource(surfaces);
+    Ok(app)
+}
 
 pub(crate) const SCENE_TIMEOUT: usize = 18_000;
 pub(crate) fn dialogue_input() -> FieldInput {
@@ -31,67 +103,47 @@ impl std::ops::DerefMut for Scene {
         &mut self.field
     }
 }
-impl Scene {
-    pub(crate) fn native_sound(&self, id: u32) -> Result<resonance_content::sound::Key> {
-        let library = self
-            .events
-            .resources()
-            .namespace()
-            .map_err(anyhow::Error::msg)?;
-        resonance_content::sound::Key::new(library.native_asset("sound", id)?.key)
-    }
-
-    pub(crate) fn prepare(root: &std::path::Path, map: u32) -> Result<new_game::FieldPackage> {
-        let library = resonance_content::library::Library::open(root, &[])?;
-        let field = library.native_key::<resonance_content::field::document::Definition>(map)?;
-        new_game::FieldPackage::capture(
-            &library,
-            &field,
-            &mut Default::default(),
-            || false,
-            resonance_content::diagnostics::Diagnostics::new(true),
-        )
-    }
-
+impl new_game::FieldPackage {
+    /// Resolve fixture edits and gameplay against the same admitted namespace.
     pub(crate) fn story(
-        root: &std::path::Path,
-        map: u32,
+        &self,
         story: i32,
-        configure: impl FnOnce(&mut FieldEntry) -> Result<()>,
-    ) -> Result<Self> {
-        let package = Self::prepare(root, map)?;
+        configure: impl FnOnce(&mut FieldEntry, &Library) -> Result<()>,
+    ) -> Result<Scene> {
+        let data = &self.menu().session;
         let mut entry = FieldEntry {
-            persistent: resonance_events::PersistentState {
-                party: Some(resonance_events::party::Party::new(
-                    &package.data,
-                    Default::default(),
-                )?),
-                ..Default::default()
-            },
-            data: Some(package.data.clone()),
-            available_fields: package.files.catalogue()?.clone(),
+            persistent: new_game::story_progress(data, story)?,
+            available_fields: self.menu().files.catalogue()?.clone(),
             ..Default::default()
         };
-        entry
-            .persistent
-            .memory
-            .write(0x40, symphonia_script::Width::S32, story)?;
-        configure(&mut entry)?;
-        Self::enter(&package, entry)
+        configure(&mut entry, &data.namespace)?;
+        Scene::enter(self, entry)
+    }
+}
+
+impl Scene {
+    pub(crate) fn namespace(&self) -> Result<&Library> {
+        self.events
+            .resources()
+            .namespace()
+            .map_err(anyhow::Error::msg)
     }
 
-    pub(crate) fn walking(&self, [x, y]: [f32; 2]) -> FieldInput {
-        let camera = self.events.world.field_camera.as_ref().unwrap();
-        let angle = (-(camera.target[0] - camera.position[0])
-            .atan2(camera.target[1] - camera.position[1])
-            .to_degrees())
-        .trunc()
-        .to_radians();
+    pub(crate) fn relative_to_camera(
+        &self,
+        [x, y]: [f32; 2],
+        quantize: impl FnOnce(f32) -> f32,
+    ) -> [f32; 2] {
+        let c = self.events.world.field_camera.as_ref().unwrap();
+        let angle = quantize(-(c.target[0] - c.position[0]).atan2(c.target[1] - c.position[1]));
+        [
+            angle.cos() * x + angle.sin() * y,
+            -angle.sin() * x + angle.cos() * y,
+        ]
+    }
+    pub(crate) fn walking(&self, direction: [f32; 2]) -> FieldInput {
         FieldInput {
-            direction: [
-                angle.cos() * x + angle.sin() * y,
-                -angle.sin() * x + angle.cos() * y,
-            ],
+            direction: self.relative_to_camera(direction, |a| a.to_degrees().trunc().to_radians()),
             ..Default::default()
         }
     }
@@ -111,7 +163,7 @@ impl Scene {
         if let Some(request) = self.field.pending_skit() {
             let selected = new_game::PreparedSkit::capture(
                 self.files.clone(),
-                self.field.events.resources().clone(),
+                self.field.events.resources(),
                 request.key.clone(),
                 self.audio.assets(),
                 self.field.events.skit_assets()?,
@@ -129,22 +181,37 @@ impl Scene {
         }
         Ok(())
     }
+    /// Evaluate movement against the current camera on each frame and
+    /// inspect the committed state, including any audio or scene handoff.
+    pub(crate) fn drive(
+        &mut self,
+        limit: usize,
+        mut input: impl FnMut(&Self, usize) -> FieldInput,
+        mut ready: impl FnMut(&mut Self) -> Result<bool>,
+    ) -> Result<bool> {
+        for tick in 0..limit {
+            self.step(input(self, tick))?;
+            if ready(self)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn until(
         &mut self,
         input: FieldInput,
-        mut ready: impl FnMut(&mut Self) -> Result<bool>,
+        ready: impl FnMut(&mut Self) -> Result<bool>,
     ) -> Result<()> {
-        for tick in 0..SCENE_TIMEOUT {
-            self.step(FieldInput {
-                pressed_buttons: input.pressed_buttons.with(
-                    Button::Accept,
-                    input.pressed(Button::Accept) && tick % 2 == 0,
-                ),
-                ..input
-            })?;
-            if ready(self)? {
-                return Ok(());
-            }
+        let keys = |_: &Self, tick| FieldInput {
+            pressed_buttons: input.pressed_buttons.with(
+                Button::Accept,
+                input.pressed(Button::Accept) && tick % 2 == 0,
+            ),
+            ..input
+        };
+        if self.drive(SCENE_TIMEOUT, keys, ready)? {
+            return Ok(());
         }
         anyhow::bail!(
             "field {} timed out; control={}, waits={:?}",
@@ -181,32 +248,25 @@ impl Scene {
         })?;
         Ok(battles)
     }
-    pub(crate) fn replay_to_control(&mut self, root: &std::path::Path) -> Result<usize> {
+    pub(crate) fn replay_to_control(&mut self) -> Result<usize> {
         self.replay(|scene| {
-            anyhow::ensure!(
-                scene.events.exploration_error.is_none(),
-                "{:?}",
-                scene.events.exploration_error
-            );
+            scene
+                .events
+                .exploration_error
+                .is_none()
+                .require_with(|| format!("{:?}", scene.events.exploration_error))?;
             if scene.events.world.field_transition.is_some() {
-                scene.follow_transition(root)?;
+                scene.follow_transition()?;
                 return Ok(false);
             }
             Ok(scene.player_has_control())
         })
     }
-    pub(crate) fn follow_transition(&mut self, root: &std::path::Path) -> Result<()> {
-        let request = self
-            .events
-            .world
-            .field_transition
-            .as_ref()
-            .context("field transition")?;
-        let package =
-            new_game::FieldPackage::prepare(root, &request.map, &mut Default::default(), || false)?;
-        let mut field = package.transition(&self.field)?;
+    pub(crate) fn follow_transition(&mut self) -> Result<()> {
+        let (package, mut field) =
+            new_game::FieldArrival::follow(&self.field, &mut Default::default())?;
         self.audio.enter(package.audio.clone(), &mut field)?;
-        self.files = package.files;
+        self.files = package.menu().files.clone();
         self.field.events.cancel();
         self.field = field;
         Ok(())
@@ -219,15 +279,13 @@ impl Scene {
         Ok(done)
     }
     pub(crate) fn enter(package: &new_game::FieldPackage, entry: FieldEntry) -> Result<Self> {
-        let kind = entry.kind;
-        let mut field = package.enter(entry)?;
-        package.queue_entry(&mut field, kind);
+        let mut field = package.visit(entry)?;
         let audio =
             crate::field_audio::validation::Playback::new(package.audio.clone(), &mut field);
         Ok(Self {
             field,
             audio,
-            files: package.files.clone(),
+            files: package.menu().files.clone(),
         })
     }
 }

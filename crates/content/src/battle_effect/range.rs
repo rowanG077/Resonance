@@ -1,16 +1,14 @@
-use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
+use crate::prelude::*;
 
 /// A bounded continuous range, or evenly spaced choices when `step` is positive.
 /// Fixed settings have equal endpoints and consume no randomness.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy, PartialEq)]
 #[serde(from = "StoredRange", into = "StoredRange")]
 pub struct ValueRange {
     pub min: f32,
     pub max: f32,
     pub step: f32,
-    /// Prepared programs use absolute sample indices. Editable programs use
-    /// birth-local indices; negative values refer to earlier samples.
+    /// Signed offset from the first shared draw at this birth.
     pub draw: Option<i64>,
     pub reverse: bool,
 }
@@ -28,18 +26,34 @@ impl ValueRange {
         }
     }
     pub fn validate(self) -> Result<()> {
-        ensure!(
-            self.min.is_finite()
-                && self.max.is_finite()
-                && self.min <= self.max
-                && (self.max - self.min).is_finite()
-                && self.step.is_finite()
-                && self.step >= 0.
-                && (self.step == 0. || ((self.max - self.min) / self.step).is_finite()),
-            "invalid particle range"
-        );
-        Ok(())
+        (self.min.is_finite()
+            && self.max.is_finite()
+            && self.min <= self.max
+            && (self.max - self.min).is_finite()
+            && self.step.is_finite()
+            && self.step >= 0.
+            && (self.step == 0. || ((self.max - self.min) / self.step).is_finite()))
+        .require("invalid particle range")
     }
+    /// All byte-valued choices that may need a palette page. Include
+    /// intermediate pages even when the sampling step skips over them.
+    pub fn selectors(self) -> std::ops::RangeInclusive<u8> {
+        self.min.round() as u8..=self.max.round() as u8
+    }
+
+    /// On a validated range, both endpoints and every possible step must
+    /// be whole numbers. A fixed endpoint never uses the step.
+    pub(super) fn is_integer_choice(self, maximum: f32) -> bool {
+        self.min >= 0.
+            && self.max <= maximum
+            && self.min.fract() == 0.
+            && self.max.fract() == 0.
+            && (self.min == self.max
+                || (self.step >= 1.
+                    && self.step.fract() == 0.
+                    && (self.max - self.min) % self.step == 0.))
+    }
+
     /// `unit` is a cosmetic sample in [0, 1).
     pub fn sample(self, unit: f32) -> f32 {
         let delta = if self.step > 0. {

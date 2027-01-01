@@ -1,49 +1,36 @@
-use crate::{Activity, ActorAvailability, ActorId, Battle, Cue, conditions::Cure};
+use crate::{Activity, ActorAvailability, ActorId, Battle, conditions::Cure};
 
 impl Battle {
-    pub(crate) fn enter_petrified(&mut self, target: ActorId, cues: &mut Vec<Cue>) {
-        if let crate::state::ActorTask::Action { sequence, .. } =
-            self.runtime[target.index()].task()
+    pub(crate) fn enter_petrified(&mut self, target: ActorId) {
+        if let crate::state::ActorTask::Action(sequence) = self.runtime[target].task()
             && sequence.traversal.is_some()
         {
             // Petrifying contacts skip recoil, so stop the interrupted pass's
             // movement here without changing ordinary hit impulses or falling.
-            let movement = &mut self.actors[target.index()].movement;
+            let movement = &mut self.actors[target].movement;
             movement.forward = 0.;
             movement.acceleration = 0.;
         }
-        self.release_capture_links(target);
-        self.cancel_pending_item(target);
-        self.clear_technique_command(target);
-        self.interrupt_actor(target, cues);
-        let actor = &mut self.actors[target.index()];
-        if actor.conditions.retain_petrified() {
-            actor.elements.enchantment = None;
-        }
-        actor.availability = ActorAvailability::Petrified;
-        actor.guard.active = false;
-        actor.guard.recovery = 0;
-        actor.reaction.combo_hits = 0;
-        actor.reaction.combo_damage = 0;
+        self.disable_actor(target, ActorAvailability::Petrified);
     }
 
-    pub(crate) fn apply_cure(&mut self, target: ActorId, cure: Cure, cues: &mut Vec<Cue>) {
-        if self.actors[target.index()].is_petrified() && cure.thaws_petrify() {
-            self.interrupt_actor(target, cues);
-            let actor = &mut self.actors[target.index()];
+    pub(crate) fn apply_cure(&mut self, target: ActorId, cure: Cure) {
+        if self.actors[target].is_petrified() && cure.thaws_petrify() {
+            self.interrupt_actor(target);
+            let actor = &mut self.actors[target];
             actor.availability = ActorAvailability::Active;
         }
         if cure == Cure::All {
             self.set_haste(target, Default::default());
         }
-        let actor = &mut self.actors[target.index()];
+        let actor = &mut self.actors[target];
         if actor.conditions.cure(cure) {
             actor.elements.enchantment = None;
         }
     }
 
-    pub(crate) fn advance_petrified(&mut self, index: usize) {
-        let actor = &mut self.actors[index];
+    pub(crate) fn advance_petrified(&mut self, id: ActorId) {
+        let actor = &mut self.actors[id];
         actor
             .movement
             .integrate_along(&mut actor.position, actor.reaction.direction);

@@ -81,10 +81,7 @@ impl State {
             return;
         }
         // The shatter owns its midpoint voice while the battle runs beneath it.
-        self.entry_voice = scene
-            .frame
-            .as_ref()
-            .and_then(|frame| scene.feedback.take_entry_voice(frame));
+        self.entry_voice = scene.sim.feedback.take_entry_voice(&scene.frame);
         scene.state = if self.reveal_ready() {
             SceneState::Active
         } else {
@@ -131,11 +128,6 @@ impl State {
     }
 }
 
-pub(super) fn install(app: &mut App) {
-    app.add_systems(FixedUpdate, advance.after(super::advance))
-        .add_systems(PostUpdate, render.in_set(PublishBattle));
-}
-
 fn crack_color(formations: usize) -> Color {
     match formations {
         0 | 1 => Color::WHITE,
@@ -170,7 +162,7 @@ fn shatter_cover(route: [i32; 5], field: Option<&resonance_events::GameWorld>) -
 
 pub(super) fn begin(world: &mut World, seed: u64, request: &Request) -> Result<()> {
     let session = world.resource::<crate::new_game::Session>();
-    let field = session.is_field().then_some(&session.events().world);
+    let field = session.is_field().then_some(&session.events.world);
     let Some(cover) = shatter_cover(request.setup.route, field) else {
         return Ok(());
     };
@@ -188,7 +180,7 @@ pub(super) fn begin(world: &mut World, seed: u64, request: &Request) -> Result<(
         .map(|(entity, camera)| (entity, camera.is_active))
         .context("battle transition lost its outgoing camera")?;
     let session = world.resource::<crate::new_game::Session>();
-    let field = session.events();
+    let field = &session.events;
     debug!(
         target: "resonance_presentation::battle_entry",
         field_tick = field.tick(),
@@ -225,49 +217,34 @@ pub(super) fn begin(world: &mut World, seed: u64, request: &Request) -> Result<(
     };
     // The shatter draws in the scene pass once the field image is captured.
     for mesh in [&mesh, &cracks_mesh] {
-        report.prepare(
-            gpu::View::Field,
-            mesh.id(),
-            crate::native::Prepare::Backdrop,
-            false,
-            None,
-        );
+        report.field(mesh.id(), crate::native::Prepare::Backdrop, None);
     }
-    let entity = world
-        .spawn((
-            Mesh2d(mesh.clone()),
+    let plane = |mesh, material, z| {
+        (
+            Mesh2d(mesh),
             MeshMaterial2d(material),
-            Transform::default(),
+            Transform::from_xyz(0., 0., z),
             RenderLayers::layer(LAYER),
             NoFrustumCulling,
-        ))
-        .id();
+        )
+    };
+    let entity = world.spawn(plane(mesh.clone(), material, 0.)).id();
     // Show the formation color through the stationary gaps. Drawing it behind
     // the pieces lets the battlefield submit its first GPU frame underneath.
     let cracks = world
-        .spawn((
-            ChildOf(entity),
-            Mesh2d(cracks_mesh),
-            MeshMaterial2d(cracks_material),
-            Transform::from_xyz(0., 0., -1.),
-            RenderLayers::layer(LAYER),
-            NoFrustumCulling,
-        ))
+        .spawn((ChildOf(entity), plane(cracks_mesh, cracks_material, -1.)))
         .id();
-    let projection = overlay_projection(world.resource::<crate::display::Display>().0);
+    let display = world.resource::<crate::display::Display>().0;
     let camera = world
         .spawn((
-            Camera2d,
-            Msaa::Off,
-            Camera {
-                order: -2,
-                is_active: false,
-                clear_color: ClearColorConfig::None,
-                ..default()
-            },
-            RenderTarget::Image(source.into()),
-            RenderLayers::layer(LAYER),
-            projection,
+            crate::display::layer_camera(
+                RenderTarget::Image(source.into()),
+                LAYER,
+                -2,
+                false,
+                ClearColorConfig::None,
+            ),
+            display.ui_projection(),
         ))
         .id();
     let warmup = gpu::Shared::new(world);
@@ -305,7 +282,7 @@ pub(super) fn dispose(world: &mut World) {
     }
 }
 
-fn advance(
+pub(super) fn advance(
     state: Option<ResMut<State>>,
     mut owner: Option<ResMut<Owner>>,
     mut playback: Option<ResMut<crate::battle_audio::Playback>>,
@@ -349,7 +326,7 @@ fn advance(
     }
 }
 
-fn render(
+pub(super) fn render(
     mut commands: Commands,
     (state, owner): (Option<ResMut<State>>, Option<Res<Owner>>),
     prediction: Res<crate::field_view::Prediction>,
@@ -407,9 +384,9 @@ fn render(
         );
     }
     if let Ok(mut camera) = cameras.get_mut(state.camera) {
-        let battle_frame = owner.as_ref().is_some_and(|owner| {
-            matches!(&owner.phase, Phase::Scene(scene) if scene.state != SceneState::Warming)
-        });
+        let battle_frame = owner.as_ref().is_some_and(
+            |owner| matches!(&owner.phase, Phase::Scene(scene) if scene.cameras.is_some()),
+        );
         camera.clear_color = if battle_frame {
             // Submit the battlefield under the fragments, including its first GPU frame.
             ClearColorConfig::None
@@ -515,6 +492,7 @@ fn mesh(pieces: &[Piece], size: Vec2, age: f32) -> Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestApp;
     use bevy::mesh::VertexAttributeValues;
 
     #[test]
@@ -527,17 +505,17 @@ mod tests {
             for tick in 0..loading_ticks {
                 app.world_mut().run_schedule(FixedUpdate);
                 assert_eq!(
-                    app.world().resource::<State>().age,
+                    app.read_resource::<State>().age,
                     Some((tick + 1).min(HOLD_TICKS)),
                 );
-                let state = app.world().resource::<State>();
+                let state = app.read_resource::<State>();
                 assert_eq!(state.fragment_age(0.5), f32::from(HOLD_TICKS));
             }
-            app.world_mut().resource_mut::<State>().battle_ready = true;
-            let age = app.world().resource::<State>().age.unwrap();
+            app.edit_resource::<State>().battle_ready = true;
+            let age = app.read_resource::<State>().age.unwrap();
             for next in age + 1..=END_TICK {
                 app.world_mut().run_schedule(FixedUpdate);
-                let state = app.world().resource::<State>();
+                let state = app.read_resource::<State>();
                 assert_eq!(state.age, Some(next));
                 if next == HOLD_TICKS + 1 {
                     assert_eq!(state.fragment_age(0.5), f32::from(next) + 0.5);
@@ -546,7 +524,7 @@ mod tests {
                 assert_eq!(state.finished(), next == END_TICK);
             }
             app.world_mut().run_schedule(FixedUpdate);
-            assert!(app.world().resource::<State>().finished());
+            assert!(app.read_resource::<State>().finished());
         }
     }
 

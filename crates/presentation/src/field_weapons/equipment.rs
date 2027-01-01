@@ -1,24 +1,20 @@
 //! Session-owned equipment assets and their explicit content preparation.
+use crate::prelude::*;
 use crate::{
     field_view::{Failures, Part},
     loading::{Resident, Task},
 };
-use anyhow::{Context as ContextExt, Result, ensure};
+use anyhow::{Context as ContextExt, Result};
 use bevy::prelude::*;
 use resonance_content::{
     ScenePart,
     battle_model::{AttachmentAnimation, AttachmentTextureAnimation},
     items::Key as ItemKey,
-    model_preview::PreviewPart,
+    library::Snapshot,
+    preparation::JSON_LIMIT,
     prepared::Files,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::{Arc, atomic::Ordering},
-    time::Instant,
-};
-use symphonia_constants::EquipmentClass;
-use symphonia_constants::EquipmentSlot;
+use std::sync::atomic::Ordering;
 use symphonia_constants::ItemCategory;
 
 #[derive(Resource, Default)]
@@ -29,62 +25,127 @@ pub(crate) struct EquipmentCache {
 }
 
 impl EquipmentCache {
+    pub(super) fn loaded(&self, item: &ItemKey) -> Option<&Equipment> {
+        self.equipment
+            .get(item)
+            .filter(|m| m.loading_since.is_none())
+    }
     pub(super) fn assets_ready(&self, world: &resonance_events::GameWorld) -> bool {
-        equipped(world).all(|item| self.equipment.get(&item).is_some_and(|model| model.ready))
+        equipped(world).all(|item| self.loaded(item).is_some())
     }
 }
 
-pub(super) fn equipped(world: &resonance_events::GameWorld) -> impl Iterator<Item = ItemKey> + '_ {
-    world.party.iter().flat_map(|party| {
-        party
-            .members
-            .iter()
-            .flat_map(|member| {
-                member.equipment[EquipmentSlot::Weapon.index()]
-                    .iter()
-                    .chain(member.equipment[EquipmentSlot::Arm.index()].iter())
-            })
-            .cloned()
-    })
+/// A resolved layer owns its rig, motions and sampler views in addition to
+/// the asset handles. Keep these bindings only while their inputs still match.
+pub(crate) struct Language(BTreeSet<ItemKey>);
+
+impl Language {
+    pub fn inputs(world: &World) -> BTreeMap<ItemKey, Arc<Files>> {
+        world
+            .get_resource::<EquipmentCache>()
+            .into_iter()
+            .flat_map(|cache| &cache.equipment)
+            .filter_map(|(key, gear)| Some((key.clone(), gear.loads.files()?.clone())))
+            .collect()
+    }
+
+    pub fn changed(
+        inputs: BTreeMap<ItemKey, Arc<Files>>,
+        previous: &Library,
+        mut snapshot: Snapshot,
+        media: &BTreeSet<String>,
+    ) -> Result<Self> {
+        let mut changed = BTreeSet::new();
+        for (key, files) in inputs {
+            let old = previous.entry(&key)?;
+            let new = snapshot.library().entry(&key)?;
+            // A translated item name alone leaves every equipped layer intact.
+            if old.model != new.model
+                || old.category != new.category
+                || files.keys().any(|name| media.contains(name))
+            {
+                changed.insert(key);
+            } else if let Some(model) = &new.model {
+                let path = model.entry_path();
+                if files.read(&path)? != snapshot.read(&path, JSON_LIMIT)? {
+                    changed.insert(key);
+                }
+            }
+        }
+        Ok(Self(changed))
+    }
+
+    pub fn install(self, world: &mut World) {
+        let Some(mut cache) = world.get_resource_mut::<EquipmentCache>() else {
+            return;
+        };
+        // Never publish work started in the outgoing library. Unchanged
+        // completed bindings can keep their animation and physics state.
+        cache.pending = None;
+        cache
+            .equipment
+            .retain(|key, gear| gear.loading_since.is_none() && !self.0.contains(key));
+        if self.0.is_empty() {
+            return;
+        }
+        // Live roots index the cached layers by slot. Retire the entire item
+        // before its new definition can change layer order or count.
+        let roots: Vec<_> = world
+            .query::<(Entity, &super::Instance)>()
+            .iter(world)
+            .filter_map(|(entity, root)| self.0.contains(&root.item).then_some(entity))
+            .collect();
+        for root in roots {
+            world.despawn(root);
+        }
+    }
 }
 
+pub(super) fn equipped(world: &resonance_events::GameWorld) -> impl Iterator<Item = &ItemKey> {
+    world
+        .party
+        .iter()
+        .flat_map(|party| party.members.iter())
+        .flat_map(|member| member.carried_items())
+        .flatten()
+}
+
+#[derive(Default)]
 pub(super) struct Equipment {
     pub(super) shield: bool,
     pub(super) layers: Vec<Layer>,
-    pub(super) ready: bool,
-    pub(super) started: Instant,
-    pub(super) _loads: crate::loading::LoadTasks,
+    loading_since: Option<Instant>,
+    loads: crate::loading::LoadTasks,
 }
 
-pub(super) struct Layer {
+/// Keep part indices, rig links, clip and texture bindings across the CPU
+/// capture and renderer load. Only the scene changes representation.
+pub(super) struct Layer<A = Part> {
     pub(super) part: u8,
     pub(super) rig_layer: usize,
-    pub(super) preview: PreviewPart,
+    pub(super) clip: Option<usize>,
+    pub(super) additive: bool,
+    pub(super) uv_offsets: Vec<[f32; 4]>,
     pub(super) animation: Option<AttachmentTextureAnimation>,
-    pub(super) art: Part,
+    pub(super) art: A,
 }
 
 pub(super) struct Captured {
     pub(super) shield: bool,
-    pub(super) layers: Vec<CapturedLayer>,
+    pub(super) layers: Vec<Layer<ScenePart>>,
     files: Files,
 }
 
-pub(super) struct CapturedLayer {
-    part: u8,
-    pub(super) rig_layer: usize,
-    pub(super) preview: PreviewPart,
-    pub(super) animation: Option<AttachmentTextureAnimation>,
-}
-
-impl CapturedLayer {
-    pub(super) fn load(self, server: &AssetServer, loads: &crate::loading::LoadTasks) -> Layer {
+impl Layer<ScenePart> {
+    pub(super) fn load(self, loader: &crate::model_asset::Loader) -> Layer {
         Layer {
             part: self.part,
             rig_layer: self.rig_layer,
-            art: Part::load(self.preview.scene.clone(), server, loads),
-            preview: self.preview,
+            clip: self.clip,
+            additive: self.additive,
+            uv_offsets: self.uv_offsets,
             animation: self.animation,
+            art: loader.part(self.art),
         }
     }
 }
@@ -93,28 +154,21 @@ pub(super) fn capture(
     library: &resonance_content::library::Library,
     item: &ItemKey,
     diagnostics: &resonance_content::diagnostics::Diagnostics,
-    cancelled: &impl Fn() -> bool,
+    cancelled: crate::loading::Cancelled<'_>,
 ) -> Result<Captured> {
-    ensure!(!cancelled(), "field equipment preparation cancelled");
-    let mut snapshot = library.snapshot();
-    let definition = snapshot.capture_resource(item)?;
-    let shield = definition.category.equipment_kind() == Some(EquipmentClass::Arm);
-    let kendama = definition.category == ItemCategory::Kendama;
+    (!cancelled()).require("field equipment preparation cancelled")?;
+    let mut snapshot = library.prepare(diagnostics.clone(), cancelled);
+    let gear = snapshot.equipment(item)?;
+    let shield = gear.shield();
+    let kendama = gear.category == ItemCategory::Kendama;
     let mut layers = Vec::new();
-    if let Some(model) = definition.model {
-        let weapon = resonance_content::battle_model::document::capture_equipment(
-            &mut snapshot,
-            &model,
-            diagnostics,
-            cancelled,
-        )?;
-        ensure!(
-            !weapon.parts.is_empty(),
-            "field equipment {item} has no model parts"
-        );
+    if let Some(weapon) = gear.model {
+        (!weapon.parts.is_empty())
+            .require_with(|| format!("field equipment {item} has no model parts"))?;
         for (slot, model) in weapon.parts {
             let controls = weapon.uv_animation.get(&slot);
             let primary = layers.len();
+            let model = std::sync::Arc::unwrap_or_clone(model);
             for mut preview in model.layers {
                 // Kendamas carry combat-linked motion banks rather than an
                 // autoplay selection. Field scenes use their authored idle.
@@ -128,13 +182,17 @@ pub(super) fn capture(
                 {
                     preview.animation = Some(60);
                 }
-                preview.selected_clip()?;
+                let clip = preview.selected_clip()?.map(|(index, _)| index);
                 let independent = model.layer_skeletons.contains_key(&preview.scene.resource);
-                let animation = layer_texture_animation(&preview.scene, independent, controls)?;
-                layers.push(CapturedLayer {
+                let animation = AttachmentAnimation::bind(controls, &preview.scene, independent)
+                    .context("field weapon")?;
+                layers.push(Layer {
                     part: slot,
                     rig_layer: if independent { layers.len() } else { primary },
-                    preview,
+                    additive: preview.additive,
+                    uv_offsets: preview.uv_offsets,
+                    art: preview.scene,
+                    clip,
                     animation,
                 });
             }
@@ -143,63 +201,8 @@ pub(super) fn capture(
     Ok(Captured {
         shield,
         layers,
-        files: Files::from_snapshot(snapshot, cancelled, diagnostics.clone())?.without_library(),
+        files: Files::from_snapshot(snapshot)?.without_library(),
     })
-}
-
-fn layer_texture_animation(
-    scene: &ScenePart,
-    independent: bool,
-    controls: Option<&AttachmentAnimation>,
-) -> Result<Option<AttachmentTextureAnimation>> {
-    let animation = controls
-        .and_then(|controls| controls.texture_for_layer(scene, independent))
-        .cloned();
-    if let Some(animation) = &animation {
-        validate_texture_animation(animation, scene.textures.len())?;
-    }
-    Ok(animation)
-}
-
-fn validate_texture_animation(
-    animation: &AttachmentTextureAnimation,
-    textures: usize,
-) -> Result<()> {
-    let texture = match animation {
-        AttachmentTextureAnimation::Scroll {
-            texture,
-            step_milli_uv,
-            offset_milli_uv,
-        } => {
-            ensure!(
-                step_milli_uv
-                    .iter()
-                    .all(|step| (-1000..=1000).contains(step))
-                    && offset_milli_uv
-                        .iter()
-                        .all(|offset| (-999..=999).contains(offset)),
-                "invalid field weapon texture scroll"
-            );
-            *texture
-        }
-        AttachmentTextureAnimation::Atlas {
-            texture,
-            rows,
-            frames,
-            ..
-        } => {
-            ensure!(
-                *rows > 0 && frames.iter().all(|frame| frame < rows),
-                "invalid field weapon texture atlas"
-            );
-            *texture
-        }
-    };
-    ensure!(
-        usize::from(texture) < textures,
-        "field weapon texture animation binding is missing"
-    );
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -207,60 +210,64 @@ pub(crate) fn prepare(
     mut cache: ResMut<EquipmentCache>,
     art: Option<Res<crate::field_view::Art>>,
     live: Option<Res<crate::new_game::Session>>,
-    checkpoint: Option<Res<crate::field_view::Session>>,
     resident: Res<Resident>,
+    language: Option<Res<crate::language::Pending>>,
     mut assets: crate::model_asset::ModelAssets,
     mut failures: Failures,
 ) {
-    if resident.battle.load(Ordering::Acquire) {
+    // Keep the live handle set stable while the language worker enumerates
+    // replacements. A failed switch can resume the same pending capture.
+    if language.is_some() || resident.battle.load(Ordering::Acquire) {
         return;
     }
     let result = (|| -> Result<()> {
         if let Some((item, task)) = &cache.pending
-            && let Some(result) = task.poll()?
+            && let Some(result) = task.result()
         {
             let item = item.clone();
             cache.pending = None;
             let captured = result.with_context(|| format!("field equipment {item}"))?;
-            let loads = resident.scope(Arc::new(captured.files));
+            let loader = crate::model_asset::Loader::new(
+                &assets.server,
+                resident.scope(Arc::new(captured.files)),
+            );
             let layers = captured
                 .layers
                 .into_iter()
-                .map(|layer| layer.load(&assets.server, &loads))
+                .map(|layer| layer.load(&loader))
                 .collect();
             cache.equipment.insert(
                 item,
                 Equipment {
                     shield: captured.shield,
                     layers,
-                    ready: false,
-                    started: Instant::now(),
-                    _loads: loads,
+                    loading_since: Some(Instant::now()),
+                    loads: loader.tasks,
                 },
             );
         }
         for (item, equipment) in &mut cache.equipment {
-            if equipment.ready {
+            let Some(started) = equipment.loading_since else {
                 continue;
+            };
+            let mut ready = true;
+            for layer in &mut equipment.layers {
+                ready &= layer
+                    .art
+                    .resolve(&mut assets)
+                    .with_context(|| format!("field equipment {item}"))?;
             }
-            let resolved = equipment.layers.iter_mut().try_fold(true, |ready, layer| {
-                Ok::<_, anyhow::Error>(layer.art.resolve(&mut assets)? && ready)
-            });
-            match resolved {
-                Ok(ready) if ready || equipment.started.elapsed().as_secs() < 30 => {
-                    equipment.ready = ready
-                }
-                Ok(_) => anyhow::bail!("equipment {item} load timed out"),
-                Err(error) => return Err(error.context(format!("field equipment {item}"))),
+            if ready {
+                equipment.loading_since = None;
+            } else {
+                (started.elapsed().as_secs() < 30)
+                    .require_with(|| format!("equipment {item} load timed out"))?;
             }
         }
-        let field = if let Some(checkpoint) = &checkpoint {
-            &checkpoint.0
-        } else if let Some(session) = live.as_ref().filter(|s| s.is_field()) {
-            session.field()
-        } else {
+        let Some(session) = live.as_ref().filter(|s| s.is_field()) else {
             return Ok(());
         };
+        let field = session.field();
         let world = &field.events.world;
         if world.party.is_none() {
             return Ok(());
@@ -272,18 +279,18 @@ pub(crate) fn prepare(
         }
         // Prepare the whole roster before presentation, including characters
         // that the next cutscene has not created yet.
-        let wanted: BTreeSet<_> = equipped(world).collect();
         if cache.pending.is_some() {
             return Ok(());
         }
+        let wanted: BTreeSet<_> = equipped(world).collect();
         let Some(item) = wanted
-            .iter()
+            .into_iter()
             .find(|item| !cache.equipment.contains_key(*item))
             .cloned()
         else {
             return Ok(());
         };
-        let files = resident.files.read().unwrap().clone();
+        let files = resident.files.get();
         let Some(library) = files.as_ref().and_then(|files| files.library()).cloned() else {
             return Ok(());
         };
@@ -291,9 +298,7 @@ pub(crate) fn prepare(
         cache.pending = Some((
             item.clone(),
             Task::spawn(format!("weapon item {item:?}"), move |stop| {
-                capture(&library, &item, &diagnostics, &|| {
-                    stop.load(Ordering::Acquire)
-                })
+                capture(&library, &item, &diagnostics, stop)
             })?,
         ));
         Ok(())
@@ -309,11 +314,44 @@ mod tests {
     use bevy::asset::io::{AssetReader, Reader};
     use std::path::Path;
 
+    impl EquipmentCache {
+        pub(crate) fn is_empty(&self) -> bool {
+            self.equipment.is_empty() && self.pending.is_none()
+        }
+
+        pub(crate) fn instantiate_blade(app: &mut App) -> Result<Arc<crate::model_asset::Data>> {
+            use crate::test_support::TestApp;
+            let item = ItemKey::new("items/wooden-blade")?;
+            app.wait(
+                30,
+                "field equipment did not load",
+                |app| {
+                    app.read_resource::<EquipmentCache>()
+                        .loaded(&item)
+                        .is_some()
+                },
+                |app| {
+                    app.update();
+                    app.run_once(prepare);
+                },
+            );
+            Ok(
+                app.run_once(move |mut commands: Commands, cache: Res<EquipmentCache>| {
+                    let layer = &cache.loaded(&item).unwrap().layers[0];
+                    let root = commands.spawn_empty().id();
+                    let instance = layer.art.instantiate(&mut commands, root, false);
+                    commands.entity(root).despawn();
+                    instance.data
+                }),
+            )
+        }
+    }
+
     #[test]
     fn cached_equipment_bytes_remain_scoped_after_field_residency_changes() -> Result<()> {
         let resident = Resident::default();
         let first = Arc::new(Files::default());
-        *resident.files.write().unwrap() = Some(first.clone());
+        resident.files.install(first.clone());
         let bytes: Arc<[u8]> = Arc::from([1, 2, 3]);
         let payload = Arc::downgrade(&bytes);
         let mut files = Files::default();
@@ -321,45 +359,37 @@ mod tests {
         let files = Arc::new(files);
         let captured = Arc::downgrade(&files);
         let equipment = Equipment {
-            shield: false,
-            layers: Vec::new(),
-            ready: true,
-            started: Instant::now(),
-            _loads: resident.scope(files),
+            loads: resident.scope(files),
+            ..Default::default()
         };
+        let source = resident.reader(bevy::asset::io::AssetSourceId::Default);
         let read = || -> Result<Vec<u8>> {
-            let mut reader =
-                bevy::tasks::block_on(AssetReader::read(&resident, Path::new("weapon.glb")))?;
+            let mut reader = bevy::tasks::block_on(source.read(Path::new("weapon.glb")))?;
             let mut bytes = Vec::new();
             bevy::tasks::block_on(reader.read_to_end(&mut bytes))?;
             Ok(bytes)
         };
         assert_eq!(read()?, [1, 2, 3]);
-        assert!(Arc::ptr_eq(
-            &first,
-            resident.files.read().unwrap().as_ref().unwrap()
-        ));
+        let live = |files: &Arc<Files>| Arc::ptr_eq(files, resident.files.get().as_ref().unwrap());
+        assert!(live(&first));
         let second = Arc::new(Files::default());
-        *resident.files.write().unwrap() = Some(second.clone());
-        assert!(!Arc::ptr_eq(&first, &second));
-        assert_eq!(read()?, [1, 2, 3]);
+        resident.files.install(second.clone());
+        resonance_content::observe!(!Arc::ptr_eq(&first, &second), read()? => [1, 2, 3]);
+        let selected = captured
+            .upgrade()
+            .context("equipment inputs retired")?
+            .read("weapon.glb")?;
         assert!(Arc::ptr_eq(
             &payload.upgrade().context("equipment payload retired")?,
-            &captured
-                .upgrade()
-                .context("equipment inputs retired")?
-                .read("weapon.glb")?
+            &selected
         ));
+        drop(selected);
         assert!(!second.contains_key("weapon.glb"));
-        assert!(Arc::ptr_eq(
-            &second,
-            resident.files.read().unwrap().as_ref().unwrap()
-        ));
+        assert!(live(&second));
         // Loader tickets retain their captured generation even after the item retires.
-        let ticket = equipment._loads.ticket();
+        let ticket = equipment.loads.ticket();
         drop(equipment);
-        assert!(captured.upgrade().is_some());
-        assert_eq!(read()?, [1, 2, 3]);
+        resonance_content::observe!(captured.upgrade().is_some(), read()? => [1, 2, 3]);
         drop(ticket);
         assert!(captured.upgrade().is_none());
         assert!(payload.upgrade().is_none());

@@ -1,34 +1,21 @@
 //! Ordered, editable startup logos. Timing uses presentation updates.
-use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
+use crate::prelude::*;
 
-#[derive(
-    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Default, PartialEq)]
 #[serde(transparent)]
 pub struct Sequence(pub Vec<Logo>);
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse(background), omit_none, strict, PartialEq)]
 pub struct Logo {
     #[asset_schema(as = "crate::media::links::ImageFile")]
     pub image: String,
     pub size: [u32; 2],
     /// Start fading out at this update, measured from this logo's entry.
     pub fade_out_at: u32,
-    #[serde(default = "fade_ticks", skip_serializing_if = "is_default_fade")]
+    #[initial(64)]
     pub fade_ticks: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_after: Option<u32>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub background: [u8; 3],
-}
-
-fn fade_ticks() -> u32 {
-    64
-}
-fn is_default_fade(value: &u32) -> bool {
-    *value == fade_ticks()
 }
 
 impl Sequence {
@@ -37,19 +24,15 @@ impl Sequence {
         let mut total = 0u32;
         for logo in &self.0 {
             crate::library::validate_path(&logo.image)?;
-            ensure!(
-                logo.size.iter().all(|v| (1..=4096).contains(v)),
-                "invalid startup logo size"
-            );
-            ensure!(
-                logo.fade_ticks > 0 && logo.fade_out_at > logo.fade_ticks,
-                "startup fade_out_at must follow a positive fade_ticks interval"
-            );
+            logo.size
+                .iter()
+                .all(|v| (1..=4096).contains(v))
+                .require("invalid startup logo size")?;
+            (logo.fade_ticks > 0 && logo.fade_out_at > logo.fade_ticks)
+                .require("startup fade_out_at must follow a positive fade_ticks interval")?;
             if let Some(skip) = logo.skip_after {
-                ensure!(
-                    skip > logo.fade_ticks && skip <= logo.fade_out_at,
-                    "startup skip_after must follow fade-in and precede fade-out"
-                );
+                (skip > logo.fade_ticks && skip <= logo.fade_out_at)
+                    .require("startup skip_after must follow fade-in and precede fade-out")?;
             }
             total = total
                 .checked_add(logo.fade_out_at)

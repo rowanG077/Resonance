@@ -2,40 +2,22 @@
 use super::*;
 use resonance_content::session::MAX_FORMATION_SIZE;
 
+field_types! {
+    SLOT: party::Slot = enum { Empty = 0, Member(CHARACTER) = 1 }
+    VITALS: party::Vitals = PartyVitalsMode {
+        Rest, ReviveIncapacitated, RestoreHp100Percent, RestoreHp50Percent,
+        RestoreHp10Percent, RestoreHp5Percent, RestoreHp1Percent, RestoreTp100Percent,
+        RestoreTp50Percent, RestoreTp10Percent, RestoreTp5Percent, RestoreTp1Percent,
+        DamageHp100Percent, DamageHp50Percent, DamageHp20Percent, DamageHp10Percent,
+        DamageHp5Percent, DamageHp1Percent, DrainTp100Percent, DrainTp50Percent,
+        DrainTp10Percent, DrainTp5Percent, DrainTp1Percent,
+    }
+}
+
 const TEAM: Type = Type::Array {
-    element: &Type::Enum {
-        name: "game::party::Slot",
-        variants: &[variant("Empty", 0, &[]), variant("Member", 1, &[CHARACTER])],
-    },
+    element: &SLOT,
     len: MAX_FORMATION_SIZE as u16,
 };
-const VITALS: Type = field_enum!(
-    "game::party::Vitals",
-    PartyVitalsMode,
-    Rest,
-    ReviveIncapacitated,
-    RestoreHp100Percent,
-    RestoreHp50Percent,
-    RestoreHp10Percent,
-    RestoreHp5Percent,
-    RestoreHp1Percent,
-    RestoreTp100Percent,
-    RestoreTp50Percent,
-    RestoreTp10Percent,
-    RestoreTp5Percent,
-    RestoreTp1Percent,
-    DamageHp100Percent,
-    DamageHp50Percent,
-    DamageHp20Percent,
-    DamageHp10Percent,
-    DamageHp5Percent,
-    DamageHp1Percent,
-    DrainTp100Percent,
-    DrainTp50Percent,
-    DrainTp10Percent,
-    DrainTp5Percent,
-    DrainTp1Percent,
-);
 
 impl NativeHost<'_> {
     pub(super) fn member(&self, character: &NativeValue) -> Result<&crate::party::Member, String> {
@@ -45,35 +27,37 @@ impl NativeHost<'_> {
     }
 }
 
-fn membership(status: NativeResult) -> Result<NativeResult, String> {
-    let NativeResult::Continue(Some(code)) = status else {
+fn membership(status: NativeResult) -> Reply {
+    let NativeResult::Continue(Some(NativeValue::Scalar(code))) = status else {
         return Err("missing party status".into());
     };
-    Ok(NativeResult::Continue(Some(i32::from(code == 0))))
+    answer(code == 0)
 }
 
 field_api! {
     field::release_control() => |h, _, _| {
-        h.tasks.release_control(h.handle);
-        Ok(NativeResult::Continue(None))
+        h.release_control();
+        DONE
     };
     #[suspends]
-    field::wait_ticks(duration: Type::Ticks) => |h, a, _| h.wait_ticks(a[0].as_scalar()? as u32);
+    field::wait_ticks(duration: Type::Ticks) => |h, a, _| {
+        h.wait_ticks(a[0].as_scalar()? as u32, "field wait clock overflow")
+    };
     #[suspends]
-    field::next_update() => |h, _, _| h.wait_ticks(1);
+    field::next_update() => |h, _, _| h.wait_ticks(1, "field wait clock overflow");
     #[suspends]
     field::notice(body: Type::Message) => |h, a, _| h.notice(a, 0);
     text::character(character: CHARACTER) -> Type::TextReference {
         name: "game::text::Character", kind: TextReferenceKind::Character,
     } => |h, a, _| {
         h.text_reference(TextReferenceKind::Character, &a[0])?;
-        Ok(NativeResult::Resource(a[0].clone()))
+        Ok(NativeResult::value(a[0].clone()))
     };
     text::item(item: ITEM) -> Type::TextReference {
         name: "game::text::Item", kind: TextReferenceKind::Item,
     } => |h, a, _| {
         h.text_reference(TextReferenceKind::Item, &a[0])?;
-        Ok(NativeResult::Resource(a[0].clone()))
+        Ok(NativeResult::value(a[0].clone()))
     };
 
     #[suspends]
@@ -91,55 +75,55 @@ field_api! {
     // The formation leader and the visible actor can differ during a cutscene.
     actors::show_member(character: CHARACTER) => |h, a, m| {
         h.scenario(NativeCall::SelectPartyMember, a, m)?;
-        Ok(NativeResult::Continue(None))
+        DONE
     };
     actors::show_leader() => |h, _, m| {
         h.scenario(NativeCall::SelectPartyMember, &[crate::CONTROLLED_ACTOR.into()], m)?;
-        Ok(NativeResult::Continue(None))
+        DONE
     };
     party::formation() -> TEAM => |h, _, _| {
         let mut slots = Vec::with_capacity(MAX_FORMATION_SIZE * 2);
         for character in &h.active_party()?.formation {
-            slots.extend([1.into(), ResourceLibrary::asset(character)]);
+            slots.extend([1.into(), character.script_value()]);
         }
         slots.resize(MAX_FORMATION_SIZE * 2, 0.into());
-        Ok(NativeResult::TypedValues(slots))
+        Ok(NativeResult::Values(slots))
     };
     party::formation_at(slot: I32) -> CHARACTER => |h, a, _| {
         let member = h.active_party()?.formation.get(a[0].as_scalar()? as usize).ok_or("invalid formation slot")?;
-        Ok(NativeResult::Resource(ResourceLibrary::asset(member)))
+        Ok(NativeResult::value(member.script_value()))
     };
     party::add_member(character: CHARACTER) -> Bool => |h, a, m| {
         membership(h.scenario(NativeCall::AddPartyMember, a, m)?)
     };
     party::remove_member(character: CHARACTER) -> Bool => |h, a, m| {
         if h.active_party()?.formation.len() <= 1 {
-            return Ok(NativeResult::Continue(Some(0)));
+            return answer(0);
         }
         membership(h.scenario(NativeCall::RemovePartyMember, a, m)?)
     };
     party::leader() -> CHARACTER => |h, _, _| {
         let leader = h.active_party()?.field_leader.as_ref().ok_or("no field leader")?;
-        Ok(NativeResult::Resource(ResourceLibrary::asset(leader)))
+        Ok(NativeResult::value(leader.script_value()))
     };
     party::set_leader(character: CHARACTER) -> Bool => |h, a, _| {
         let key = h.character(&a[0])?;
         let party = h.party_mut()?;
         let allowed = party.can_lead(&key);
         if allowed { party.field_leader = Some(key); }
-        Ok(NativeResult::Continue(Some(i32::from(allowed))))
+        answer(allowed)
     };
     party::can_lead(character: CHARACTER) -> Bool => |h, a, _| {
-        Ok(NativeResult::Continue(Some(h.active_party()?.can_lead(&h.character(&a[0])?).into())))
+        answer(h.active_party()?.can_lead(&h.character(&a[0])?))
     };
     party::level(character: CHARACTER) -> I32 => |h, a, _| {
-        Ok(NativeResult::Continue(Some(h.member(&a[0])?.level.into())))
+        answer(h.member(&a[0])?.level)
     };
     party::hp(character: CHARACTER) -> I32 => |h, a, _| {
-        Ok(NativeResult::Continue(Some(h.member(&a[0])?.hp.into())))
+        answer(h.member(&a[0])?.hp)
     };
     party::tp(character: CHARACTER) -> I32 => |h, a, _| {
-        Ok(NativeResult::Continue(Some(h.member(&a[0])?.tp.into())))
+        answer(h.member(&a[0])?.tp)
     };
     party::adjust_vitals(mode: VITALS) => AdjustPartyVitals;
     party::recover(character: CHARACTER) => |h, a, _| {
@@ -147,10 +131,10 @@ field_api! {
         let party = h.party_mut()?;
         let index = party.member_index(&key)?;
         party.members[index].recover();
-        Ok(NativeResult::Continue(None))
+        DONE
     };
     party::affinity(character: CHARACTER) -> I32 => |h, a, _| {
-        Ok(NativeResult::Continue(Some(h.member(&a[0])?.affinity)))
+        answer(h.member(&a[0])?.affinity)
     };
     party::adjust_affinity(character: CHARACTER, delta: I32) -> I32 => AdjustCharacterAffinity;
     party::raise_level(character: CHARACTER, level: I32) => |h, a, m| {
@@ -169,26 +153,26 @@ field_api! {
         h.scenario(NativeCall::SetSynopsisRecord, a, m)
     };
     story::flag(index: I32) -> Bool => |h, a, _| {
-        Ok(NativeResult::Continue(Some(h.world.event_flags.contains(&flag(a[0].as_scalar()?)?).into())))
+        answer(h.world.event_flags.contains(&flag(a[0].as_scalar()?)?))
     };
     story::set_flag(index: I32, enabled: Bool) => |h, a, _| {
         let key = flag(a[0].as_scalar()?)?;
         if a[1].as_scalar()? != 0 { h.world.event_flags.insert(key); } else { h.world.event_flags.remove(&key); }
-        Ok(NativeResult::Continue(None))
+        DONE
     };
     story::global(index: I32) -> I32 => |_, a, m| {
         let address = symphonia_script::scenario::global_address(i64::from(a[0].as_scalar()?)).ok_or("invalid story global index")?;
-        Ok(NativeResult::Continue(Some(m.read(address, symphonia_script::Width::S32).map_err(|e| e.to_string())?)))
+        answer(m.read(address, symphonia_script::Width::S32).script()?)
     };
     story::named_flag(name: Type::String) -> Bool => |h, a, _| {
         let name = h.script_string(a[0].as_scalar()?)?;
-        Ok(NativeResult::Continue(Some(h.active_party()?.travel.named_flags.contains(name).into())))
+        answer(h.active_party()?.travel.named_flags.contains(name))
     };
     story::set_named_flag(name: Type::String, enabled: Bool) => |h, a, _| {
         let name = h.script_string(a[0].as_scalar()?)?;
         if name.trim().is_empty() { return Err("empty story flag name".into()); }
         let flags = &mut h.party_mut()?.travel.named_flags;
         if a[1].as_scalar()? != 0 { flags.insert(name.to_owned()); } else { flags.remove(name); }
-        Ok(NativeResult::Continue(None))
+        DONE
     };
 }

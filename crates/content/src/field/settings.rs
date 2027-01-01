@@ -2,55 +2,46 @@
 use super::*;
 use crate::{
     effect::{BlinkCycle, FieldEffects, FlutterRecipe},
-    font::{SystemText, TextSpan},
+    font::SystemText,
 };
 
 pub const PATH: &str = "fields/settings.jsonc";
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse(particles), strict)]
 pub struct Settings {
     pub effects: FieldEffects,
     pub blink: BlinkCycle,
     pub contact_shadow: ContactShadow,
     #[asset_schema(as = "crate::media::links::ImageFile")]
     pub toon_ramp: String,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub particles: BTreeMap<i32, FlutterRecipe>,
     pub save_point: SavePointText,
     #[serde(default, skip_serializing_if = "EnvironmentDefaults::is_empty")]
     pub environment: EnvironmentDefaults,
 }
 
-#[derive(
-    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Default, PartialEq, Eq)]
 pub struct SavePointText {
     pub tutorial: SystemText,
     pub unlock: SystemText,
     pub no_gem: SystemText,
 }
 
-pub(super) fn validate_save_point(
-    bindings: &BTreeMap<u32, u32>,
-    notices: [&[TextSpan]; 3],
-) -> Result<()> {
-    let required = bindings.contains_key(&SAVE_POINT_RESOURCE);
-    for (name, spans) in ["tutorial", "unlock", "no_gem"].into_iter().zip(notices) {
-        ensure!(
-            !required || !spans.is_empty(),
-            "missing memory-circle {name} notice"
-        );
-        ensure!(
-            spans.len() <= 128,
-            "memory-circle {name} notice is too long"
-        );
-        for span in spans {
-            span.validate_system()?;
+impl SavePointText {
+    pub(super) fn validate(&self, bindings: &BTreeMap<u32, u32>) -> Result<()> {
+        let notices = [&self.tutorial.0, &self.unlock.0, &self.no_gem.0];
+        let required = bindings.contains_key(&SAVE_POINT_RESOURCE);
+        for (name, spans) in ["tutorial", "unlock", "no_gem"].into_iter().zip(notices) {
+            (!required || !spans.is_empty())
+                .require_with(|| format!("missing memory-circle {name} notice"))?;
+            (spans.len() <= 128)
+                .require_with(|| format!("memory-circle {name} notice is too long"))?;
+            for span in spans {
+                span.validate_system()?;
+            }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 impl Settings {
@@ -84,7 +75,7 @@ impl Settings {
             None if bindings.contains_key(&SAVE_POINT_RESOURCE) => self.save_point.clone(),
             None => SavePointText::default(),
         };
-        validate_save_point(bindings, [&text.tutorial.0, &text.unlock.0, &text.no_gem.0])?;
+        text.validate(bindings)?;
         Ok(text)
     }
 }

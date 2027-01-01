@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     secondary_motion::Rig,
-    sparse_animation::affine::{Helper, PoseEndpoint},
+    sparse_animation::affine::{ActorFrame, Helper, PoseEndpoint},
 };
 
 pub(super) fn shares_motion(body: &ScenePart, part: &ScenePart) -> bool {
@@ -30,8 +30,7 @@ impl Layer {
         source: Option<Entity>,
     ) -> Result<Self> {
         Ok(Self {
-            rig: Rig::new(root, part, &model.named_bones())
-                .context("cannot bind world secondary motion")?,
+            rig: Rig::new(root, part, model).context("cannot bind world secondary motion")?,
             source,
             origin: None,
             overlay: Vec::new(),
@@ -73,21 +72,24 @@ impl Layer {
             let mut root = pose.transform;
             let [x, y] = anchor.displacement_to(origin(scene));
             root.translation += Vec3::new(x, y, 0.);
-            let chains = part
-                .clips
-                .iter()
-                .find(|clip| Some(clip.resource_slot) == pose.slot)
-                .map_or(&[][..], |clip| clip.pose_chains.as_slice());
-            let locals = cache
-                .bones
-                .iter()
-                .map(|bone| {
-                    let pose = if next { bone.poses.to } else { bone.poses.from };
-                    (bone.entity, pose)
-                })
-                .collect();
-            rig.advance_sample(helper, root, scene.session.events.tick(), chains, locals)
-                .context("missing world secondary motion joint")
+            let chains = pose.clip.map_or(&[][..], |(index, _)| {
+                part.clips[index].pose_chains.as_slice()
+            });
+            let mut frame = ActorFrame::default();
+            frame.write(rig.root, root);
+            for (key, pair) in cache.bones.iter() {
+                frame.write(key, if next { pair.to } else { pair.from });
+            }
+            rig.advance(
+                helper,
+                &frame,
+                root.rotation,
+                None,
+                scene.session.events.tick(),
+                true,
+                chains,
+            )
+            .context("missing world secondary motion joint")
         };
         solve(&mut self.rig, scene, false)?;
         self.overlay = if let Some(next) = future {

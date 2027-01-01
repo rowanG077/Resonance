@@ -5,24 +5,21 @@ use resonance_events::input::Button;
 #[test]
 #[ignore = "requires locally cooked fields; no devices"]
 fn luin_crafting_returns_to_the_shopkeeper_and_restores_control() -> Result<()> {
-    let mut field = enter(MARTEL_START, 461, None)?;
-    field.advance_until(FieldSession::player_has_control)?;
+    let mut field = MARTEL_START.playable(461)?;
     assert!(field.events.interact(310)?);
     field.advance_until(|f| {
-        f.crafting.as_ref().and_then(|c| {
-            c.scripts
-                .as_ref()?
-                .frame()?
+        f.service.as_ref().and_then(|service| {
+            service.activity.crafting()?;
+            service
+                .scripts
+                .script_frame()?
                 .value("menu::crafting_state::view.fade")
         }) == Some(0)
     })?;
-    assert!(!field.crafting.as_ref().unwrap().recipes().is_empty());
+    assert!(!field.crafting().unwrap().recipes().is_empty());
     assert!(!field.player_has_control());
     assert!(field.checkpoint().is_err());
-    field.step(FieldInput {
-        pressed_buttons: [Button::Cancel].into(),
-        ..Default::default()
-    })?;
+    field.press(Button::Cancel)?;
     let mut saw_farewell = false;
     field.replay(|f| {
         saw_farewell |= !f.events.world.dialogue.is_empty();
@@ -32,7 +29,7 @@ fn luin_crafting_returns_to_the_shopkeeper_and_restores_control() -> Result<()> 
         saw_farewell,
         "closing must resume the shopkeeper's dialogue"
     );
-    assert!(field.crafting.is_none());
-    assert!(field.events.exploration_error.is_none());
+    assert!(field.crafting().is_none());
+    field.check_script()?;
     Ok(())
 }

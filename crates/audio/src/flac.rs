@@ -23,11 +23,34 @@ impl MediaSource for StreamReader {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Shared clock for streamed music, samples and authored speech silence.
+#[symphonia_script::asset(strict, Copy, PartialEq, Eq)]
 pub struct Format {
     pub sample_rate: u32,
     pub channels: u16,
     pub frames: u32,
+}
+
+/// Voice playback includes skit speed adjustments. Music can use higher rates.
+pub const VOICE_RATES: std::ops::RangeInclusive<u32> = 8_000..=96_000;
+pub const MAX_VOICE_FRAMES: u32 = 32_000_000;
+
+impl Format {
+    pub fn validate_speech(self) -> Result<()> {
+        ensure!(
+            (1..=MAX_VOICE_FRAMES).contains(&self.frames)
+                && VOICE_RATES.contains(&self.sample_rate)
+                && (1..=2).contains(&self.channels),
+            "invalid speech silence clock"
+        );
+        Ok(())
+    }
+
+    pub fn samples(self) -> Result<usize> {
+        (self.frames as usize)
+            .checked_mul(usize::from(self.channels))
+            .context("FLAC sample count overflow")
+    }
 }
 
 #[derive(Clone)]
@@ -215,9 +238,7 @@ impl<'a> Reader<'a> {
 
     /// Resident clips are admitted only after the caller applies its decoded budget.
     pub fn decode(self, max_samples: usize) -> Result<Vec<i16>> {
-        let count = (self.format.frames as usize)
-            .checked_mul(usize::from(self.format.channels))
-            .context("FLAC sample count overflow")?;
+        let count = self.format.samples()?;
         ensure!(
             count <= max_samples,
             "FLAC recording exceeds decoded sample budget"

@@ -1,7 +1,6 @@
 //! Editable field ground, lighting regions and actor collision meshes.
 use super::{CollisionGroup, ModelCollision, document::Collision};
-use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
+use crate::prelude::*;
 
 const IGNORE_CHARACTERS: u32 = 1 << 19;
 const IGNORE_ENEMIES: u32 = 1 << 20;
@@ -60,23 +59,14 @@ impl Properties {
             | (u32::from(self.no_block_support) * NO_BLOCK_SUPPORT)
             | (u32::from(self.sliding) * super::SLIDING_SURFACE);
         if self.role == Role::Lighting {
-            ensure!(
-                self.light < 32 && flags == 0,
-                "lighting mesh needs a light from 0 to 31, without collision flags"
-            );
-            ensure!(
-                self.attributes & 31 == 0,
-                "use light instead of the low five attribute bits"
-            );
+            (self.light < 32 && flags == 0)
+                .require("lighting mesh needs a light from 0 to 31, without collision flags")?;
+            (self.attributes & 31 == 0)
+                .require("use light instead of the low five attribute bits")?;
         } else {
-            ensure!(
-                self.light == 0,
-                "only lighting meshes select a character light"
-            );
-            ensure!(
-                self.attributes & FLAGS == 0,
-                "use named collision flags instead of their attribute bits"
-            );
+            (self.light == 0).require("only lighting meshes select a character light")?;
+            (self.attributes & FLAGS == 0)
+                .require("use named collision flags instead of their attribute bits")?;
         }
         Ok(self.attributes | self.light | flags)
     }
@@ -116,11 +106,8 @@ fn decode_roles(
         if properties.role == first {
             a.push(group);
         } else {
-            ensure!(
-                properties.role == second,
-                "unexpected collision mesh role {:?}",
-                properties.role
-            );
+            (properties.role == second)
+                .require_with(|| format!("unexpected collision mesh role {:?}", properties.role))?;
             b.push(group);
         }
     }

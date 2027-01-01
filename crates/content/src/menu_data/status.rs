@@ -1,80 +1,22 @@
 use super::*;
+use crate::Required;
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum Element {
-    Water,
-    Wind,
-    Fire,
-    Earth,
-    Lightning,
-    Ice,
-    Light,
-    Darkness,
-}
-impl Element {
-    pub const ALL: [Self; 8] = [
-        Self::Water,
-        Self::Wind,
-        Self::Fire,
-        Self::Earth,
-        Self::Lightning,
-        Self::Ice,
-        Self::Light,
-        Self::Darkness,
-    ];
+asset_choices! {
+    #[derive(PartialOrd, Ord)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Element {
+        Water,
+        Wind,
+        Fire,
+        Earth,
+        Lightning,
+        Ice,
+        Light,
+        Darkness,
+    }
 }
 
-/// Ailment groups applied or prevented by equipment.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum EquipmentAilment {
-    Poison,
-    Stun,
-    Paralysis,
-    Weak,
-    Petrify,
-    Curse,
-    Heavy,
-    PhysicalAilments,
-}
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TpDiscount {
     #[default]
     None,
@@ -122,18 +64,14 @@ impl TpDiscount {
     }
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
 pub enum EquipmentRescue {
     Chance,
     Consumable,
 }
 
 /// The doll starts with one gem of each level, in ascending slot order.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq)]
 pub struct FormExSkills {
     pub name: String,
     pub initial: [crate::ex_skills::Key; 4],
@@ -141,8 +79,7 @@ pub struct FormExSkills {
 }
 
 /// A battle-only replacement. The wearer retains their field identity and progression.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse(unison_artes), omit_none, strict, PartialEq)]
 pub struct BattleForm {
     pub model: crate::battle_model::document::PartyKey,
     pub profile: crate::battle_rules::ProfileKey,
@@ -153,10 +90,8 @@ pub struct BattleForm {
     pub unison: std::collections::BTreeMap<crate::battle_scene::document::Key, FormTrack>,
     #[serde(default)]
     pub cutins: std::collections::BTreeMap<crate::arte::document::Key, FormCutin>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub portrait: Option<crate::font::UiTexture>,
     /// Center the small action portrait within a 40 × 32 tile.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice_portrait: Option<crate::font::UiTexture>,
     pub artes: Vec<crate::arte::document::Key>,
     /// Hidden commands are triggered by profile rules or Over Limit links, never assigned to shortcuts.
@@ -166,7 +101,6 @@ pub struct BattleForm {
     #[serde(skip)]
     pub learnable: BTreeSet<crate::arte::document::Key>,
     /// Eligible U. Attack assignments, in menu order. The first is the default.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unison_artes: Vec<crate::arte::document::Key>,
     pub guard: crate::arte::document::Key,
     pub normal_combo_limit: u8,
@@ -182,64 +116,58 @@ impl BattleForm {
 
     pub(super) fn prepare(
         &mut self,
-        artes: &crate::arte::document::Prepared,
+        entries: &crate::resources::Catalogue<crate::arte::document::Entry>,
+        unison_artes: &UnisonArtes,
         profile: &crate::battle_rules::Character,
     ) -> Result<()> {
-        ensure!(self.normal_combo_limit > 0, "empty normal combo");
-        ensure!(
-            !self.ex_skills.name.is_empty()
-                && self
-                    .ex_skills
-                    .initial
-                    .iter()
-                    .zip(&self.ex_skills.board.levels)
-                    .all(|(skill, level)| level.contains(skill)),
-            "invalid initial EX skills"
-        );
+        (self.normal_combo_limit > 0).require("empty normal combo")?;
+        (!self.ex_skills.name.is_empty()
+            && self
+                .ex_skills
+                .initial
+                .iter()
+                .zip(&self.ex_skills.board.levels)
+                .all(|(skill, level)| level.contains(skill)))
+        .require("invalid initial EX skills")?;
         let known = self.artes.iter().collect::<BTreeSet<_>>();
-        ensure!(known.len() == self.artes.len(), "duplicate form arte");
+        (known.len() == self.artes.len()).require("duplicate form arte")?;
         self.hidden.clear();
         self.learnable.clear();
         for rule in &profile.finishers {
             if known.contains(&rule.output) {
                 for key in rule.required_artes() {
-                    ensure!(
-                        known.contains(key),
-                        "finisher {} requires {key} in form artes",
-                        rule.output
-                    );
+                    known.contains(key).require_with(|| {
+                        format!("finisher {} requires {key} in form artes", rule.output)
+                    })?;
                 }
                 self.hidden.insert(rule.output.clone());
                 self.learnable.extend(rule.learn_on_victory.clone());
             }
         }
         for link in &self.overlimit_links {
-            ensure!(
-                !self.hidden.contains(&link.finisher),
-                "Over Limit link duplicates profile finisher {}",
-                link.finisher
-            );
+            (!self.hidden.contains(&link.finisher)).require_with(|| {
+                format!(
+                    "Over Limit link duplicates profile finisher {}",
+                    link.finisher
+                )
+            })?;
         }
         self.hidden.extend(
             self.overlimit_links
                 .iter()
                 .map(|link| link.finisher.clone()),
         );
-        ensure!(
-            self.hidden.is_disjoint(&self.learnable),
-            "a hidden finisher cannot be a victory reward"
-        );
-        let entries = artes.catalogue.entries();
+        self.hidden
+            .is_disjoint(&self.learnable)
+            .require("a hidden finisher cannot be a victory reward")?;
         for id in &self.artes {
             if let Some(base) = &entries.get(id)?.menu.elemental_base {
-                ensure!(
-                    !self.hidden.contains(base),
-                    "hidden finisher {base} cannot trigger an elemental substitution"
-                );
-                ensure!(
-                    !self.hidden.contains(id) && self.learnable.insert(id.clone()),
-                    "elemental arte {id} cannot be a finisher or victory reward"
-                );
+                (!self.hidden.contains(base)).require_with(|| {
+                    format!("hidden finisher {base} cannot trigger an elemental substitution")
+                })?;
+                (!self.hidden.contains(id) && self.learnable.insert(id.clone())).require_with(
+                    || format!("elemental arte {id} cannot be a finisher or victory reward"),
+                )?;
             }
         }
         // A reassigned guard is self-targeted, even if its shared arte has a placement.
@@ -248,48 +176,46 @@ impl BattleForm {
             .chain(self.shortcuts.iter().flatten())
             .chain(self.unison_artes.first())
         {
-            ensure!(self.starts_with(id), "invalid starting arte {id}");
+            self.starts_with(id)
+                .require_with(|| format!("invalid starting arte {id}"))?;
         }
         for id in &self.unison_artes {
-            ensure!(
-                known.contains(id) && !self.hidden.contains(id) && artes.menu[id].unison_usable,
-                "invalid Unison arte {id}"
-            );
+            (known.contains(id) && !self.hidden.contains(id) && unison_artes.contains_key(id))
+                .require_with(|| format!("invalid Unison arte {id}"))?;
         }
         for link in &self.overlimit_links {
+            use crate::battle_rules::MartialTrigger;
+            let (inputs, replace) = match &link.trigger {
+                MartialTrigger::Replace(keys) => (keys, true),
+                MartialTrigger::FollowUp { after, .. } => (after, false),
+                _ => anyhow::bail!("invalid Over Limit link to {}", link.finisher),
+            };
             let output = &entries.get(&link.finisher)?.rules.capabilities;
-            ensure!(
-                known.contains(&link.finisher)
-                    && output.requires_overlimit
-                    && output.offensive
-                    && output.target == crate::arte::TechniqueTarget::Enemy
-                    && !output.spell
-                    && output.family == Some(crate::arte::ArteFamily::Finisher)
-                    && (link.after.is_empty() != link.replace.is_empty())
-                    && (!link.hold_attack || link.replace.is_empty())
-                    && link
-                        .after
-                        .iter()
-                        .chain(&link.replace)
-                        .all(|id| known.contains(id) && !self.hidden.contains(id)),
-                "invalid Over Limit link to {}",
-                link.finisher
-            );
+            (known.contains(&link.finisher)
+                && output.requires_overlimit
+                && output.offensive
+                && output.target == crate::arte::TechniqueTarget::Enemy
+                && !output.spell
+                && output.family == Some(crate::arte::ArteFamily::Finisher)
+                && !inputs.is_empty()
+                && inputs
+                    .iter()
+                    .all(|id| known.contains(id) && !self.hidden.contains(id)))
+            .require_with(|| format!("invalid Over Limit link to {}", link.finisher))?;
             // A replacement inherits the selected command's recipient.
-            for id in &link.replace {
-                ensure!(
-                    id != &self.guard
-                        && entries.get(id)?.rules.capabilities.target == output.target,
-                    "Over Limit replacement needs an enemy-targeted command other than guard: {id}"
-                );
+            if !replace {
+                continue;
+            }
+            for id in inputs {
+                (id != &self.guard
+                        && entries.get(id)?.rules.capabilities.target == output.target).require_with(|| format!("Over Limit replacement needs an enemy-targeted command other than guard: {id}"))?;
             }
         }
         Ok(())
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq)]
 pub struct FormCutin {
     pub at: u16,
     pub duration: u16,
@@ -298,110 +224,60 @@ pub struct FormCutin {
 
 pub type FormEvent =
     crate::battle_normal::Event<crate::battle_action::ActionHit, u16, u16, crate::sound::Key>;
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
-pub struct FormTrack {
+#[symphonia_script::asset(strict, PartialEq, symphonia_script::TryMap)]
+pub struct FormTrack<E = FormEvent> {
     pub role: u8,
     pub phase: u8,
-    pub events: Vec<(u16, FormEvent)>,
+    pub events: Vec<(u16, E)>,
     #[serde(default)]
     pub release_bone: Option<String>,
 }
 
 /// A hidden finisher follows contact or replaces a command at activation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse(minimum_level), strict, PartialEq)]
 pub struct OverlimitLink {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub after: Vec<crate::arte::document::Key>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub replace: Vec<crate::arte::document::Key>,
+    pub trigger: crate::battle_rules::MartialTrigger,
     pub finisher: crate::arte::document::Key,
-    #[serde(default)]
-    pub hold_attack: bool,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub minimum_level: u8,
 }
 
-#[derive(
-    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(sparse, Default, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct EquipmentProperties {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub battle_form: Option<BattleForm>,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
+    pub battle_form: Option<std::sync::Arc<BattleForm>>,
     pub combo_damage: ComboDamage,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub free_arte_chance: u8,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub attack_element: Option<Element>,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub neutral_resistance: i8,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub resistance: BTreeMap<Element, i8>,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub critical_chance_bonus: u8,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub technique_drift: i8,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub species_bonus: Option<crate::battle_profile::Species>,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub stat_bonuses: Vec<ExStatBonus>,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub tp_discount: TpDiscount,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub rescue: Option<EquipmentRescue>,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
-    pub immunities: std::collections::BTreeSet<EquipmentAilment>,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
-    pub ailments: std::collections::BTreeSet<EquipmentAilment>,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
+    /// Equipment suppresses forced ailments without curing persistent ones.
+    pub immunities: crate::battle_conditions::ConditionSet,
+    pub ailments: crate::battle_conditions::ConditionSet,
+    pub intrinsic: crate::battle_conditions::ConditionSet,
     pub hp_regeneration: u8,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub tp_regeneration: u8,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub movement_bonus: i16,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub experience_percent: u8,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
-    pub ailment_resistance: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
-    pub short_stun: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
-    pub faster_casting: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
-    pub kill_hp_recovery: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
-    pub kill_tp_recovery: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub physical_damage_boost: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub physical_damage_reduction: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub magic_damage_boost: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub gald_one_and_a_half: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub gald_double: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
-    pub defense_halved: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub quick_escape: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub kills_damage: bool,
     /// Named status-page descriptions; these never select gameplay effects.
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub descriptions: Vec<crate::items::DescriptionKey>,
     /// A selected item whose behavior is unavailable cannot enter battle.
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub unsupported_modifier: bool,
 }
 
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, Default, PartialEq)]
 pub struct ComboDamage {
     /// Percent per prior hit, rounded to the nearest hundredth of a percent.
     pub per_hit: f64,
@@ -414,31 +290,18 @@ impl ComboDamage {
             .min(u32::from(self.limit) * 100)
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-pub struct EquipmentEffect {
-    pub suppresses: Vec<crate::items::DescriptionKey>,
-}
-#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
-pub struct StatusData {
-    pub equipment_effects: BTreeMap<crate::items::DescriptionKey, EquipmentEffect>,
-}
+pub type StatusData = crate::resources::Catalogue<crate::items::Description>;
 impl StatusData {
     pub fn validate(&self, items: &super::MenuItems) -> Result<()> {
-        ensure!(
-            self.equipment_effects
+        (self.iter().all(|(id, e)| {
+            !e.suppresses().contains(id) && e.suppresses().iter().all(|i| self.contains_key(i))
+        }) && items.values().all(|i| {
+            i.properties
+                .descriptions
                 .iter()
-                .all(|(id, e)| !e.suppresses.contains(id)
-                    && e.suppresses
-                        .iter()
-                        .all(|i| self.equipment_effects.contains_key(i)))
-                && items.values().all(|i| i
-                    .properties
-                    .descriptions
-                    .iter()
-                    .all(|id| self.equipment_effects.contains_key(id))),
-            "invalid equipment effects"
-        );
-        Ok(())
+                .all(|id| self.contains_key(id))
+        }))
+        .require("invalid equipment effects")
     }
 }
 impl FormCutin {

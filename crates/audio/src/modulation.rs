@@ -1,7 +1,7 @@
 //! Periodic pitch and volume controls.
 use anyhow::{Result, ensure};
 
-#[derive(Clone, serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct Tables {
     #[serde(with = "crate::package::array")]
     pub sine: [i16; 1024],
@@ -31,6 +31,11 @@ impl Tables {
     }
 }
 
+/// Advance an LFO or pitch sweep, preserving the remainder even across u64::MAX frames.
+pub(crate) fn advance_phase(phase: u64, frames: u64, period: u64) -> u64 {
+    ((u128::from(phase) + u128::from(frames)) % u128::from(period)) as u64
+}
+
 #[derive(Default)]
 pub struct Oscillator {
     period_frames: u64,
@@ -50,8 +55,7 @@ impl Oscillator {
 
     pub fn advance(&mut self, frames: u64, tables: &Tables) {
         if self.period_frames != 0 {
-            self.phase_frames = ((u128::from(self.phase_frames) + u128::from(frames))
-                % u128::from(self.period_frames)) as u64;
+            self.phase_frames = advance_phase(self.phase_frames, frames, self.period_frames);
             let phase = self.phase_frames * 4096 / self.period_frames;
             self.value = tables.sine(phase as u32);
             if self.reverse {
@@ -90,11 +94,7 @@ pub struct Tremolo {
 
 impl Default for Tremolo {
     fn default() -> Self {
-        Self {
-            scale: 0,
-            modulation_scale: 0,
-            amount: 1.0,
-        }
+        Self::new(0, 0)
     }
 }
 
@@ -103,7 +103,7 @@ impl Tremolo {
         Self {
             scale,
             modulation_scale,
-            ..Default::default()
+            amount: 1.0,
         }
     }
 
@@ -142,13 +142,16 @@ mod tests {
         }
     }
 
+    fn oscillator(period_ms: u16, reverse: bool) -> Oscillator {
+        let mut oscillator = Oscillator::default();
+        oscillator.set(period_ms, reverse);
+        oscillator
+    }
+
     #[test]
     fn oscillators_follow_native_periods_and_reverse_phase() {
         let tables = tables();
-        let mut forward = Oscillator::default();
-        let mut reversed = Oscillator::default();
-        forward.set(100, false);
-        reversed.set(100, true);
+        let [mut forward, mut reversed] = [false, true].map(|reverse| oscillator(100, reverse));
         let quarter = forward.period_frames / 4;
         forward.advance(quarter, &tables);
         reversed.advance(quarter, &tables);
@@ -166,10 +169,7 @@ mod tests {
     #[test]
     fn long_running_phase_is_bounded_and_independent_of_update_chunks() {
         let tables = tables();
-        let mut together = Oscillator::default();
-        let mut split = Oscillator::default();
-        together.set(17, false);
-        split.set(17, false);
+        let [mut together, mut split] = std::array::from_fn(|_| oscillator(17, false));
         together.advance(u64::MAX, &tables);
         split.advance(u64::MAX / 2, &tables);
         split.advance(u64::MAX - u64::MAX / 2, &tables);
@@ -201,8 +201,7 @@ mod tests {
     #[test]
     fn restarting_a_modulator_starts_a_new_phase() {
         let tables = tables();
-        let mut oscillator = Oscillator::default();
-        oscillator.set(100, false);
+        let mut oscillator = oscillator(100, false);
         let quarter = oscillator.period_frames / 4;
         oscillator.advance(quarter, &tables);
         let previous = oscillator.value;

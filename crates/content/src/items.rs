@@ -1,36 +1,37 @@
 //! Item rules, media and captions owned by their resource directory.
-use crate::{
-    diagnostics::Diagnostics,
-    menu_data::{self, EquipmentProperties, Item, ItemText, ItemUse},
-    session::ItemDefinition,
-};
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use crate::menu_data::{self, EquipmentProperties, ItemText};
+use crate::prelude::*;
 use serde_json::Value;
-use std::collections::BTreeMap;
 mod format;
 pub use format::*;
 mod descriptions;
 pub use descriptions::{Description, SuppressingDescription};
 pub type DescriptionKey = crate::resources::Key<Description>;
 impl crate::resources::Resource for Description {
-    const FAMILY: &'static str = "equipment-description";
-    const ROOT: &'static str = "equipment-descriptions";
-    const ENTRY: &'static str = "description.jsonc";
+    resource_paths!(
+        "equipment-description",
+        "equipment-descriptions",
+        "description.jsonc"
+    );
+    fn validate(&self) -> Result<()> {
+        (!matches!(self, Self::Text(value) if value.is_object()))
+            .require("equipment description object needs text and suppresses")
+    }
 }
 
 pub type Key = crate::resources::Key<Entry>;
 impl crate::resources::Resource for Entry {
-    const FAMILY: &'static str = "item";
-    const ROOT: &'static str = "items";
-    const ENTRY: &'static str = "item.jsonc";
+    resource_paths!("item", "items");
     fn validate(&self) -> Result<()> {
-        if let Some(icon) = &self.icon {
+        if let Some(ItemIcon::Image(icon)) = &self.icon {
             crate::library::validate_path(&icon.image)?;
         }
         Ok(())
     }
     fn validate_links(&self, _: &Key, library: &crate::library::Library) -> Result<()> {
+        if matches!(self.icon, Some(ItemIcon::Shared(_))) {
+            crate::resources::property(r#"$["icon"]"#, self.resolved_icon(library.catalogue()?))?;
+        }
         if let Some(form) = &self.properties.battle_form {
             crate::arte::document::validate_profile_skills(library, &form.profile, &form.artes)?;
         }
@@ -38,63 +39,106 @@ impl crate::resources::Resource for Entry {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse, strict)]
 pub struct Entry {
+    #[required]
     pub category: Category,
     #[serde(default, skip_serializing_if = "Characters::is_empty")]
     pub characters: Characters,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stack_limit: Option<u8>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub field_usable: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub battle_usable: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<menu_data::ItemView>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub stats: BTreeMap<Statistic, i16>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub stats: EquipmentStats,
+    /// Break inventory sort ties. Defaults to the first matching native binding.
+    pub native_order: Option<u32>,
     pub properties: EquipmentProperties,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub price: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transforms_to: Option<Key>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field_use: Option<Action>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub battle_use: Option<BattlePolicy>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention: Option<menu_data::ItemAttention>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub meal_recovery_excluded: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<crate::battle_model::document::EquipmentKey>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon: Option<Icon>,
-    #[serde(default, skip_serializing_if = "Value::is_null")]
-    pub text: Value,
+    pub icon: Option<ItemIcon>,
+    #[serde(default, skip_serializing_if = "crate::menu::Caption::missing")]
+    pub text: crate::menu::Caption<ItemText>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+/// Flat bonuses in displayed points. An omitted statistic contributes zero.
+#[symphonia_script::asset(sparse, strict, Copy, Default, PartialEq, Eq)]
+pub struct EquipmentStats {
+    pub slash: i16,
+    pub thrust: i16,
+    pub defense: i16,
+    pub intelligence: i16,
+    pub accuracy: i16,
+    pub evasion: i16,
+    pub luck: i16,
+}
+
+impl EquipmentStats {
+    /// Equip's parameter sort and automatic equipment use the same comparison.
+    pub fn rating(self, slot: usize, thrust: bool) -> i16 {
+        if slot != symphonia_constants::EquipmentSlot::Weapon.index() {
+            self.defense
+        } else if thrust {
+            self.thrust
+        } else {
+            self.slash
+        }
+    }
+}
+
+/// A shared icon follows the referenced item's final image and crop across mods.
+#[symphonia_script::asset]
+#[serde(untagged)]
+pub enum ItemIcon {
+    Shared(Key),
+    Image(Icon),
+}
+
+impl Entry {
+    pub(crate) fn resolved_icon<'a>(
+        &'a self,
+        items: &'a Catalogue<Self>,
+    ) -> Result<Option<&'a Icon>> {
+        let Some(mut icon) = self.icon.as_ref() else {
+            return Ok(None);
+        };
+        let mut seen = BTreeSet::new();
+        loop {
+            match icon {
+                ItemIcon::Image(image) => return Ok(Some(image)),
+                ItemIcon::Shared(key) => {
+                    seen.insert(key)
+                        .require_with(|| format!("cyclic item icon reference at {key}"))?;
+                    icon = items
+                        .get(key)?
+                        .icon
+                        .as_ref()
+                        .with_context(|| format!("{key} has no icon"))?;
+                }
+            }
+        }
+    }
+}
+
+#[symphonia_script::asset(strict)]
 pub struct Icon {
     #[asset_schema(as = "crate::media::links::ImageFile")]
     pub image: String,
     pub rect: [u32; 4],
     pub size: [u32; 2],
 }
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(sparse, Copy, PartialEq)]
 pub struct BattlePolicy {
     #[serde(flatten)]
     pub effect: BattleUse,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub records_gel_use: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub records_potion_use: bool,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict, Copy, PartialEq)]
 pub enum BattleUse {
     Recover {
         hp: u8,
@@ -104,22 +148,11 @@ pub enum BattleUse {
     },
     FullRecovery,
     Revive,
-    Cure,
-    CureAll,
-    AntiMagic,
-    Flare,
-    Guard,
-    Acuity,
-    PhysicalAilmentGuard,
-    MagicalAilmentGuard,
-    PhysicalBarrier {
-        persistent: bool,
+    Cure {
+        scope: crate::battle_conditions::Cure,
     },
-    MagicalBarrier {
-        persistent: bool,
-    },
-    Quartz {
-        element: menu_data::Element,
+    Grant {
+        buff: crate::battle_conditions::Buff,
     },
     Scan,
     AllDivide,
@@ -133,93 +166,18 @@ pub enum BattleUse {
     },
 }
 
-impl crate::menu::Captioned for Entry {
-    type Caption = ItemText;
-    const CAPTION_KIND: &'static str = "item";
-    fn text(&self) -> &Value {
-        &self.text
+impl BattleUse {
+    /// Party-wide and field effects use the item user's slot for targeting.
+    pub fn targets_user(self) -> bool {
+        matches!(
+            self,
+            Self::Recover { party: true, .. }
+                | Self::AllDivide
+                | Self::AllMultiply
+                | Self::UnisonGauge
+                | Self::Hourglass
+        )
     }
-}
-
-pub struct Prepared {
-    pub menu: menu_data::MenuItems,
-    pub inventory: BTreeMap<Key, ItemDefinition>,
-    pub(crate) entries: crate::resources::Catalogue<Entry>,
-    pub status: menu_data::StatusData,
-    descriptions: crate::resources::Catalogue<Description>,
-}
-pub fn load(files: &crate::prepared::Files) -> Result<Prepared> {
-    let order = files
-        .library()
-        .context("item metadata namespace is unavailable")?
-        .native_priorities::<Entry>("bindings/items.jsonc")?;
-    let mut result = Prepared {
-        menu: menu_data::MenuItems::new(),
-        inventory: BTreeMap::new(),
-        entries: files.catalogue::<Entry>()?.clone(),
-        status: Default::default(),
-        descriptions: files.catalogue::<Description>()?.clone(),
-    };
-    for (key, description) in result.descriptions.iter() {
-        let (suppresses, _) = description.parts()?;
-        result.status.equipment_effects.insert(
-            key.clone(),
-            menu_data::EquipmentEffect {
-                suppresses: suppresses.to_vec(),
-            },
-        );
-    }
-    for (key, entry) in result.entries.iter() {
-        let category = entry.category;
-        if entry.properties.battle_form.is_some() {
-            ensure!(
-                entry.stack_limit == Some(1),
-                "Narikiri Dolls must be unique: {key}"
-            );
-        }
-        let mut stats = [0; 7];
-        for (&stat, &value) in &entry.stats {
-            stats[stat as usize] = value;
-        }
-        result.menu.insert(
-            key.clone(),
-            Item {
-                category,
-                native_order: order.get(key).copied(),
-                field_usable: entry.field_usable,
-                battle_usable: entry.battle_usable,
-                view: entry.view,
-                equipment_stats: stats,
-                properties: entry.properties.clone(),
-                price: entry.price,
-                transforms_to: entry.transforms_to.clone(),
-                field_use: entry
-                    .field_use
-                    .filter(|_| entry.field_usable)
-                    .map(ItemUse::from),
-                attention: entry.attention,
-                meal_recovery_excluded: entry.meal_recovery_excluded,
-                battle_use: entry.battle_use,
-                icon: entry.icon.clone(),
-                model: entry.model.clone(),
-            },
-        );
-        result.inventory.insert(
-            key.clone(),
-            ItemDefinition {
-                equipment_kind: if entry.properties.battle_form.is_some() {
-                    Some(crate::session::NARIKIRI_KIND)
-                } else {
-                    entry.category.equipment_kind()
-                },
-                allowed_characters: entry.characters.clone(),
-                stack_limit: entry
-                    .stack_limit
-                    .unwrap_or_else(|| crate::session::item_stack_limit(category)),
-            },
-        );
-    }
-    Ok(result)
 }
 
 #[cfg(test)]

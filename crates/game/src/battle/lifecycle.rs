@@ -1,13 +1,15 @@
 //! The encounter owns combat, results, and the final handoff to the field.
 //! Each update advances the world once and applies result mutations directly.
+use crate::prelude::*;
 pub mod victory_selection;
 use super::{
-    command,
-    results::{Candidate, Presentation, ResultNotice},
+    Presentation, command,
+    event::{self, Visit},
+    results::{Candidate, Completed, PendingResults, ResultNotice},
 };
-use anyhow::{Result, ensure};
 use resonance_battle::{
-    Battle, BattleFrame, BattleInput, BattlePhase, BattleResult, DepartureReason, TransitionKind,
+    Battle, BattleFrame, BattleInput, BattlePhase, BattleResult, Cue, DepartureReason,
+    TransitionKind::{FadeIn, FadeOut, WipeOut},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,9 +24,10 @@ pub enum Request {
 }
 
 /// The three directional strategy presets, or a return to personal instructions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum QuickOrder {
+    #[default]
     Cancel = 0,
     LeftPreset = 1,
     UpperPreset = 2,
@@ -33,12 +36,7 @@ pub enum QuickOrder {
 
 impl QuickOrder {
     pub(crate) fn preset_index(self) -> Option<usize> {
-        match self {
-            Self::Cancel => None,
-            Self::LeftPreset => Some(0),
-            Self::UpperPreset => Some(1),
-            Self::RightPreset => Some(2),
-        }
+        (self as usize).checked_sub(1)
     }
 }
 
@@ -49,21 +47,22 @@ pub struct Input {
     pub order: Option<QuickOrder>,
     pub confirm: bool,
     pub cook: bool,
+    /// Sampled alongside confirm. A pending page consumes the press before settlement.
+    pub more_result_pages: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Phase {
     Combat,
     BossDefeat,
     VictoryFade,
     StageResults,
-    Results { age: u16 },
-    Defeat { age: u8 },
-    EscapeNotice { age: u8, forced: bool },
+    Results(u16),
+    Defeat(u8),
+    EscapeNotice { delay: u8, speed: u8 },
     Closing,
     Finish,
-    Finished,
-    Faulted,
+    Ended(Option<Box<Completed>>),
 }
 
 pub(crate) const VICTORY_MUSIC: u16 = 95;
@@ -83,63 +82,74 @@ const FORCED_ESCAPE_FADE_STEP: u8 = 4;
 const CLOSING_WIPE_STEP: u8 = 4;
 const DEFEAT_WIPE_STEP: u8 = 2;
 const ENTRY_FADE_STEP: u8 = 16;
-const ORDER_APPLY_DELAY: u8 = 60;
-const ORDER_RESELECT_DELAY: u8 = 160;
-
-pub struct Lifecycle {
-    phase: Phase,
-    command: command::Owner,
-    command_setup: Option<command::Setup>,
-    command_events: Vec<command::Event>,
-    order: QuickOrder,
-    order_age: u8,
-    order_revision: u32,
-    events: Option<super::event::Sequence>,
-    entry_color: [u8; 3],
-    entry_alpha: u8,
+resonance_events::scene_state! {
+    pub struct Lifecycle {
+        phase: Phase = Phase::Combat => clone,
+        candidate: Option<Box<Candidate>> => clone,
+        command: command::Owner = command::Owner::new(commands) => clone,
+        events: Option<event::Sequence> => fork,
+        entry_color: [u8; 3] => copy,
+        entry_alpha: u8 = 255 => copy,
+    }
+    pub fn new(commands: Option<u8>) -> Self;
 }
 
 impl Lifecycle {
+    /// Bind the suspended party once the prepared scene is ready. Replay
+    /// openings can rebind their party before continuing in the main scene.
+    pub fn admit(&mut self, candidate: Candidate) {
+        self.candidate = Some(Box::new(candidate));
+    }
+
+    pub fn candidate(&self) -> Option<&Candidate> {
+        self.candidate.as_deref()
+    }
+    pub fn candidate_mut(&mut self) -> Option<&mut Candidate> {
+        self.candidate.as_deref_mut()
+    }
+
+    pub fn pending_results(&self) -> Option<PendingResults<'_>> {
+        self.candidate()?
+            .pending_results(matches!(self.phase, Phase::Closing | Phase::Finish))
+    }
+
+    pub fn completed(&self) -> Option<&Completed> {
+        match &self.phase {
+            Phase::Ended(completed) => completed.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn take_completed(&mut self) -> Option<Completed> {
+        match &mut self.phase {
+            Phase::Ended(completed) => completed.take().map(|value| *value),
+            _ => None,
+        }
+    }
+
+    /// Host fixtures can begin at the game-over transfer without simulating
+    /// actors, combat input and a full defeat presentation first.
+    #[cfg(feature = "test-support")]
+    pub fn end_defeated(&mut self, gameplay_random: resonance_events::GameplayRandom) {
+        let candidate = self.candidate.take().expect("encounter is not active");
+        let mut party = candidate.persistent_party().clone();
+        for member in &mut party.members {
+            member.hp = 0;
+        }
+        self.phase = Phase::Ended(Some(Box::new(Completed {
+            party,
+            gameplay_random,
+            result: BattleResult::Defeat,
+        })));
+    }
+
     pub fn prediction_available(&self) -> bool {
-        !matches!(self.phase, Phase::Finish | Phase::Finished | Phase::Faulted)
+        !matches!(self.phase, Phase::Finish | Phase::Ended(_))
             && self
                 .events
                 .as_ref()
-                .is_none_or(super::event::Sequence::prediction_available)
+                .is_none_or(event::Sequence::prediction_available)
     }
-    pub fn fork_for_prediction(&self, fork: &mut resonance_events::OperationFork) -> Self {
-        Self {
-            phase: self.phase,
-            entry_color: self.entry_color,
-            entry_alpha: self.entry_alpha,
-            command: self.command.clone(),
-            command_setup: self.command_setup.clone(),
-            command_events: self.command_events.clone(),
-            order: self.order,
-            order_age: self.order_age,
-            order_revision: self.order_revision,
-            events: self
-                .events
-                .as_ref()
-                .map(|event| event.fork_for_prediction(fork)),
-        }
-    }
-
-    pub fn new(command_setup: Option<command::Setup>) -> Self {
-        Self {
-            phase: Phase::Combat,
-            command: command::Owner::default(),
-            command_setup,
-            command_events: Vec::new(),
-            order: QuickOrder::Cancel,
-            order_age: 0,
-            order_revision: 0,
-            events: None,
-            entry_color: [0; 3],
-            entry_alpha: 255,
-        }
-    }
-
     /// Keep a completed field cover through activation and fade it into combat.
     pub fn with_entry_color(mut self, color: [u8; 3]) -> Self {
         self.entry_color = color;
@@ -154,7 +164,7 @@ impl Lifecycle {
 
     pub fn with_events(
         mut self,
-        plan: super::event::Plan,
+        plan: event::Plan,
         party: resonance_events::party::Party,
         boss: (
             resonance_battle::ActorId,
@@ -162,7 +172,7 @@ impl Lifecycle {
         ),
         battle: &Battle,
     ) -> Result<Self> {
-        self.events = Some(super::event::Sequence::new(plan, party, boss, battle)?);
+        self.events = Some(event::Sequence::new(plan, party, boss, battle)?);
         Ok(self)
     }
 
@@ -174,101 +184,98 @@ impl Lifecycle {
         self.events.as_ref().map_or(&[], |events| &events.scenes)
     }
 
-    pub fn event(&self) -> Option<&super::event::Playback> {
+    pub fn event(&self) -> Option<&event::Playback> {
         self.events
             .as_ref()
             .and_then(|event| event.playback.as_ref())
     }
 
     /// Move the isolated event's dialogue and camera state into its render endpoint.
-    pub fn into_event(self) -> Option<super::event::Playback> {
+    pub(super) fn into_event(self) -> Option<event::Playback> {
         self.events.and_then(|event| event.playback)
     }
 
-    pub fn take_event_audio(&mut self) -> Vec<resonance_events::AudioCommand> {
+    pub(super) fn take_event_audio(&mut self) -> Vec<resonance_events::AudioCommand> {
         self.events
             .as_mut()
-            .map_or_else(Vec::new, super::event::Sequence::take_audio)
+            .map_or_else(Vec::new, event::Sequence::take_audio)
     }
 
+    /// The last visit publishes both the final frame and the sole field
+    /// continuation. No external consumer can finish an unrelated party.
     pub fn step(
+        &mut self,
+        battle: &mut Battle,
+        input: Input,
+        presentation: &mut impl Presentation,
+    ) -> Result<BattleFrame> {
+        (!matches!(self.phase, Phase::Ended(_))).require("encounter lifecycle has ended")?;
+        let mut candidate = self.candidate.take().context("missing battle candidate")?;
+        if battle.phase() != BattlePhase::Combat {
+            self.command.close(Some(&mut candidate));
+        }
+        let result = if matches!(self.phase, Phase::Finish) {
+            battle.finish_result().and_then(|frame| {
+                let outcome = frame.outcome.as_ref().context("missing battle outcome")?;
+                self.phase = Phase::Ended(Some(Box::new(candidate.finish(battle, outcome)?)));
+                Ok(frame)
+            })
+        } else {
+            let frame = self.advance(battle, input, &mut candidate, presentation);
+            self.candidate = Some(candidate);
+            frame
+        };
+        if result.is_err() {
+            self.phase = Phase::Ended(None);
+            self.command.close(self.candidate.as_deref_mut());
+            self.command.events.clear();
+            battle.invalidate();
+        }
+        result
+    }
+
+    fn advance(
         &mut self,
         battle: &mut Battle,
         input: Input,
         candidate: &mut Candidate,
         presentation: &mut impl Presentation,
     ) -> Result<BattleFrame> {
-        ensure!(
-            !matches!(self.phase, Phase::Finished | Phase::Faulted),
-            "encounter lifecycle has ended"
-        );
-        if battle.phase() != BattlePhase::Combat {
+        let visit = match &mut self.events {
+            Some(events) => events.step(battle, input.confirm)?,
+            None => Visit::Combat,
+        };
+        let cues = if visit == Visit::Combat {
+            self.advance_combat(battle, input, candidate, presentation)?
+        } else {
             self.command.close(Some(candidate));
-        }
-        let result = (|| {
-            if matches!(self.phase, Phase::Finish) {
-                let frame = battle.finish_result()?;
-                self.phase = Phase::Finished;
-                return Ok(frame);
-            }
-            let event_visit = if let Some(events) = &mut self.events {
-                events.step(battle.ledger().combat_ticks, input.confirm, input.confirm)?
-            } else {
-                super::event::Visit::Combat
+            let paused = BattleInput {
+                paused: true,
+                ..Default::default()
             };
-            if let Some(events) = &mut self.events {
-                if let Some(actor) = events.take_reserve_activation()? {
-                    battle.activate_event_party_member(actor)?;
+            let mut cues = candidate.world_update(battle, paused)?;
+            match visit {
+                Visit::Enter => cues.extend(battle.clear_event_effects()?),
+                Visit::Return => {
+                    if let Some(events) = self.events.as_ref().filter(|e| e.restores_formation()) {
+                        cues.extend(battle.resume_event_combat(&events.formation)?);
+                    }
                 }
-                battle.hold_event_boss_hp(events.boss_hold(battle.ledger().combat_ticks))?;
+                Visit::Transition => battle.advance_event_transition()?,
+                _ => {}
             }
-            let cues = if event_visit != super::event::Visit::Combat {
-                self.command.close(Some(candidate));
-                let mut cues = candidate.world_update(
-                    battle,
-                    BattleInput {
-                        paused: true,
-                        ..Default::default()
-                    },
-                )?;
-                if event_visit == super::event::Visit::Enter {
-                    cues.extend(battle.clear_event_effects()?);
-                }
-                if event_visit == super::event::Visit::Return
-                    && let Some(events) = self
-                        .events
-                        .as_ref()
-                        .filter(|events| events.restores_formation())
-                {
-                    cues.extend(battle.resume_event_combat(&events.formation)?);
-                }
-                if event_visit == super::event::Visit::Transition {
-                    battle.advance_event_transition()?;
-                }
-                cues
-            } else {
-                self.advance_combat(battle, input, candidate, presentation)?
-            };
-            let mut frame = battle.publish(cues);
-            let paused =
-                event_visit == super::event::Visit::Combat && frame.clock.feedback_paused();
-            if !paused {
-                self.entry_alpha = self.entry_alpha.saturating_sub(ENTRY_FADE_STEP);
-            }
-            if let Some(events) = &mut self.events {
-                events.advance_dissolve(event_visit, paused);
-            }
-            self.apply_view(&mut frame)?;
-            presentation.present(&frame)?;
-            Ok(frame)
-        })();
-        if result.is_err() {
-            self.phase = Phase::Faulted;
-            self.command.close(Some(candidate));
-            self.command_events.clear();
-            battle.invalidate();
+            cues
+        };
+        let mut frame = battle.publish(cues);
+        let paused = visit == Visit::Combat && frame.clock.feedback_paused();
+        if !paused {
+            self.entry_alpha = self.entry_alpha.saturating_sub(ENTRY_FADE_STEP);
         }
-        result
+        if let Some(events) = &mut self.events {
+            events.advance_dissolve(visit, paused);
+        }
+        self.apply_view(&mut frame)?;
+        Ok(frame)
     }
 
     /// Publish the same cover during activation and ordinary encounter updates.
@@ -287,97 +294,36 @@ impl Lifecycle {
         Ok(())
     }
 
-    fn advance_combat(
-        &mut self,
-        battle: &mut Battle,
-        mut input: Input,
-        candidate: &mut Candidate,
-        presentation: &mut impl Presentation,
-    ) -> Result<Vec<resonance_battle::Cue>> {
-        if input.battle.paused {
-            return candidate.world_update(battle, input.battle);
-        }
-        let phase = battle.phase();
-        let accepts_orders = matches!(phase, BattlePhase::Entry | BattlePhase::Combat);
-        let command_kind = self.command.input_kind();
-        let admission = self
-            .command_setup
-            .as_ref()
-            .and_then(|setup| setup.admission(battle, input.command.controller));
-        let command =
-            self.command
-                .step_with_candidate(input.command, admission, battle, candidate)?;
-        if accepts_orders
-            && !command.consumed
-            && command_kind == command::InputKind::Command
-            && let Some(order) = input.order
-            && (order != self.order || self.order_age >= ORDER_RESELECT_DELAY)
-        {
-            if order != self.order {
-                self.command_events.push(command::Event::Cue(
-                    symphonia_constants::EffectId::Navigate.raw(),
-                ));
-            }
-            self.order = order;
-            self.order_age = 0;
-            self.order_revision = self.order_revision.wrapping_add(1);
-        }
-        self.command_events.extend(command.events);
-        if accepts_orders {
-            // Opening orders set the initial tactics. Mid-fight changes wait for the notice.
-            if (phase == BattlePhase::Entry || self.order_age >= ORDER_APPLY_DELAY)
-                && self.command.controller().is_none()
-                && candidate.active_order() != self.order
-            {
-                candidate.apply_order(battle, self.order)?;
-                if phase == BattlePhase::Combat {
-                    battle.record_strategy_order(self.order != QuickOrder::Cancel);
-                }
-            }
-            self.order_age = self.order_age.saturating_add(1).min(ORDER_RESELECT_DELAY);
-        }
-        input.battle.paused = command.paused;
-        if input.battle.paused {
-            if self.command.strip_open() {
-                battle.frame_command_menu()?;
-            }
-            candidate.world_update(battle, input.battle)
-        } else {
-            self.advance(battle, input, candidate, presentation)
-        }
+    /// Presentation and prediction read the same live command session.
+    /// Only lifecycle updates can advance or replace it.
+    pub fn commands(&self) -> &command::Owner {
+        &self.command
     }
 
-    pub fn command_controller(&self) -> Option<resonance_battle::ControllerPort> {
-        self.command.controller()
+    /// Bind the active controller, roster and scripts to the same visit.
+    pub fn command_page(&self) -> Option<command::Page<'_>> {
+        let frame = self.command.frame()?;
+        let candidate = self.candidate()?;
+        let script = candidate.command_script()?;
+        (frame.shared() || !script.themed() || !script.commands.is_empty()).then_some(
+            command::Page {
+                frame,
+                candidate,
+                script,
+            },
+        )
     }
 
-    pub fn order_selection(&self) -> QuickOrder {
-        self.order
-    }
-
-    pub fn order_revision(&self) -> u32 {
-        self.order_revision
-    }
-
-    pub fn command_input_kind(&self) -> command::InputKind {
-        self.command.input_kind()
-    }
-
-    pub fn take_menu_memory(&mut self, candidate: Option<&mut Candidate>) -> command::Memory {
-        self.command.close(candidate);
+    pub fn take_menu_memory(&mut self) -> crate::menu::script::UiState {
+        self.command.close(self.candidate.as_deref_mut());
         self.command.memory()
     }
 
-    pub fn restore_menu_memory(&mut self, memory: command::Memory) {
+    pub fn restore_menu_memory(&mut self, memory: crate::menu::script::UiState) {
         self.command.restore_memory(memory);
     }
 
-    /// Immutable command state is consumed directly by the presentation strip.
-    pub fn command_frame(&self) -> Option<command::Frame> {
-        self.command.frame()
-    }
-
-    pub fn take_menu_failure(&mut self) -> Option<anyhow::Error> {
+    pub(super) fn take_menu_failure(&mut self) -> Option<anyhow::Error> {
         self.command.take_failure()
     }
 
@@ -389,220 +335,221 @@ impl Lifecycle {
         }
     }
 
-    pub fn recover_command_page(
-        &mut self,
-        battle: &mut Battle,
-        candidate: &mut Candidate,
-    ) -> Result<()> {
-        self.command.return_to_strip(battle, candidate)
+    pub fn recover_command_page(&mut self, battle: &mut Battle) -> Result<()> {
+        self.command.return_to_strip(
+            battle,
+            self.candidate
+                .as_deref_mut()
+                .context("missing battle candidate")?,
+        )
     }
 
-    pub fn take_command_events(&mut self) -> Vec<command::Event> {
-        std::mem::take(&mut self.command_events)
+    pub(super) fn take_command_events(&mut self) -> Vec<command::Event> {
+        std::mem::take(&mut self.command.events)
     }
 
-    fn advance(
+    /// Recognize a departure before updating combat. Return true only on the
+    /// opening frame of a new transition, so that pose lasts a full update.
+    fn recognize(
         &mut self,
         battle: &mut Battle,
-        input: Input,
         candidate: &mut Candidate,
         presentation: &mut impl Presentation,
-    ) -> Result<Vec<resonance_battle::Cue>> {
-        let result = match self.phase {
-            Phase::Combat | Phase::BossDefeat => battle.recognize_update(),
-            _ => None,
-        };
-        let pending = battle.victory_pending();
-        if matches!(self.phase, Phase::BossDefeat)
-            && !pending
-            && result != Some(BattleResult::Victory)
-        {
-            self.phase = Phase::Combat;
+    ) -> Result<bool> {
+        use Phase::*;
+        if !matches!(self.phase, Combat | BossDefeat) {
+            return Ok(false);
         }
-        let entered = matches!(self.phase, Phase::Combat) && (pending || result.is_some());
+        let result = battle.recognize_update();
+        let pending = battle.victory_pending();
+        if !pending && result != Some(BattleResult::Victory) {
+            self.phase = Combat;
+        }
+        let entered = matches!(self.phase, Combat) && (pending || result.is_some());
         if entered {
             self.phase = match result {
                 None | Some(BattleResult::Victory) => {
-                    battle.begin_transition(
-                        TransitionKind::FadeOut,
-                        [255; 3],
-                        VICTORY_FADE_OUT_STEP,
-                    )?;
-                    Phase::BossDefeat
+                    battle.begin_transition(FadeOut, [255; 3], VICTORY_FADE_OUT_STEP)?;
+                    BossDefeat
                 }
                 Some(BattleResult::Defeat) => {
-                    presentation.request(Request::DefeatNotice, None, battle)?;
-                    presentation.request(Request::StopMusic { fade_ms: 1_500 }, None, battle)?;
-                    Phase::Defeat { age: 0 }
+                    presentation.request(Request::DefeatNotice, None)?;
+                    presentation.request(Request::StopMusic { fade_ms: 1500 }, None)?;
+                    Defeat(0)
                 }
                 Some(BattleResult::Escaped) => match battle.departure_reason() {
                     Some(DepartureReason::EnemyRetreat) => {
-                        battle.begin_transition(
-                            TransitionKind::WipeOut,
-                            [0; 3],
-                            CLOSING_WIPE_STEP,
-                        )?;
-                        Phase::Closing
+                        battle.begin_transition(WipeOut, [0; 3], CLOSING_WIPE_STEP)?;
+                        Closing
                     }
-                    departure => {
-                        let forced = departure == Some(DepartureReason::ForcedEscape);
-                        if !forced {
-                            presentation.request(Request::EscapeNotice, None, battle)?;
+                    Some(DepartureReason::ForcedEscape) => EscapeNotice {
+                        delay: FORCED_ESCAPE_NOTICE_DELAY,
+                        speed: FORCED_ESCAPE_FADE_STEP,
+                    },
+                    _ => {
+                        presentation.request(Request::EscapeNotice, None)?;
+                        EscapeNotice {
+                            delay: ESCAPE_NOTICE_DELAY,
+                            speed: ESCAPE_FADE_STEP,
                         }
-                        Phase::EscapeNotice { age: 0, forced }
                     }
                 },
             };
         }
+        // The fade can begin during the boss's death motion. Wait for the
+        // confirmed victory to select a performance and show the banner.
         if result == Some(BattleResult::Victory) {
             candidate.choose_victory(battle)?;
-            presentation.request(Request::VictoryBanner, None, battle)?;
-            self.phase = Phase::VictoryFade;
+            presentation.request(Request::VictoryBanner, None)?;
+            self.phase = VictoryFade;
+        }
+        Ok(entered)
+    }
+
+    fn advance_combat(
+        &mut self,
+        battle: &mut Battle,
+        mut input: Input,
+        candidate: &mut Candidate,
+        presentation: &mut impl Presentation,
+    ) -> Result<Vec<Cue>> {
+        use Phase::*;
+        use Request::SynchronizeResults;
+        if !input.battle.paused {
+            input.battle.paused =
+                self.command
+                    .advance(input.command, input.order, battle, candidate)?;
+            if input.battle.paused && self.command.strip_open() {
+                battle.frame_command_menu()?;
+            }
+        }
+        if input.battle.paused {
+            return candidate.world_update(battle, input.battle);
         }
 
-        let voice_busy = input.battle.voice_busy;
+        let entered = self.recognize(battle, candidate, presentation)?;
+        let voice_busy = input.battle.voices.map(|v| v.announcements);
         let mut cues = candidate.world_update(battle, input.battle)?;
-        if !entered {
-            self.phase = match self.phase {
-                Phase::BossDefeat | Phase::VictoryFade if battle.advance_victory_fade()? => {
-                    cues.extend(battle.retire_combat()?);
-                    Phase::StageResults
-                }
-                Phase::StageResults => {
-                    cues.extend(battle.stop_result_voices()?);
-                    cues.extend(candidate.prepare_results(battle)?);
-                    presentation.request(
-                        Request::SynchronizeResults,
-                        candidate.results(),
-                        battle,
-                    )?;
-                    battle.begin_transition(
-                        TransitionKind::FadeIn,
-                        [255; 3],
-                        VICTORY_FADE_IN_STEP,
-                    )?;
-                    if candidate.result_style().play_music {
-                        presentation.request(
-                            Request::PlayMusic {
-                                track: VICTORY_MUSIC,
-                                fade_ms: 50,
-                            },
-                            None,
-                            battle,
-                        )?;
-                    }
-                    Phase::Results { age: 0 }
-                }
-                Phase::Results { age } => {
-                    if age == RESULT_PERFORMANCE_AGE {
-                        candidate.start_victory_performance(battle)?;
-                    }
-                    cues.extend(candidate.result_advancement(battle, age));
-                    let visible = age >= RESULT_FADE_HOLD && battle.advance_transition()?;
-                    let next = Phase::Results {
-                        age: age.saturating_add(1),
-                    };
-                    if input.cook && candidate.update_cooking(battle)? {
-                        presentation.request(
-                            Request::SynchronizeResults,
-                            candidate.results(),
-                            battle,
-                        )?;
-                    }
-                    // Cooking owns a simultaneous press so its new outcome stays readable.
-                    if visible && input.confirm && !input.cook {
-                        if !presentation.results_on_last_page() {
-                            presentation.request(Request::NextResultPage, None, battle)?;
-                            next
-                        } else if age
-                            > RESULT_CONFIRM_DELAY
-                                + candidate.results().map_or(0, |results| {
-                                    if results.notices.iter().any(|notice| {
-                                        matches!(notice, ResultNotice::CompoundEx { .. })
-                                    }) {
-                                        COMPOUND_EX_CONFIRM_DELAY
-                                    } else {
-                                        0
-                                    }
-                                })
-                            && !candidate.first_victory_exchange_playing(voice_busy)
-                        {
-                            candidate.accept_victory()?;
-                            battle.begin_transition(
-                                TransitionKind::WipeOut,
-                                [0; 3],
-                                CLOSING_WIPE_STEP,
-                            )?;
-                            Phase::Closing
-                        } else {
-                            next
-                        }
-                    } else {
-                        next
-                    }
-                }
-                Phase::Defeat { age } => {
-                    if age == DEFEAT_NOTICE_DELAY {
-                        presentation.request(
-                            Request::PlayMusic {
-                                track: DEFEAT_MUSIC,
-                                fade_ms: 100,
-                            },
-                            None,
-                            battle,
-                        )?;
-                    }
-                    if age > DEFEAT_NOTICE_DELAY && input.confirm {
-                        battle.begin_transition(
-                            TransitionKind::WipeOut,
-                            [0; 3],
-                            DEFEAT_WIPE_STEP,
-                        )?;
-                        Phase::Closing
-                    } else {
-                        Phase::Defeat {
-                            age: age.saturating_add(1),
-                        }
-                    }
-                }
-                Phase::EscapeNotice { age, forced } => {
-                    let delay = if forced {
-                        FORCED_ESCAPE_NOTICE_DELAY
-                    } else {
-                        ESCAPE_NOTICE_DELAY
-                    };
-                    if age == delay {
-                        let speed = if forced {
-                            FORCED_ESCAPE_FADE_STEP
-                        } else {
-                            ESCAPE_FADE_STEP
-                        };
-                        battle.begin_transition(TransitionKind::FadeOut, [0; 3], speed)?;
-                        Phase::Closing
-                    } else {
-                        Phase::EscapeNotice {
-                            age: age + 1,
-                            forced,
-                        }
-                    }
-                }
-                Phase::Closing => {
-                    if battle.advance_transition()? {
-                        if battle.recognize_result() == Some(BattleResult::Escaped)
-                            && battle.departure_reason() != Some(DepartureReason::EnemyRetreat)
-                        {
-                            candidate.record_escape(battle)?;
-                        }
-                        Phase::Finish
-                    } else {
-                        Phase::Closing
-                    }
-                }
-                phase => phase,
-            };
+        // A newly entered phase keeps its opening pose for one full frame.
+        if entered {
+            return Ok(cues);
         }
 
+        match self.phase {
+            BossDefeat | VictoryFade if battle.advance_victory_fade()? => {
+                cues.extend(battle.retire_combat()?);
+                self.phase = StageResults;
+            }
+            StageResults => {
+                cues.extend(battle.stop_result_voices()?);
+                cues.extend(candidate.prepare_results(battle)?);
+                presentation.request(SynchronizeResults, candidate.results())?;
+                battle.begin_transition(FadeIn, [255; 3], VICTORY_FADE_IN_STEP)?;
+                if candidate.result_style().play_music {
+                    let music = Request::PlayMusic {
+                        track: VICTORY_MUSIC,
+                        fade_ms: 50,
+                    };
+                    presentation.request(music, None)?;
+                }
+                self.phase = Results(0);
+            }
+            Results(age) => {
+                if age == RESULT_PERFORMANCE_AGE {
+                    candidate.start_victory_performance(battle)?;
+                }
+                cues.extend(candidate.result_advancement(battle, age));
+                let visible = age >= RESULT_FADE_HOLD && battle.advance_transition()?;
+                self.phase = Results(age.saturating_add(1));
+                // Cooking owns a simultaneous press so its new outcome stays readable.
+                if input.cook {
+                    if candidate.update_cooking(battle)? {
+                        presentation.request(SynchronizeResults, candidate.results())?;
+                    }
+                } else if visible && input.confirm {
+                    let compound = candidate.results().is_some_and(|results| {
+                        results
+                            .notices
+                            .iter()
+                            .any(|n| matches!(n, ResultNotice::CompoundEx { .. }))
+                    });
+                    let delay =
+                        RESULT_CONFIRM_DELAY + u16::from(compound) * COMPOUND_EX_CONFIRM_DELAY;
+                    if input.more_result_pages {
+                        presentation.request(Request::NextResultPage, None)?;
+                    } else if age > delay && !candidate.first_victory_exchange_playing(voice_busy) {
+                        candidate.accept_victory()?;
+                        battle.begin_transition(WipeOut, [0; 3], CLOSING_WIPE_STEP)?;
+                        self.phase = Closing;
+                    }
+                }
+            }
+            Defeat(age) if age > DEFEAT_NOTICE_DELAY && input.confirm => {
+                battle.begin_transition(WipeOut, [0; 3], DEFEAT_WIPE_STEP)?;
+                self.phase = Closing;
+            }
+            Defeat(age) => {
+                if age == DEFEAT_NOTICE_DELAY {
+                    let music = Request::PlayMusic {
+                        track: DEFEAT_MUSIC,
+                        fade_ms: 100,
+                    };
+                    presentation.request(music, None)?;
+                }
+                self.phase = Defeat(age.saturating_add(1));
+            }
+            EscapeNotice { delay: 0, speed } => {
+                battle.begin_transition(FadeOut, [0; 3], speed)?;
+                self.phase = Closing;
+            }
+            EscapeNotice { delay, speed } => {
+                self.phase = EscapeNotice {
+                    delay: delay - 1,
+                    speed,
+                }
+            }
+            Closing if battle.advance_transition()? => {
+                if battle.recognize_result() == Some(BattleResult::Escaped)
+                    && battle.departure_reason() != Some(DepartureReason::EnemyRetreat)
+                {
+                    candidate.record_escape();
+                }
+                self.phase = Finish;
+            }
+            _ => {}
+        }
         Ok(cues)
+    }
+}
+
+#[cfg(test)]
+impl Lifecycle {
+    pub(super) fn live_mut(&mut self) -> &mut Candidate {
+        self.candidate_mut().expect("encounter is not active")
+    }
+
+    pub(super) fn into_candidate(self) -> Candidate {
+        *self.candidate.expect("encounter is not active")
+    }
+
+    pub(super) fn enable_commands(&mut self, enabled: u8) {
+        self.command = command::Owner::new(Some(enabled));
+    }
+
+    /// Drive the same final publication as a forced escape without running
+    /// the authored notice, departure motion and transition in editor tests.
+    pub(super) fn settle_escape(
+        &mut self,
+        battle: &mut Battle,
+        display: &mut impl Presentation,
+    ) -> Result<Completed> {
+        battle.recognize_escape(true)?;
+        (battle.recognize_result() == Some(BattleResult::Escaped))
+            .require("escape not recognized")?;
+        self.live_mut().record_escape();
+        self.phase = Phase::Finish;
+        self.step(battle, Input::default(), display)?;
+        self.take_completed().context("missing escape outcome")
     }
 }
 

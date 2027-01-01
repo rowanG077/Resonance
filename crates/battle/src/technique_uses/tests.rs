@@ -1,50 +1,53 @@
 use super::*;
-use crate::{ActionDefinition, ActionRequest, BattleInput, Control, Cue, PreparedBattle, Side};
-use std::{collections::BTreeMap, sync::Arc};
+use crate::tests;
+use crate::tests::prelude::*;
+use crate::{ActionRequest, Side::*};
 
-fn prepared(initial: u16) -> PreparedBattle {
-    let mut owner = crate::tests::actor(Side::Party);
-    owner.control = Control::Auto;
-    owner.movement.target_direction = [1., 0., 0.];
-    let mut target = crate::tests::actor(Side::Enemy);
-    target.position[0] = 100.;
-    for actor in [&mut owner, &mut target] {
-        actor.body.collider = Some(crate::Collider::sphere(10.));
-    }
-    let mut setup = crate::tests::prepared(vec![owner, target], 20);
-    Arc::make_mut(&mut setup.resources.actions.entries[0]).tp_cost = 7;
-    setup
-        .with_technique_learning_members(vec![crate::tests::counted_techniques(
-            ActorId(0),
-            &[1],
-            &[(1, initial)],
-        )])
-        .unwrap()
+const OWNER: ActorId = ActorId(0);
+const TARGET: ActorId = ActorId(1);
+const ARTE: ActionKey = ActionKey(0);
+const TECHNIQUE: TechniqueId = TechniqueId(1);
+
+fn request() -> ActionRequest {
+    tests::action_request(OWNER.0, ARTE, TARGET.0)
 }
 
-#[test]
-fn learning_rolls_wait_until_the_candidate_can_activate() -> Result<()> {
-    for (requires_overlimit, hp_below_percent) in [(true, None), (false, Some(50))] {
-        let mut setup = dormant_martial()?;
-        let caps = &mut setup.resources.actor_setup[0].techniques[0].capabilities;
-        caps.requires_overlimit = requires_overlimit;
-        caps.hp_below_percent = hp_below_percent;
-        let mut battle = setup.finish()?;
-        let before = battle.random;
-        let normal = crate::ActionKey(1);
-        assert_eq!(
-            battle.commit_martial_use(ActorId(0), normal, &mut vec![])?,
-            None
-        );
-        assert_eq!(battle.random, before);
-        assert!(battle.technique_acquisitions().is_empty());
+fn prepared(initial: u16) -> PreparedBattle {
+    let mut owner = actor_with_collider(Party, 10.).controlled(Control::Auto);
+    owner.movement.target_direction = [1., 0., 0.];
+    let target = actor_with_collider(Enemy, 10.).at([100., 0., 0.]);
+    let mut setup = tests::prepared([owner, target], 20);
+    setup.action_mut(0).set_cost(7);
+    setup.trained(OWNER, &[1], &[(1, initial)]).unwrap()
+}
 
-        battle.actors[0].overlimit = crate::OverLimit::active(60)?;
-        battle.actors[0].hp = 49;
-        battle.commit_martial_use(ActorId(0), normal, &mut vec![])?;
-        assert_ne!(battle.random, before);
+fn uses(battle: &Battle) -> Option<u16> {
+    battle.technique_uses(OWNER, TECHNIQUE)
+}
+
+fn gated(overlimit: bool, hp: Option<u8>) -> Result<Battle> {
+    let mut setup = dormant_martial()?;
+    let caps = &mut setup.resources.actor_setup[0].techniques[0].capabilities;
+    caps.requires_overlimit = overlimit;
+    caps.hp_below_percent = hp;
+    setup.finish()
+}
+
+scenarios! {
+    learning_rolls_wait_until_the_candidate_can_activate(
+        battle = gated(overlimit, hp)?; (overlimit, hp) in [(true, None), (false, Some(50))]
+    ) {
+        {
+            let before = battle.random;
+            let commit = |b: &mut Battle| b.commit_martial_use(OWNER, ActionKey(1));
+        } => [commit(battle)? => None, battle.random => before,
+              battle.technique_acquisitions().is_empty()];
+        {
+            battle.actors[0].overlimit = crate::OverLimit::active(60)?;
+            battle.actors[0].hp = 49;
+            commit(battle)?;
+        } => [battle.random != before];
     }
-    Ok(())
 }
 
 #[test]
@@ -54,215 +57,112 @@ fn learning_during_normal_attacks_holds_then_releases_the_acquired_action_for_fr
     // boundaries are covered by the learning policy's explicit-roll tests.
     for _ in 0..64 {
         let tp = battle.actors[0].tp;
-        battle.start(
-            ActionRequest {
-                action: crate::ActionKey(1),
-                ..request()
-            },
-            &mut vec![],
-        )?;
-        let (&id, sequence) = battle.sequences().next().unwrap();
+        let normal = tests::action_request(OWNER.0, ActionKey(1), TARGET.0);
+        battle.start(normal)?;
+        let sequence = battle.sequences().next().unwrap();
+        let id = sequence.id;
         let learned = !battle.technique_acquisitions().is_empty();
-        assert_eq!(
-            sequence.action,
-            crate::ActionKey(if learned { 0 } else { 1 })
-        );
+        assert_eq!(sequence.action, ActionKey(if learned { 0 } else { 1 }));
         assert_eq!(battle.actors[0].tp, tp);
         while battle.timed_hold_remaining().is_some() {
-            let frame = battle.step(BattleInput::default())?;
-            assert_eq!(frame.clock, crate::BattleClock::Learning(ActorId(0)));
+            let frame = battle.idle()?;
+            assert_eq!(frame.clock, crate::BattleClock::Learning(OWNER));
             assert_eq!(battle.sequence(&id).unwrap().age, 0);
         }
-        battle.step(BattleInput {
-            interrupt: vec![id],
-            ..Default::default()
-        })?;
+        battle.play(Interrupt(id))?;
         if learned {
             break;
         }
     }
     assert_eq!(battle.technique_acquisitions().len(), 1);
-    assert_eq!(battle.technique_acquisitions()[0].catalogue, TechniqueId(1));
-    assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(49));
+    assert_eq!(battle.technique_acquisitions()[0].catalogue, TECHNIQUE);
+    assert_eq!(uses(&battle), Some(49));
     let tp = battle.actors[0].tp;
-    battle.start(request(), &mut vec![])?;
-    assert_eq!(
-        battle.sequences().next().unwrap().1.action,
-        crate::ActionKey(0)
-    );
-    assert_eq!(battle.actors[0].tp, tp);
-    battle.step(BattleInput::default())?;
-    assert_eq!(battle.actors[0].tp, tp - 7);
-    assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(50));
+    battle.start(request())?;
+    observe!(battle.sequences().next().unwrap().action => ARTE, battle.actors[0].tp => tp);
+    battle.idle()?;
+    observe!(battle.actors[0].tp => tp - 7, uses(&battle) => Some(50));
     Ok(())
 }
 
 #[test]
 fn learning_capacity_requires_a_real_actor_action_and_publishes_once() -> Result<()> {
-    for owners in [&[ActorId(1)][..], &[ActorId(99)], &[ActorId(0), ActorId(0)]] {
-        let rows = owners
-            .iter()
-            .map(|&actor| crate::tests::counted_techniques(actor, &[1], &[]))
-            .collect();
-        assert!(prepared(0).with_technique_learning_members(rows).is_err());
-    }
-    let mut ownerless = dormant_martial()?;
-    ownerless.technique_learning_members.clear();
-    let mut ownerless = ownerless.finish()?;
-    assert!(
-        ownerless
-            .record_technique_acquisition(ActorId(0), TechniqueId(1))
-            .is_err()
-    );
-    assert!(ownerless.technique_acquisitions().is_empty());
-    assert!(
-        ownerless
-            .validate_forget_technique(ActorId(0), crate::ActionKey(0))
-            .is_err()
-    );
-    assert!(
-        ownerless
-            .forget_technique(ActorId(0), crate::ActionKey(0))
-            .is_err()
-    );
-    assert!(
-        ownerless
-            .learned_technique(ActorId(0), crate::ActionKey(0))
-            .is_some()
-    );
-    assert!(
-        ownerless.runtime[0]
-            .control
-            .as_ref()
-            .unwrap()
-            .disabled_techniques
-            .is_empty()
-    );
+    // Duplicate and missing actor rows are unrepresentable. An enemy slot
+    // must still reject party training when the encounter activates.
+    assert!(prepared(0).trained(TARGET, &[1], &[])?.finish().is_err());
+    let mut setup = dormant_martial()?;
+    setup.resources.actor_setup[OWNER].repertoire = Default::default();
+    let mut b = setup.finish()?;
+    assert!(b.record_technique_acquisition(OWNER, TECHNIQUE).is_err());
+    assert!(b.technique_acquisitions().is_empty());
+    assert!(b.validate_forget_technique(OWNER, ARTE).is_err());
+    assert!(b.forget_technique(OWNER, ARTE).is_err());
+    assert!(b.learned_technique(OWNER, ARTE).is_some());
+    assert!(b.technique_enabled(OWNER, ARTE));
+
     let mut candidate = prepared(0);
-    candidate.resources.actor_setup[0].techniques[0].catalogue = TechniqueId(2);
-    let mut battle = candidate
-        .with_technique_learning_members(vec![crate::tests::counted_techniques(
-            ActorId(0),
-            &[],
-            &[(2, 0)],
-        )])?
-        .finish()?;
-    assert_eq!(
-        battle.record_technique_acquisition(ActorId(0), TechniqueId(2))?,
-        crate::ActionKey(0)
-    );
-    assert_eq!(
-        battle.record_technique_acquisition(ActorId(0), TechniqueId(2))?,
-        crate::ActionKey(0)
-    );
-    assert_eq!(battle.technique_acquisitions().len(), 1);
-    assert!(
-        battle
-            .record_technique_acquisition(ActorId(0), TechniqueId(35))
-            .is_err()
-    );
-    Ok(())
-}
-
-#[test]
-fn forgetting_and_relearning_keep_the_accumulated_count() -> Result<()> {
-    let mut battle = dormant_martial()?.finish()?;
-    assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(49));
-    assert_eq!(
-        battle.record_technique_acquisition(ActorId(0), TechniqueId(1))?,
-        crate::ActionKey(0)
-    );
-    assert_eq!(
-        battle.record_technique_use(ActorId(0), crate::ActionKey(0), false),
-        Some(TechniqueId(1))
-    );
-    assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(50));
-    battle.forget_technique(ActorId(0), crate::ActionKey(0))?;
-    assert_eq!(
-        battle.technique_is_current(ActorId(0), TechniqueId(1)),
-        Some(false)
-    );
-    assert!(
-        battle
-            .learned_technique(ActorId(0), crate::ActionKey(0))
-            .is_none()
-    );
-    assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(50));
-    assert_eq!(
-        battle.record_technique_acquisition(ActorId(0), TechniqueId(1))?,
-        crate::ActionKey(0)
-    );
-    assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(50));
-    assert_eq!(
-        battle
-            .learned_technique(ActorId(0), crate::ActionKey(0))
-            .unwrap()
-            .catalogue,
-        TechniqueId(1)
-    );
-    assert_eq!(
-        battle.record_technique_use(ActorId(0), crate::ActionKey(0), false),
-        Some(TechniqueId(1))
-    );
-    assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(51));
-    assert_eq!(battle.technique_acquisitions().len(), 2);
-    Ok(())
-}
-
-fn parameters() -> crate::ApproachParameters {
-    crate::ApproachParameters {
-        minimum: 0.,
-        maximum: 120.,
-        motion: None,
-        motion_rate: 0.5,
-        speed: 6.,
-        turn_ticks: 8,
+    let id = TechniqueId(2);
+    candidate.resources.technique_mut(0, ARTE).catalogue = id;
+    let mut battle = candidate.trained(OWNER, &[], &[(2, 0)])?.finish()?;
+    for _ in 0..2 {
+        assert_eq!(battle.record_technique_acquisition(OWNER, id)?, ARTE);
     }
+    observe!(
+        battle.technique_acquisitions().len() => 1,
+        battle.record_technique_acquisition(OWNER, TechniqueId(35)).is_err(),
+    );
+    Ok(())
 }
 
-fn request() -> ActionRequest {
-    ActionRequest {
-        actor: ActorId(0),
-        target: ActorId(1),
-        action: crate::ActionKey(0),
+scenarios! {
+    forgetting_and_relearning_preserve_usage_and_the_active_proficiency(
+        b = dormant_martial()?.finish()?
+    ) {
+        {
+            for before in [49, 50] {
+                assert_eq!(uses(b), Some(before));
+                assert_eq!(b.record_technique_acquisition(OWNER, TECHNIQUE)?, ARTE);
+                assert_eq!(b.learned_technique(OWNER, ARTE).unwrap().catalogue, TECHNIQUE);
+                assert_eq!(uses(b), Some(before));
+                b.actors[OWNER].hit_stop = 4;
+                let tp = b.actors[OWNER].tp;
+                b.start(request())?;
+                let id = b.sequences().next().unwrap().id;
+                if before == 49 {
+                    b.forget_technique(OWNER, ARTE)?;
+                    assert_eq!(b.technique_is_current(OWNER, TECHNIQUE), Some(false));
+                    assert!(b.learned_technique(OWNER, ARTE).is_none());
+                }
+                let held = (Some(0), tp, 1, Some(before + 1));
+                b.trace(std::iter::repeat_n((Tick, held), 4), |b, _| {
+                    let owner = &b.actors[OWNER];
+                    (b.action_age(id), owner.tp, owner.proficiency, uses(b))
+                })?;
+                b.play(Wait(30))?;
+                observe!(b.sequence(&id).is_none(), b.actors[OWNER].tp => tp - 7, uses(b) => Some(before + 1));
+            }
+        } => [b.technique_acquisitions().len() => 2];
+    }
+    count_history_preserves_unsupported_and_forgotten_techniques(
+        b = prepared(0).trained(OWNER, &[1, 2, 254], &[(2, 12), (3, 20), (254, 7)])?.finish()?
+    ) {
+        {
+            let history = [(1, 0), (2, 12), (3, 20), (254, 7)];
+            let expected = BTreeMap::from(history.map(|(id, uses)| (TechniqueId(id), uses)));
+        } => [b.technique_counts(OWNER).unwrap() => &expected,
+              b.technique_is_current(OWNER, TechniqueId(254)) => Some(true),
+              b.technique_uses(OWNER, TechniqueId(4)) => None];
+        {} => [b.record_technique_use(OWNER, ARTE, false) => Some(TECHNIQUE), uses(b) => Some(1),
+               b.technique_uses(OWNER, TechniqueId(2)) => Some(12),
+               b.technique_uses(OWNER, TechniqueId(3)) => Some(20)];
     }
 }
 
 #[test]
-fn count_history_preserves_unsupported_and_forgotten_techniques() -> Result<()> {
-    let mut battle = prepared(0)
-        .with_technique_learning_members(vec![crate::tests::counted_techniques(
-            ActorId(0),
-            &[1, 2, 254],
-            &[(2, 12), (3, 20), (254, 7)],
-        )])?
-        .finish()?;
-    assert_eq!(
-        battle.technique_counts(ActorId(0)).unwrap(),
-        &BTreeMap::from([
-            (TechniqueId(1), 0),
-            (TechniqueId(2), 12),
-            (TechniqueId(3), 20),
-            (TechniqueId(254), 7)
-        ])
-    );
-    assert_eq!(
-        battle.technique_is_current(ActorId(0), TechniqueId(254)),
-        Some(true)
-    );
-    assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(4)), None);
-    assert_eq!(
-        battle.record_technique_use(ActorId(0), crate::ActionKey(0), false),
-        Some(TechniqueId(1))
-    );
-    assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(1));
-    assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(2)), Some(12));
-    assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(3)), Some(20));
-    Ok(())
-}
-
-#[test]
-fn usage_totals_and_proficiency_are_bounded() -> Result<()> {
+fn martial_use_commits_on_admission_but_only_the_first_attack_visit_pays() -> Result<()> {
+    use crate::Rejection::{Busy, InsufficientTp};
+    const ID: TechniqueId = TechniqueId(7);
+    let account = |b: &Battle| (b.actors[OWNER].tp, b.technique_uses(OWNER, ID));
     for (initial, total, bonus) in [
         (0, 1, 0),
         (49, 50, 1),
@@ -270,28 +170,58 @@ fn usage_totals_and_proficiency_are_bounded() -> Result<()> {
         (998, 999, 5),
         (999, 999, 5),
     ] {
-        let mut battle = prepared(initial).finish().unwrap();
-        battle.start(request(), &mut vec![])?;
-        assert_eq!(
-            battle.technique_uses(ActorId(0), TechniqueId(1)),
-            Some(total)
+        let mut setup = prepared(initial);
+        setup.resources.technique_mut(0, ARTE).catalogue = ID;
+        let sound = crate::AttackEvent::sound(Some(crate::Sound::Stream(1)));
+        setup.attack_mut(0).events = vec![(0, sound)];
+        let mut b = setup.trained(OWNER, &[7], &[(7, initial)])?.finish()?;
+        b.actors[OWNER].hit_stop = 4;
+        for (tp, freeze, reason) in [(6, 0, InsufficientTp), (40, 1, Busy)] {
+            b.actors[OWNER].time_stop = freeze;
+            b.actors[OWNER].tp = tp;
+            b.start(request())?;
+            observe!(b.cues.contains(&tests::rejected(0, reason)), account(&b) => (tp, Some(initial)));
+        }
+        b.actors[OWNER].time_stop = 0;
+        b.start(request())?;
+        let id = b.sequences().next().unwrap().id;
+        observe!(format_args!("prior uses {initial}");
+            account(&b) => (40, Some(total));
+            b.actors[OWNER].proficiency => bonus;
+            b.technique_uses(OWNER, TechniqueId(71)) => None;
         );
-        assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(71)), None);
-        assert_eq!(battle.actors[0].proficiency, bonus);
-        battle.step(BattleInput::default())?;
-        assert_eq!(
-            battle.technique_uses(ActorId(0), TechniqueId(1)),
-            Some(total)
-        );
+        let mut cancelled = b.clone();
+        cancelled.play(Interrupt(id))?;
+        observe!(cancelled.sequence(&id).is_none(), account(&cancelled) => (40, Some(total)));
+        cancelled.start(request())?;
+        assert_eq!(account(&cancelled), (40, Some((total + 1).min(999))));
+
+        let action = |b: &Battle, f: &crate::BattleFrame| {
+            (
+                b.action_age(id),
+                account(b),
+                b.actors[OWNER].proficiency,
+                count_cues!(f.cues, Cue::Sound { .. }),
+            )
+        };
+        let held = (Some(0), (40, Some(total)), bonus, 0);
+        b.trace(std::iter::repeat_n((Tick, held), 4), action)?;
+        let mut depleted = b.clone();
+        depleted.actors[OWNER].tp = 1;
+        depleted.trace([(Tick, (Some(1), (0, Some(total)), bonus, 1))], action)?;
+        b.trace([(Tick, (Some(1), (33, Some(total)), bonus, 1))], action)?;
+        let cues = b.record([Interrupt(id), Wait(3)])?;
+        assert_cue!(not cues, Cue::Sound { .. });
+        observe!(account(&b) => (33, Some(total)), b.sequences().next().is_none());
     }
     Ok(())
 }
 
-fn hammer(prior: u16, luck: u16) -> Result<(PreparedBattle, Arc<ActionDefinition>)> {
+fn hammer(prior: u16, luck: u16) -> Result<(PreparedBattle, Arc<crate::PreparedAttack>)> {
     let mut setup = prepared(prior);
     setup.actors[0].equipment.luck = luck;
-    let mut toss = crate::tests::action(40);
-    let attack = crate::tests::attack_mut(&mut toss);
+    let mut toss = tests::action(40);
+    let attack = tests::attack_mut(&mut toss);
     attack.chain_at = Some(8);
     attack.events.push((
         0,
@@ -300,9 +230,8 @@ fn hammer(prior: u16, luck: u16) -> Result<(PreparedBattle, Arc<ActionDefinition
             duration: 60,
         },
     ));
-    let alternate = Arc::new(toss);
-    let primary = Arc::make_mut(&mut setup.resources.actions.entries[0]);
-    crate::tests::attack_mut(primary).entry = Some(crate::AttackEntry {
+    let alternate = toss.track();
+    setup.attack_mut(0).entry = Some(crate::AttackEntry {
         alternate: Arc::clone(&alternate),
         condition: crate::EntryCondition::Lucky {
             minimum_uses: 17,
@@ -322,7 +251,7 @@ fn single_hammer_uses_its_own_threshold_without_an_elemental_variant() -> Result
     ] {
         let (setup, alternate) = hammer(prior, luck)?;
         let mut battle = setup.finish()?;
-        battle.start(request(), &mut vec![])?;
+        battle.start(request())?;
         battle.actors[0].hit_stop = stop;
         let mut expected_random = battle.random;
         if prior + 1 >= 17 {
@@ -330,19 +259,22 @@ fn single_hammer_uses_its_own_threshold_without_an_elemental_variant() -> Result
         }
         // A failed roll keeps the primary track without rerolling during hit stop.
         for _ in 0..stop {
-            battle.step(BattleInput::default())?;
+            battle.idle()?;
             assert_eq!(battle.random, expected_random);
         }
-        let frame = battle.step(BattleInput::default())?;
+        let frame = battle.idle()?;
         assert_eq!(battle.random, expected_random);
-        let sequence = battle.sequences().next().unwrap().1;
-        let primary = &battle.prepared.actions[request().action];
-        let expected = if toss { &alternate } else { primary };
-        assert!(Arc::ptr_eq(&sequence.definition, expected));
+        let sequence = battle.sequences().next().unwrap();
+        let expected = if toss {
+            alternate.clone()
+        } else {
+            battle.prepared.actions[request().action].clone().track()
+        };
+        assert!(Arc::ptr_eq(&sequence.definition.clone().track(), &expected));
         assert_eq!(
-            frame.cues.iter().any(|cue| matches!(
+            frame.has_cue(|cue| matches!(
                 cue,
-                Cue::EffectNotice { actor: ActorId(0), text, duration: 60 } if text == "Lucky Toss"
+                Cue::EffectNotice { actor: OWNER, text, duration: 60 } if text == "Lucky Toss"
             )),
             toss
         );
@@ -358,20 +290,20 @@ fn toss_hammer_uses_its_own_combo_window_unless_unison_owns_the_action() -> Resu
             // An elemental alternative makes the luck roll happen at admission.
             let ice = crate::Element::Ice;
             setup.actors[0].equipment.base_element = Some(ice);
-            let action = setup.resources.actions.insert(crate::tests::action(30));
-            let mut row = crate::tests::technique(action, 2);
+            let action = setup.resources.actions.insert(tests::action(30));
+            let mut row = tests::technique(action, 2);
             row.element = Some(ice);
             setup.resources.actor_setup[0].techniques.push(row);
-            setup = setup.with_elemental_variants([(TechniqueId(1), ice, row.catalogue, 17)])?;
+            setup = setup.with_elemental_variants([(TECHNIQUE, ice, row.catalogue, 17)])?;
         }
         let mut battle = setup.finish()?;
         let mut unison = battle.clone();
-        battle.start(request(), &mut vec![])?;
-        unison.start_unison_arte(request(), &mut vec![])?;
-        battle.step(BattleInput::default())?;
-        unison.step(BattleInput::default())?;
+        battle.start(request())?;
+        unison.start_unison_arte(request())?;
+        battle.idle()?;
+        unison.idle()?;
         assert_eq!(
-            battle.sequences().next().unwrap().1.combo,
+            battle.sequences().next().unwrap().combo,
             Some(crate::control::ComboWindow {
                 opens_at: 8,
                 retry_at: None,
@@ -379,159 +311,35 @@ fn toss_hammer_uses_its_own_combo_window_unless_unison_owns_the_action() -> Resu
                 closed_input_ticks: 0,
             })
         );
-        assert!(unison.sequences().next().unwrap().1.combo.is_none());
+        assert!(unison.sequences().next().unwrap().combo.is_none());
     }
     Ok(())
 }
 
-#[test]
-fn death_during_approach_does_not_count_an_unstarted_action() -> Result<()> {
-    let mut battle = prepared(49).finish().unwrap();
-    battle.actors[0].heading = -90.;
-    assert!(battle.request_approach(
-        crate::ActionRequest {
-            actor: ActorId(0),
-            target: ActorId(1),
-            action: crate::ActionKey(0)
-        },
-        ActorId(1),
-        parameters()
-    )?);
-    assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(49));
-    battle.actors[0].hp = 0;
-    battle.actors[0].availability = crate::ActorAvailability::Dead;
-    battle.step(BattleInput::default())?;
-    assert!(battle.sequences().next().is_none());
-    assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(49));
-    Ok(())
-}
-
-#[test]
-fn moving_request_waits_for_arrival_and_cancelled_approach_never_counts() -> Result<()> {
-    for cancel in [false, true] {
-        let mut battle = prepared(49).finish().unwrap();
-        battle.actors[1].position[0] = 400.;
-
-        assert!(battle.request_approach(
-            crate::ActionRequest {
-                actor: ActorId(0),
-                target: ActorId(1),
-                action: crate::ActionKey(0)
-            },
-            ActorId(1),
-            parameters()
-        )?);
-        assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(49));
-        battle.step(BattleInput::default())?;
-        if cancel {
-            battle.cancel_approach(0);
-        } else {
-            battle.actors[1].position[0] = 100.;
-        }
-        for _ in 0..16 {
-            battle.step(BattleInput::default())?;
-            if battle.runtime[0].task().approach().is_none() {
-                break;
-            }
-        }
-        assert!(battle.runtime[0].task().approach().is_none());
-        assert_eq!(
-            battle.technique_uses(ActorId(0), TechniqueId(1)),
-            Some(if cancel { 49 } else { 50 })
-        );
+scenarios! {
+    battle_end_rejects_new_actions_without_changing_usage(b = prepared(49).finish()?) {
+        {
+            b.actors[1].mark_dead();
+        } => [b.recognize_result() => Some(crate::BattleResult::Victory)];
+        {
+            b.start(request())?;
+            assert_cue!(b.cues, Cue::Rejected { reason: crate::Rejection::BattleEnding, .. });
+        } => [uses(b) => Some(49)];
     }
-    Ok(())
-}
-
-#[test]
-fn insufficient_tp_at_arrival_does_not_count_or_start_the_action() -> Result<()> {
-    let mut battle = prepared(49).finish().unwrap();
-    battle.actors[0].heading = -90.;
-    assert!(battle.request_approach(
-        crate::ActionRequest {
-            actor: ActorId(0),
-            target: ActorId(1),
-            action: crate::ActionKey(0)
-        },
-        ActorId(1),
-        parameters()
-    )?);
-    battle.actors[0].tp = 0;
-    for _ in 0..8 {
-        let frame = battle.step(BattleInput::default())?;
-        assert!(!frame.cues.iter().any(|cue| matches!(
-            cue,
-            Cue::Started {
-                actor: ActorId(0),
-                ..
-            }
-        )));
-    }
-    assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(49));
-    assert_eq!(battle.actors[0].tp, 0);
-    Ok(())
-}
-
-#[test]
-fn rejected_direct_request_does_not_count_and_two_admissions_count_twice() -> Result<()> {
-    let mut battle = prepared(10).finish().unwrap();
-    battle.actors[0].tp = 6;
-    battle.start(request(), &mut vec![])?;
-    assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(10));
-    battle.actors[0].tp = 40;
-    battle.start(request(), &mut vec![])?;
-    let first = *battle.sequences().map(|(id, _)| id).next().unwrap();
-    battle.step(BattleInput {
-        interrupt: vec![first],
-        ..Default::default()
-    })?;
-    battle.start(request(), &mut vec![])?;
-    assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(12));
-    Ok(())
-}
-
-#[test]
-fn battle_end_rejects_new_actions_without_changing_usage() -> Result<()> {
-    let mut battle = prepared(49).finish().unwrap();
-    battle.actors[1].availability = crate::ActorAvailability::Dead;
-    battle.actors[1].hp = 0;
-    assert_eq!(
-        battle.recognize_result(),
-        Some(crate::BattleResult::Victory)
-    );
-    let mut cues = vec![];
-    battle.start(request(), &mut cues)?;
-    assert!(cues.iter().any(|cue| matches!(
-        cue,
-        Cue::Rejected {
-            reason: crate::Rejection::BattleEnding,
-            ..
-        }
-    )));
-    assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(49));
-    Ok(())
 }
 
 fn dormant_martial() -> Result<PreparedBattle> {
     let mut prepared = prepared(49);
-    let normals = crate::tests::normal_controls(
-        &mut prepared.resources.actions,
-        crate::tests::attack(20),
-        [0., 120.],
-    );
+    let mut controls = prepared.controls(5., tests::attack(20));
+    Arc::make_mut(&mut controls).turn_ticks = 1;
     prepared.actors[0].control = Control::Manual;
     prepared.actors[0].movement.direction = [0., 0., 1.];
-    let mut table = crate::tests::learning_catalogue(2, &[1]);
+    let mut table = tests::learning_catalogue(2, &[1]);
     table.rules[1].required_level = 1;
-    let learner = table.member(ActorId(0), &[], &[(1, 49)])?;
-    prepared.resources.actor_setup[0].control = Some(Arc::new(crate::ControlDefinition {
-        normals,
-        walk_speed: 5.,
-        run_speed: 10.,
-        turn_ticks: 1,
-        motions: None,
-    }));
-    prepared.with_technique_learning_members(vec![learner])
+    let learner = table.member(&[], &[(1, 49)])?;
+    prepared.resources.actor_setup[0].control = Some(controls);
+    prepared.resources.actor_setup[OWNER].repertoire = crate::learning::Repertoire::new(learner);
+    Ok(prepared)
 }
 
 #[test]
@@ -548,102 +356,61 @@ fn unavailable_finishers_do_not_roll_for_learning() -> Result<()> {
         let mut battle = prepared.finish()?;
         if !form {
             let scene = battle.allocate_action_id()?;
-            battle.begin_action_scene(scene, ActorId(1), 30);
+            battle.begin_action_scene(scene, TARGET, 30);
         }
         let random = battle.random_state();
-        let learned = battle.commit_martial_use(ActorId(0), crate::ActionKey(1), &mut vec![])?;
+        let learned = battle.commit_martial_use(OWNER, ActionKey(1))?;
         assert_eq!(battle.random_state() != random, family == Basic);
         if family == Finisher {
-            assert_eq!(learned, None);
-            assert!(battle.technique_acquisitions().is_empty());
+            observe!(learned => None, battle.technique_acquisitions().is_empty());
         }
     }
-    Ok(())
-}
-
-#[test]
-fn acquired_action_keeps_its_proficiency_after_forgetting() -> Result<()> {
-    let mut battle = dormant_martial()?.finish()?;
-    battle.record_technique_acquisition(ActorId(0), TechniqueId(1))?;
-    battle.actors[0].hit_stop = 4;
-    battle.start(request(), &mut vec![])?;
-    let second = *battle.sequences().map(|(id, _)| id).next().unwrap();
-    assert_eq!(battle.actors[0].tp, 40);
-    assert_eq!(battle.actors[0].proficiency, 1);
-    battle.forget_technique(ActorId(0), crate::ActionKey(0))?;
-    assert_eq!(
-        battle.technique_is_current(ActorId(0), TechniqueId(1)),
-        Some(false)
-    );
-    for _ in 0..4 {
-        battle.step(BattleInput::default())?;
-        assert_eq!(battle.action_age(second), Some(0));
-        assert_eq!(battle.actors[0].proficiency, 1);
-    }
-    crate::tests::step_idle(&mut battle, 30)?;
-    assert!(battle.sequence(&second).is_none());
-    assert_eq!(battle.actors[0].tp, 33);
-    assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(50));
     Ok(())
 }
 
 fn normal_learning_battle(mode: Control) -> Result<Battle> {
     let mut prepared = dormant_martial()?;
     prepared.actors[0].control = mode;
+    let mut keys = vec![ARTE];
     for _ in 0..2 {
-        let action = (*prepared.resources.actions.entries[0]).clone();
-
-        prepared.resources.actions.entries.push(Arc::new(action));
+        let action = prepared.resources.actions.entries[0].clone();
+        keys.push(prepared.resources.actions.insert(action));
     }
-    prepared.resources.actor_setup[0].techniques = [
-        (crate::ActionKey(0), 1),
-        (crate::ActionKey(8), 2),
-        (crate::ActionKey(9), 3),
-    ]
-    .into_iter()
-    .map(|(action, catalogue)| crate::tests::technique(action, catalogue))
-    .collect();
-    prepared = prepared.with_technique_learning_members(vec![crate::tests::counted_techniques(
-        ActorId(0),
-        &[1, 2, 3],
-        &[],
-    )])?;
-    let mut battle = prepared.finish()?;
+    assert_eq!(keys, [ARTE, ActionKey(8), ActionKey(9)]);
+    prepared.resources.actor_setup[0].techniques = keys
+        .into_iter()
+        .zip(1..)
+        .map(|(key, id)| tests::technique(key, id))
+        .collect();
+    let mut battle = prepared.trained(OWNER, &[1, 2, 3], &[])?.finish()?;
     // Forgetting a technique disables it until it is learned again.
-    battle.forget_technique(ActorId(0), crate::ActionKey(0))?;
-    battle.set_technique_enabled(ActorId(0), crate::ActionKey(9), false)?;
+    battle.forget_technique(OWNER, ARTE)?;
+    battle.set_technique_enabled(OWNER, ActionKey(9), false)?;
     Ok(battle)
 }
 
-#[test]
-fn relearning_publishes_once_and_only_enables_the_relearned_arte() -> Result<()> {
-    for mode in [Control::Manual, Control::SemiAuto, Control::Auto] {
-        let mut battle = normal_learning_battle(mode)?;
-        assert!(!battle.technique_enabled(ActorId(0), crate::ActionKey(0)));
-        battle.record_technique_acquisition(ActorId(0), TechniqueId(1))?;
-        battle.record_technique_acquisition(ActorId(0), TechniqueId(1))?;
-        assert!(battle.technique_enabled(ActorId(0), crate::ActionKey(0)));
-        assert!(battle.technique_enabled(ActorId(0), crate::ActionKey(8)));
-        assert!(!battle.technique_enabled(ActorId(0), crate::ActionKey(9)));
-        assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(0));
-        assert_eq!(battle.technique_acquisitions().len(), 1);
+scenarios! {
+    relearning_publishes_once_and_only_enables_the_relearned_arte(
+        b = normal_learning_battle(mode)?; mode in [Control::Manual, Control::SemiAuto, Control::Auto]
+    ) {
+        {} => [!b.technique_enabled(OWNER, ARTE)];
+        {
+            for _ in 0..2 {
+                b.record_technique_acquisition(OWNER, TECHNIQUE)?;
+            }
+        } => [b.technique_enabled(OWNER, ARTE), b.technique_enabled(OWNER, ActionKey(8)),
+              !b.technique_enabled(OWNER, ActionKey(9)), uses(b) => Some(0),
+              b.technique_acquisitions().len() => 1];
     }
-    Ok(())
-}
-
-#[test]
-fn unprepared_acquisition_preserves_membership_and_ledger() -> Result<()> {
-    let mut battle = dormant_martial()?.finish()?;
-    let member = battle.learning_members[0].member.current().clone();
-    let counts = battle.technique_counts(ActorId(0)).cloned();
-    let ledger = battle.ledger().clone();
-    let error = battle
-        .record_technique_acquisition(ActorId(0), TechniqueId(35))
-        .unwrap_err();
-    assert!(error.to_string().contains("unprepared learning action"));
-    assert_eq!(battle.learning_members[0].member.current(), &member);
-    assert_eq!(battle.technique_counts(ActorId(0)), counts.as_ref());
-    assert_eq!(battle.ledger(), &ledger);
-    assert!(battle.sequences().next().is_none());
-    Ok(())
+    unprepared_acquisition_preserves_membership_and_ledger(b = dormant_martial()?.finish()?) {
+        {
+            let member = b.current_techniques(OWNER).unwrap().clone();
+            let counts = b.technique_counts(OWNER).cloned();
+            let ledger = b.ledger().clone();
+            let error = b.record_technique_acquisition(OWNER, TechniqueId(35)).unwrap_err();
+        } => [error.to_string().contains("unprepared learning action"),
+              b.current_techniques(OWNER).unwrap() => &member,
+              b.technique_counts(OWNER) => counts.as_ref(), b.ledger() => &ledger,
+              b.sequences().next().is_none()];
+    }
 }

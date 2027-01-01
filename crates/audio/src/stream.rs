@@ -40,13 +40,8 @@ impl PartialEq for StreamIdentity {
                 if Weak::ptr_eq(a, b) {
                     return true;
                 }
-                match (a.upgrade(), b.upgrade()) {
-                    (Some(a), Some(b)) => match (a.as_ref(), b.as_ref()) {
-                        (Source::Bytes(a), Source::Bytes(b)) => Arc::ptr_eq(a, b),
-                        _ => false,
-                    },
-                    _ => false,
-                }
+                matches!((a.upgrade().as_deref(), b.upgrade().as_deref()),
+                    (Some(Source::Bytes(a)), Some(Source::Bytes(b))) if Arc::ptr_eq(a,b))
             }
             _ => false,
         }
@@ -131,12 +126,8 @@ impl Read for StreamReader {
                 }
             }
             Source::Bytes(source) => {
-                let start = usize::try_from(self.position)
-                    .unwrap_or(usize::MAX)
-                    .min(source.len());
-                let count = bytes.len().min(source.len() - start);
-                bytes[..count].copy_from_slice(&source[start..start + count]);
-                count
+                let start = usize::try_from(self.position).unwrap_or(usize::MAX);
+                source.get(start..).unwrap_or_default().read(bytes)?
             }
         };
         self.position += count as u64;
@@ -146,17 +137,14 @@ impl Read for StreamReader {
 
 impl Seek for StreamReader {
     fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-        self.position = match from {
-            SeekFrom::Start(position) => position,
-            SeekFrom::Current(offset) => self
-                .position
-                .checked_add_signed(offset)
-                .ok_or_else(|| io::Error::other("invalid stream seek"))?,
-            SeekFrom::End(offset) => self
-                .len()?
-                .checked_add_signed(offset)
-                .ok_or_else(|| io::Error::other("invalid stream seek"))?,
+        let (base, offset) = match from {
+            SeekFrom::Start(position) => (position, 0),
+            SeekFrom::Current(offset) => (self.position, offset),
+            SeekFrom::End(offset) => (self.len()?, offset),
         };
+        self.position = base
+            .checked_add_signed(offset)
+            .ok_or_else(|| io::Error::other("invalid stream seek"))?;
         Ok(self.position)
     }
 }

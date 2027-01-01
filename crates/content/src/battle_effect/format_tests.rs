@@ -1,4 +1,5 @@
 use super::*;
+use crate::observe;
 use anyhow::Result;
 use serde_json::json;
 
@@ -21,39 +22,40 @@ fn compact_particles_keep_required_geometry_and_explicit_overrides() -> Result<(
     template.state.velocity = [0., 2., 0.];
     template.fade = [0, 0, 0, 8];
     let compact = serde_json::to_value(&declaration)?;
-    assert_eq!(compact["visual"]["depth_test"], false);
-    assert_eq!(
-        compact["template"]["state"]["velocity"],
-        json!([0., 2., 0.])
-    );
-    assert!(compact["template"].get("jerk").is_none());
-    assert_eq!(
-        serde_json::from_value::<declaration::Declaration>(compact)?,
-        declaration
+    observe!(
+        compact["visual"]["depth_test"] => false,
+        compact["template"]["state"]["velocity"] => json!([0., 2., 0.]),
+        compact["template"].get("jerk").is_none(),
+        serde_json::from_value::<declaration::Declaration>(compact)? => declaration,
     );
     let mut incomplete = value;
     incomplete["template"]["state"]
         .as_object_mut()
         .unwrap()
         .remove("colors");
-    assert!(serde_json::from_value::<declaration::Declaration>(incomplete).is_err());
+    crate::check::unreadable::<declaration::Declaration>(&incomplete);
     Ok(())
 }
 
 #[test]
-fn quad_edits_retain_legacy_corners_and_share_motion_draws() -> Result<()> {
-    let legacy = json!({"vertices":[[1., null, null], [null, null, null], [null, null, null]]});
-    let mut birth: ParticleBirth = serde_json::from_value(legacy.clone())?;
-    assert_eq!(birth.vertices[3], [None; 3]);
-    assert_eq!(serde_json::to_value(&birth)?, legacy);
+fn quad_edits_require_four_corners_and_share_motion_draws() -> Result<()> {
+    let mut corners =
+        json!({"vertices":[[1., null, null], [null, null, null], [null, null, null]]});
+    crate::check::unreadable::<ParticleBirth>(&corners);
+    corners["vertices"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!([null, null, null]));
+    let mut birth: ParticleBirth = serde_json::from_value(corners.clone())?;
+    observe!(birth.vertices[3] => [None, None, None], serde_json::to_value(&birth)? => corners);
     let sample = ValueRange {
         max: 4.,
         draw: Some(0),
         ..ValueRange::fixed(0.)
     };
     birth.random_draws = 1;
-    birth.vertices[3][2] = Some(sample);
-    birth.vertex_velocity[3][0] = Some(sample);
+    birth.vertices[3][2] = Some(sample.into());
+    birth.vertex_velocity[3][0] = Some(sample.into());
     let mut loaded: ParticleBirth = serde_json::from_value(serde_json::to_value(&birth)?)?;
     assert_eq!(loaded, birth);
     loaded.map_draws(|index| Ok(index + 5))?;
@@ -71,9 +73,9 @@ fn fixed_birth_values_do_not_erase_zero_assignments_or_random_draws() -> Result<
         unreachable!()
     };
     birth.validate()?;
-    assert_eq!(birth.velocity[1], Some(ValueRange::fixed(0.)));
+    assert_eq!(birth.velocity[1], Some(ValueRange::fixed(0.).into()));
     assert_eq!(birth.lifetime, Some(ValueRange::fixed(30.)));
-    assert_eq!(birth.size[0].unwrap().sample(0.4), 3.);
+    assert_eq!(birth.size[0].as_ref().unwrap().terms()[0].sample(0.4), 3.);
     assert_eq!(birth.random_draws, 1);
     let value = serde_json::to_value(&event)?;
     assert!(value["operation"].get("blend").is_none());
@@ -91,8 +93,7 @@ fn fixed_birth_values_do_not_erase_zero_assignments_or_random_draws() -> Result<
         json!({"angles":[null,null,0.],"angles_add":[0.,0.,-30.]})
     );
     let frozen: ModelAnimation = serde_json::from_value(json!({"model":0,"clip":1,"rate":0}))?;
-    assert_eq!(frozen.rate, 0.);
-    assert_eq!(serde_json::to_value(frozen)?["rate"], 0.);
+    observe!(frozen.rate => 0., serde_json::to_value(frozen)?["rate"] => 0.);
     let ordinary: ModelAnimation = serde_json::from_value(json!({"model":0,"clip":1}))?;
     assert_eq!(ordinary.rate, 1.);
     Ok(())
@@ -120,8 +121,7 @@ fn compact_ranges_keep_explicit_choice_metadata_and_reject_bad_syntax() -> Resul
         },
     ] {
         let stored = serde_json::to_value(value)?;
-        assert!(stored.is_object());
-        assert_eq!(serde_json::from_value::<ValueRange>(stored)?, value);
+        observe!(stored.is_object(), serde_json::from_value::<ValueRange>(stored)? => value);
     }
     for invalid in [
         json!(true),
@@ -129,7 +129,7 @@ fn compact_ranges_keep_explicit_choice_metadata_and_reject_bad_syntax() -> Resul
         json!({"min":0}),
         json!({"min":0,"max":1,"mxa":2}),
     ] {
-        assert!(serde_json::from_value::<ValueRange>(invalid).is_err());
+        crate::check::unreadable::<ValueRange>(&invalid);
     }
     assert!(
         serde_json::from_value::<ValueRange>(json!({"min":2,"max":1}))?

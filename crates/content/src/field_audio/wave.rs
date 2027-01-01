@@ -8,7 +8,7 @@ impl Voice {
         Self::from_format(path, sample_rate, spec)
     }
 
-    pub(crate) fn from_format(
+    pub fn from_format(
         path: &str,
         sample_rate: Option<u32>,
         spec: crate::flac::Format,

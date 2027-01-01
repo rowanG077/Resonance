@@ -1,5 +1,5 @@
 //! Location lettering evaluated from the chosen image bank at runtime.
-use anyhow::{Result, ensure};
+use crate::prelude::*;
 
 // Caption banks have three shared layers and up to ten lettering tiles.
 const LETTERING_TILES: usize = 10;
@@ -12,6 +12,7 @@ const ORNAMENT_END: usize = ORNAMENT_PHASES * ORNAMENT_PHASE_TICKS;
 const MAIN_FADE_TICKS: usize = 32;
 const LETTER_DELAY: usize = 12;
 
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub struct Sprite {
     pub texture: usize,
     pub rect: [f32; 4],
@@ -25,10 +26,9 @@ pub fn frame(
     mut draw: impl FnMut(Sprite),
 ) -> Result<()> {
     let count = textures.len();
-    ensure!(
-        (FIRST_LETTER + 1..=FIRST_LETTER + LETTERING_TILES).contains(&count),
-        "invalid location caption image count"
-    );
+    (FIRST_LETTER + 1..=FIRST_LETTER + LETTERING_TILES)
+        .contains(&count)
+        .require("invalid location caption image count")?;
     let mut widths = [0_u32; FIRST_LETTER + LETTERING_TILES];
     for (width, size) in widths.iter_mut().zip(textures) {
         *width = size[0];
@@ -97,16 +97,20 @@ pub fn frame(
 }
 
 #[cfg(test)]
+fn capture(tick: usize, layers: [[u32; 2]; 3]) -> Result<Vec<Sprite>> {
+    let mut sprites = Vec::new();
+    let [bar, plate, letters] = layers;
+    frame([[144, 8], bar, plate, letters].into_iter(), tick, |s| {
+        sprites.push(s)
+    })?;
+    Ok(sprites)
+}
+#[cfg(test)]
 mod tests {
+    use super::capture;
     #[test]
     fn caption_width_is_not_limited_to_the_native_screen() {
-        let mut frame = Vec::new();
-        super::frame(
-            [[144, 8], [144, 512], [1024, 48], [800, 64]].into_iter(),
-            128,
-            |sprite| frame.push(sprite),
-        )
-        .unwrap();
+        let frame = capture(128, [[144, 512], [1024, 48], [800, 64]]).unwrap();
         assert_eq!(frame[0].rect, [-512., -4., 512., 4.]);
     }
 
@@ -114,11 +118,8 @@ mod tests {
     fn iselia_reveal_matches_the_paused_dolphin_controller() {
         // GQSEAF school grounds: remaining hold 129/190, phase 1, frame 2,
         // bar alpha 93; neither the main plate nor lettering has started.
-        let textures = [[144, 8], [144, 512], [400, 48], [192, 64]];
-        let mut frame = Vec::new();
-        super::frame(textures.into_iter(), 61, |sprite| frame.push(sprite)).unwrap();
-        assert_eq!(frame.len(), 5);
-        assert_eq!(frame[0].rect, [-200., -4., 200., 4.]);
+        let frame = capture(61, [[144, 512], [400, 48], [192, 64]]).unwrap();
+        resonance_content::observe!(frame.len() => 5, frame[0].rect => [-200., -4., 200., 4.]);
         for (sprite, (rect, uv, alpha)) in frame[1..].iter().zip([
             ([-264., -32., -200., 32.], [0., 80., 127., 120.], 93),
             ([-264., -32., -200., 32.], [0., 40., 127., 80.], 255),
@@ -138,18 +139,10 @@ mod tests {
 fn absent_caption_placeholder_keeps_every_visible_quad_and_tick() -> Result<()> {
     for width in [32, 64, 128, 256, 512, 1024] {
         for tick in 0..400 {
-            let visible = |blank| -> Result<Vec<_>> {
-                let mut output = Vec::new();
-                frame(
-                    [[144, 8], [256, 200], blank, [width, 64]].into_iter(),
-                    tick,
-                    |s| {
-                        if s.texture != 2 {
-                            output.push((s.texture, s.rect, s.uv, s.alpha));
-                        }
-                    },
-                )?;
-                Ok(output)
+            let visible = |blank| -> Result<Vec<Sprite>> {
+                let mut frame = capture(tick, [[256, 200], blank, [width, 64]])?;
+                frame.retain(|s| s.texture != 2);
+                Ok(frame)
             };
             assert_eq!(
                 visible([4, 48])?,

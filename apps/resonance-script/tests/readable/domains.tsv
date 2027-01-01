@@ -1,0 +1,32 @@
+formation_slots	if ((native::find_party_member((-65536 | 1)) == 2)) { result = 1; }	encoded(scenario::FormationSlotSelector::Slot1, -65536 | 1)	characters::CharacterId::Colette
+formation_slots	if ((native::get_title(2, 0) == 257)) { result = 1; }	characters::TitleId::ColetteFledglingChosen
+formation_slots	if ((native::field_system(13, 0) == 9)) { result = 1; }	characters::CharacterId::Kratos
+formation_slots	if ((native::field_system(14, 1) == 7)) { result = 1; }	argument: characters::CharacterId::Lloyd	characters::CharacterId::Presea
+formation_slots	result = native::field_system(17, 5);	argument: characters::CharacterId::Sheena
+formation_slots	result = native::field_system(17, 0);	argument: 0
+formation_slots	result = native::field_system(14, 10);	argument: 10
+ring_modes	result = native::configure_sorcerers_ring(13, 2);	RingLightningColor::Red	SorcerersRingMode::Lightning
+ring_modes	result = native::configure_sorcerers_ring(18, 2);	RingCallColor::Blue
+ring_modes	result = native::configure_sorcerers_ring(19, 1);	RingBubblePhase::Float
+ring_modes	if ((native::configure_sorcerers_ring(-1, 0) == 14)) { result = 1; }	SorcerersRingMode::Ice	SorcerersRingMode::Query
+quest_words	result = (globals[story::GlobalId::BookOfRegeneration] = 40000);	BookOfRegeneration] = story::BookOfRegenerationStage::ThodaStatueRetrievalPhase
+quest_words	result = (globals[story::GlobalId::LinkiteTree] = 40000);	LinkiteTree] = story::LinkiteTreeStage::LinkiteOcarinaReceived
+quest_words	result = (globals[story::GlobalId::LuinRebuilding] = 40000);	LuinRebuilding] = story::LuinRebuildingStage::WorldModelRestoredBoundary
+quest_words	if ((globals[story::GlobalId::BookOfRegeneration] < 50001)) { result = 0; }	story::BookOfRegenerationStage::ConsultationSynopsisUpperBound
+quest_words	if (((9000 + 1000) == globals[story::GlobalId::BookOfRegeneration])) { result = 0; }	encoded(story::BookOfRegenerationStage::HakonesiaImposterPursuitAgreed, 9000 + 1000)
+quest_words	result = (globals[story::GlobalId::LinkiteTree] = s32(30000));	LinkiteTree] = s32(story::LinkiteTreeStage::FluteConstructionPlanAgreed)
+quest_words	result = (globals[story::GlobalId::LinkiteTree] = 1500);	LinkiteTree] = 1500
+quest_words	result = (globals[story::GlobalId::LinkiteTree] = (globals[story::GlobalId::LinkiteTree] + 30000));	LinkiteTree] = globals[story::GlobalId::LinkiteTree] + 30000
+quest_words	result = (globals[story::GlobalId::BookOfRegeneration] += 1000);	BookOfRegeneration] += 1000
+quest_words	result = (globals[story::GlobalId::LuinDonationProgress] = 40000);	LuinDonationProgress] = 40000
+equipped_titles	result = native::set_equipped_title(999999, -1);	character_id: 999999
+equipped_titles	result = native::set_equipped_title(2, 257);	characters::CharacterId::Colette	title_id: characters::TitleId::ColetteFledglingChosen
+equipped_titles	if (native::set_equipped_title(2, -1) == 257) { result = 1; }	== characters::TitleId::ColetteFledglingChosen
+equipped_titles	result = native::get_actor_property(999999, 10);	actor_id: scenario::ActorSelector::Controlled
+trigger_geometry	native::create_automatic_line_trigger(491, u16(491), s32(73), s16(-1), (360 + 3), 13, 90, u16(850));	record_key: 491	x0: u16(491)	y0: s32(73)	z0: s16(-1)	x1: 360 + 3	height: u16(850)
+trigger_geometry	native::create_touch_line_trigger(999999, 491, 73, 13, 363, 90, 0, -1);	record_key: 999999
+trigger_geometry	native::create_confirmed_line_trigger(73, u16(491), s32(850), -1, 1, 2, 3, 4, 5, 6, 200);	record_key: 73	value_10: u16(491)	value_12: s32(850)	value_14: -1
+trigger_geometry	native::create_triangle_trigger(1, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100);	record_key: 1	x2: 70	y2: 80	z2: 90	height: 100
+trigger_geometry	native::remove_automatic_event_triggers(491);	native::remove_automatic_event_triggers(record_key: 491)
+trigger_geometry	native::remove_touch_triggers(999999);	native::remove_touch_triggers(record_key: 999999)
+trigger_geometry	native::remove_confirmed_triggers(73);	native::remove_confirmed_triggers(record_key: 73)

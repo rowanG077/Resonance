@@ -5,65 +5,21 @@ use resonance_battle::{ActorAvailability, BattleResult};
 #[test]
 #[ignore = "requires current party models and victory packages; no devices"]
 fn every_character_can_play_a_prepared_celebration() -> Result<()> {
-    let root = common::asset_root();
-
-    let library = resonance_content::library::Library::open(&root, &[])?;
-    let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
-    let mut snapshot = library.snapshot();
-    resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
-    let metadata = Files::from_snapshot(library.snapshot(), || false, diagnostics.clone())?;
-    let characters = Character::ALL;
-    let mut owners = Vec::new();
-    for character in characters {
-        let owner =
-            native_key::<resonance_content::characters::Entry>(&metadata, character as u32)?;
-        let costume = owned_key::<resonance_content::costumes::Entry>(
-            &metadata,
-            "bindings/costumes.jsonc",
-            &owner,
-            0,
-        )?;
-        let model = library
-            .catalogue::<resonance_content::costumes::Entry>()?
-            .get(&costume)?
-            .battle
-            .as_ref()
-            .context("native costume has no battle model")?;
-        let (selection, _) = resonance_content::battle_model::document::capture_party(
-            &mut snapshot,
-            model,
-            &diagnostics,
-            &|| false,
-        )?;
-        owners.push((owner, costume, selection));
-    }
-    let source = resonance_content::battle_victory::document::capture(
-        &mut snapshot,
-        owners
-            .iter()
-            .map(|(character, costume, path)| (character.clone(), costume.clone(), path)),
-        &diagnostics,
-        &|| false,
-    )?;
-    let files = Files::from_snapshot(snapshot, || false, diagnostics)?;
-    for (character, (owner, costume, _)) in characters.into_iter().zip(owners) {
-        let member = single_party_fixture(
-            &files,
-            &owner,
-            costume.clone(),
-            0,
-            party_setup(character as u32),
-        )?;
-        let (model, performances) = battle::victory::prepare(
-            &files,
-            &source,
-            owner.clone(),
-            costume,
-            member.model.as_deref().unwrap(),
-        )?;
-        let posture = battle::victory::prepare_posture(&files, owner.clone(), Some(&model))?;
+    let fixture = ColdEncounter::from_library(&common::try_library()?)?;
+    for character in Character::ALL {
+        let mut party = fixture.party_without_skills(&[character as u8], [0; 4])?;
+        let owner = party.formation[0].clone();
+        let index = formation_index(&party, 0)?;
+        party.members[index].costume = owned_key(&fixture.files, &owner, 0)?;
+        // The actual entrance has already bound the outfit's motions and posture.
+        let prepared = fixture
+            .capture(&party, 2)?
+            .prepare(fixture.options()?, |cue| Ok(Some(cue)))?;
+        let member = &prepared.core.actors()[0];
+        let model = model_for(&prepared.core, 0)?;
+        let performances = &prepared.results.performances;
         assert_eq!(performances.len(), 5);
-        for selected in &performances {
+        for selected in performances {
             let timeline = selected
                 .timeline
                 .as_ref()
@@ -72,20 +28,12 @@ fn every_character_can_play_a_prepared_celebration() -> Result<()> {
             enemy.side = Side::Enemy;
             enemy.hp = 0;
             enemy.availability = ActorAvailability::Dead;
-            let prepared = resonance_battle::PreparedBattle::new(
-                vec![
-                    (member.actor.clone(), Default::default()),
-                    (enemy, Default::default()),
-                ],
-                Default::default(),
-                1,
-            )?;
-            let actor = prepared.actor_ids().next().unwrap();
-            let mut live = prepared.finish()?;
+            let staged = stage([member.clone(), enemy])?;
+            let actor = staged.actor_ids().next().unwrap();
+            let mut live = staged.finish()?;
             let mut models = resonance_battle::Models::new(
                 live.actors(),
                 vec![Some(model.clone()), None],
-                Default::default(),
                 resonance_content::diagnostics::Diagnostics::new(true),
             )?;
             assert_eq!(live.recognize_result(), Some(BattleResult::Victory));
@@ -94,7 +42,7 @@ fn every_character_can_play_a_prepared_celebration() -> Result<()> {
                 &mut live,
                 actor,
                 &[(actor, owner.clone())],
-                std::slice::from_ref(&posture),
+                &prepared.results.postures,
                 battle::lifecycle::victory_selection::ColetteState::Normal,
             )?;
             let mut playing = battle::victory::Playing::start(&mut live, actor, selected)?;

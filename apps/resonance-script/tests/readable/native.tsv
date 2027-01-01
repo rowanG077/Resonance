@@ -1,0 +1,144 @@
+save_points	native::create_sealed_save_point(s16(850), u16(491), s32(73), u16(850));	unlock_flag: u16(story::StoryFlag::TrietRuins0220MemoryCircleUnlocked)	x: 850,	y: u16(491),	z: s32(73),
+save_points	native::create_sealed_save_point(0, 0, 0, (849 + 1));	encoded(story::StoryFlag::TrietRuins0220MemoryCircleUnlocked, 849 + 1)
+save_points	native::create_sealed_save_point(0, 0, 0, 9999);	unlock_flag: 9999
+save_points	result = 850;	result = 850;
+battle_music	result = native::start_battle(4, 13, 0, s16(-1), 0, 0, 0, 0, 0, 0, 0, 0);	music_id: s16(battle::BattleMusicSelection::Automatic)
+battle_music	result = native::start_battle(4, 13, 0, u16(0), 0, 0, 0, 0, 0, 0, 0, 0);	music_id: u16(battle::BattleMusicSelection::AutomaticEncodedZero)
+battle_music	result = native::start_battle(4, 13, 0, s32(87), 0, 0, 0, 0, 0, 0, 0, 0);	music_id: s32(music::MusicId::TheStruggleToSurvive)
+battle_music	result = native::start_battle(4, 13, 0, (86 + 1), 0, 0, 0, 0, 0, 0, 0, 0);	encoded(music::MusicId::TheStruggleToSurvive, 86 + 1)
+battle_music	result = native::start_battle(4, 13, 0, -2, 0, 0, 0, 0, 0, 0, 0, 0);	music_id: -2
+battle_music	result = native::start_battle(4, 13, 0, 32768, 0, 0, 0, 0, 0, 0, 0, 0);	music_id: 32768
+battle_music	result = native::start_battle(4, 13, 0, 65535, 0, 0, 0, 0, 0, 0, 0, 0);	music_id: 65535
+battle_music	result = native::start_battle(4, 13, 0, 30000, 0, 0, 0, 0, 0, 0, 0, 0);	music_id: 30000
+battle_music	result = -1;	result = -1;
+battle_music	result = 0;	result = 0;
+trigger_kinds	result = native::trigger_exists(u16(1), 1302);	u16(scenario::TriggerKind::Touch)
+trigger_kinds	result = native::trigger_exists(s32(2), 1302);	s32(scenario::TriggerKind::Automatic)
+trigger_kinds	result = native::trigger_exists(3, 1302);	kind: scenario::TriggerKind::Confirmed
+trigger_kinds	result = native::trigger_exists(0, 1302);	kind: 0
+trigger_kinds	result = native::trigger_exists(4, 1302);	kind: 4
+trigger_kinds	result = 3;	result = 3;
+dialogue_flags	native::configure_dialogue(0, 1, -2, 4, 0, 0, 0, 0);	flags: scenario::DialogueFlag::TimedClose
+dialogue_flags	native::configure_dialogue(0, u16(512), -2, 4, 0, 0, 0, 0);	flags: u16(scenario::DialogueFlag::Yellow)
+dialogue_flags	native::configure_dialogue(0, s32(513), -2, 4, 0, 0, 0, 0);	s32(flags(scenario::DialogueFlag::TimedClose, scenario::DialogueFlag::Yellow))
+dialogue_flags	native::configure_dialogue(0, s32(8704), -2, 4, 0, 0, 0, 0);	scenario::DialogueFlag::Yellow, 0x2000
+dialogue_flags	result = 512;	result = 512;
+treasure	native::create_treasure_chest(22, 2, 0, 0, 0, 0, 0);	treasure::TreasureFlag::TrietRuins0219LemonGel	items::ItemId::LemonGel
+treasure	native::create_treasure_chest(22, (1024 + 500), 0, 0, 0, 0, 0);	reward: treasure::TreasureRewardEncoding::GaldBase + 500
+treasure	native::create_treasure_chest(22, u16(1024), 0, 0, 0, 0, 0);	u16(treasure::TreasureRewardEncoding::GaldBase)
+treasure	result = native::is_treasure_opened(22);	treasure::TreasureFlag::TrietRuins0219LemonGel
+treasure	native::mark_treasure_opened(22);	treasure::TreasureFlag::TrietRuins0219LemonGel
+treasure	native::set_event_bit(22);	story::StoryFlag::RheairdsAvailable
+emotes	native::spawn_actor(1, 0, 0, 0, s16(13), 1, u16(0), s32(-1));	actor_id: characters::CharacterId::Lloyd	movement_kind: u16(scenario::ActorBehavior::Stationary)
+emotes	native::spawn_actor(-100, 0, 0, 0, 13, 999999, 0, native::random_mod(2));	yaw: scenario::EmoteId::Hearts	resource_id: scenario::ActorSelector::Controlled	speed_or_emote_duration: native::random_mod(
+emotes	native::spawn_actor(999999, 0, 0, 0, 13, 363, 0, native::random_mod(2));	actor_id: 999999	resource_id: 363	speed_or_emote_duration: native::random_mod(
+model_nodes	result = native::find_actor_node(999996,u16(50));	actor_id: scenario::ActorSelector::MainScenery	name_index: u16(50)
+model_nodes	result = native::find_actor_node(999998,memory::i32[0x810]);	actor_id: scenario::ActorSelector::ThirdScenery	name_index: memory::i32[0x0810]
+model_nodes	result = native::find_actor_node(999997,0);	actor_id: scenario::ActorSelector::SecondScenery
+model_nodes	result = native::find_actor_node(999980,2);	actor_id: scenario::ActorSelector::FourthScenery
+model_nodes	result = native::find_actor_node(999999,52);	actor_id: scenario::ActorSelector::Controlled	name_index: 52
+model_nodes	native::set_actor_node_visibility(999996,52,1);	node_index: 52
+model_nodes	native::set_actor_node_visibility(999999,-1,0);	actor_id: 999999, node_index: -1, visible: 0
+model_nodes	result = native::find_actor_body_part(999999,u16(2));	body_part: u16(scenario::BodyPartId::Spine1)
+model_nodes	result = native::find_actor_body_part(999996,(1 + 1));	encoded(scenario::BodyPartId::Spine1, 1 + 1)
+model_nodes	result = native::find_actor_body_part(2,56);	actor_id: characters::CharacterId::Colette	body_part: 56
+model_nodes	result = native::find_actor_body_part(0,2);	body_part: scenario::BodyPartId::Spine1
+attachments	native::read_actor_attachment(999999,84);	actor_id: scenario::ActorSelector::Controlled	bone_index: 84
+attachments	native::read_actor_attachment(999996,1);	actor_id: scenario::ActorSelector::MainScenery
+attachments	native::read_actor_attachment(999997,0);	actor_id: scenario::ActorSelector::SecondScenery
+attachments	native::read_actor_attachment(999998,memory::i32[0x810]);	actor_id: scenario::ActorSelector::ThirdScenery	bone_index: memory::i32[0x0810]
+attachments	native::read_actor_attachment(999980,84);	actor_id: scenario::ActorSelector::FourthScenery
+attachments	native::read_actor_attachment((1 + 0),84);	encoded(characters::CharacterId::Lloyd, 1 + 0)
+attachments	native::read_actor_attachment(5,0);	actor_id: characters::CharacterId::Sheena
+attachments	native::read_actor_attachment(1,-1);	actor_id: 1, bone_index: -1
+attachments	native::read_actor_attachment(999999,-1);	actor_id: 999999, bone_index: -1
+controllers	native::configure_actor_bone_rotation(999999,u16(2),84,s32(10),u16(20),s16(30));	actor_id: scenario::ActorSelector::Controlled	controller_slot: u16(scenario::BoneControllerSlot::Slot2)	bone_index: 84	rotation_x: s32(10)	rotation_z: u16(20)	rotation_y: s16(30)
+controllers	native::configure_actor_attachment(999996,(1 + 1),memory::i32[0x810],10,20,30,0);	actor_id: scenario::ActorSelector::MainScenery	encoded(scenario::BoneControllerSlot::Slot2, 1 + 1)	bone_index: memory::i32[0x0810]	duration: 0
+controllers	native::configure_actor_bone_scale(999998,7,84,-100,0,200,0);	actor_id: scenario::ActorSelector::ThirdScenery	controller_slot: scenario::BoneControllerSlot::Slot7	scale_x_percent: -100	scale_y_percent: 0	scale_z_percent: 200
+controllers	native::configure_actor_bone_rotation(1,99,-1,native::random_mod(2),0,0);	actor_id: 1	controller_slot: 99	bone_index: -1	rotation_x: native::random_mod(
+controllers	native::configure_actor_attachment(999999,99,-1,0,0,0,-1);	duration: -1
+controllers	native::configure_actor_bone_scale(1,99,-1,0,0,0,-1);	duration: -1
+controllers	native::configure_actor_attachment(4,8,84,0,0,0,1);	actor_id: characters::CharacterId::Raine	controller_slot: 8
+scenery	native::configure_scenery_animation(999980, s16(-1), u16(178), 0, -100, (2 | 8));	layer: scenario::SceneryLayer::FourthActor	channel: s16(scenario::SceneryAnimationChannel::Base)	resource_id: u16(resources::FieldAnimationId::UnassignedMotion178)	flags: scenario::AnimationFlag::Paused | scenario::AnimationFlag::Once
+scenery	native::configure_scenery_animation(999997, 0, (177 + 1), 1, 100, 1);	layer: scenario::SceneryLayer::SecondActor	encoded(resources::FieldAnimationId::UnassignedMotion178, 177 + 1)	flags: scenario::AnimationFlag::Default
+scenery	native::configure_scenery_animation(4, 3, -1179648, 0, 0, 0);	layer: scenario::SceneryLayer::Fourth	channel: scenario::SceneryAnimationChannel::Slot3	resource_id: -1179648	flags: scenario::AnimationFlag::None
+scenery	native::configure_scenery_animation(0, 4, 60000, 0, 100, 64);	layer: scenario::SceneryLayer::Default	channel: 4	resource_id: 60000	flags: 64
+scenery	native::configure_scenery_animation(999996, 2, -1179648, 0, 100, s32(65544));	layer: scenario::SceneryLayer::MainActor	flags: flags(scenario::AnimationFlag::Once, 0x10000)
+scenery	native::clear_scenery_animation(999980, -1);	layer: 999980
+scenery	native::seek_scenery_animation(999997, 0, 178);	layer: 999997	frame: 178
+scenery	native::set_scenery_animation_rate(999998, 1, -100);	layer: 999998
+scenery	native::clear_scenery_animation(4, 2);	layer: 4
+scenery	native::clear_scenery_animation(2, 3);	layer: scenario::SceneryLayer::Second
+scenery	native::seek_scenery_animation(3, -1, 10);	layer: scenario::SceneryLayer::Third
+scenery	native::set_scenery_animation_rate(999996, 0, 100);	layer: scenario::SceneryLayer::MainActor
+ring_station	native::create_ring_station(999999, u16(363), s32(13), s16(-1), 13, u16(363));	actor_id: 999999	x: u16(363)	y: s32(13)	z: s16(-1)	unused_4: 13	resource_id: u16(resources::FieldModelId::SorcerersRingStation)
+ring_station	native::create_ring_station(4, 0, 0, 363, (10 + 3), (360 + 3));	actor_id: 4	unused_4: 10 + 3	encoded(resources::FieldModelId::SorcerersRingStation, 360 + 3)
+ring_station	native::create_ring_station(100, 0, 0, 0, native::random_mod(2), memory::i32[0x810]);	unused_4: native::random_mod(	resource_id: memory::i32[0x0810]
+ring_station	native::create_ring_station(100, 0, 0, 0, 13, 60000);	resource_id: 60000
+ring_station	native::create_ring_station(100, 0, 0, 0, 13, 24);	resource_id: resources::BuiltinFieldModelId::Sphere
+ring_station	native::create_ring_station(100, 0, 0, 0, 13, -1);	resource_id: -1
+animation_slots	native::configure_actor_animation(1, -1, u16(12), 0, 8);	resource_index: u16(scenario::AnimationSlot::Idle)
+animation_slots	native::configure_actor_animation(1, -1, s16(0), 0, 8);	resource_index: s16(scenario::AnimationSlot::Default)
+animation_slots	native::configure_actor_animation(1, -1, (8 + 4), 0, 8);	encoded(scenario::AnimationSlot::Idle, 8 + 4)
+animation_slots	native::configure_actor_animation(1, 65536, u16(12), 0, 8);	resource_index: u16(12)
+animation_slots	native::configure_actor_animation(1, memory::i32[0x0810], s32(12), 0, 8);	resource_index: s32(12)
+animation_slots	native::configure_actor_animation(1, 0, s16(12), 0, 8);	resource_index: s16(12)
+animation_slots	native::configure_actor_animation(1, -2, 12, 0, 8);	resource_index: 12
+world_transfers	native::change_field(3000, s32(2), 0, 0, 2);	scenario::WorldTransferId::Standard	s32(locations::WorldLocationId::Iselia)
+world_transfers	native::change_field((3000 + 1), (260 + 7), 0, 0, 2);	encoded(scenario::WorldTransferId::Alternate, 3000 + 1)	encoded(locations::WorldLocationId::FoojiMountains, 260 + 7)
+world_transfers	native::change_field(5, 2, 0, 0, 2);	x: 2
+world_transfers	native::change_field(memory::i32[0x0810], 2, 0, 0, 2);	x: 2
+world_transfers	native::play_world_cinematic(514, 3000, 19, 0, 0, 2);	locations::WorldLocationId::ThodaGeyser
+world_transfers	native::play_world_cinematic(514, 5, 19, 0, 0, 2);	x_or_landmark: 19
+world_transfers	native::play_world_cinematic(514, memory::i32[0x0810], 19, 0, 0, 2);	x_or_landmark: 19
+overlays	result = native::resolve_script_resource(s32(68611));	packed_resource: resources::FieldOverlayId::RadialBurstForMod
+overlays	result = native::resolve_script_resource((68600 + 14));	encoded(resources::FieldOverlayId::OrnateRing, 68600 + 14)
+overlays	native::configure_actor_animation(1, 68611, 12, 10, 0);	resource_id: 68611
+overlays	result = native::resolve_script_resource(68612);	resources::FieldModelId::SigilSphere
+overlays	result = 68611;	result = 68611;
+sound_defaults	native::play_sound(30, s16(255), u16(255), s32(255));	pan_offset: 255	volume: u16(scenario::SoundVolume::FieldDefault)	binding_index: s32(scenario::SoundBinding::Unbound)
+sound_defaults	native::play_sound(-1, 0, 255, 0);	volume: 255
+sound_defaults	native::play_sound(-1, 0, 255, 255);	scenario::SoundBinding::Unbound
+sound_defaults	native::play_sound(memory::i32[0x0810], 0, 255, 4);	volume: 255
+sound_defaults	native::play_sound(30, 0, (250 + 5), (250 + 5));	encoded(scenario::SoundVolume::FieldDefault, 250 + 5)	encoded(scenario::SoundBinding::Unbound, 250 + 5)
+sound_defaults	native::play_sound(30, 0, -1, 65535);	volume: -1, binding_index: 65535
+sound_defaults	native::play_sound(30, 0, 511, 511);	volume: 511, binding_index: 511
+sound_defaults	native::play_sound(30, 0, 200, 4);	volume: 200, binding_index: 4
+sound_defaults	native::play_sound(30, 0, -80, 255);	volume: -80, binding_index: scenario::SoundBinding::Unbound
+sound_defaults	native::play_sound(30, 0, 255, memory::i32[0x0810]);	binding_index: memory::i32[0x0810]
+sound_defaults	native::play_sound(memory::i32[0x0810], 0, 255, 255);	volume: scenario::SoundVolume::FieldDefault
+sound_defaults	native::play_sound_simple(30, 255);	pan_offset: 255
+sound_defaults	native::configure_sound(255, 100, s16(255));	binding_index: 255, operation: scenario::SoundSlotOperation::Volume, value: scenario::SoundVolume::FieldDefault
+sound_defaults	native::configure_sound(0, 101, 255);	operation: scenario::SoundSlotOperation::Pan, value: 255
+sound_defaults	native::configure_sound(0, 102, 255);	operation: scenario::SoundSlotOperation::Stop, value: 255
+sound_defaults	native::configure_sound(0, 255, 255);	operation: 255, value: 255
+sound_defaults	native::configure_sound(0, memory::i32[0x0810], 255);	operation: memory::i32[0x0810], value: 255
+sound_defaults	result = 255;	result = 255;
+sound_controls	native::play_sound(-1, 0, 255, 0);	sound_id: scenario::SoundControl::StopSlot
+sound_controls	native::play_sound(s16(-1), 0, 255, 4);	s16(scenario::SoundControl::StopSlot)
+sound_controls	native::play_sound((0 - 1), 0, 255, (1 + 2));	encoded(scenario::SoundControl::StopSlot, 0 - 1)
+sound_controls	native::play_sound(-1, 0, 255, 255);	sound_id: -1
+sound_controls	native::play_sound(-1, 0, 255, memory::i32[0x0810]);	sound_id: -1
+sound_controls	native::play_sound_simple(-1, 0);	sound_id: -1
+sound_controls	native::audio_command(-1);	scenario::MusicControl::Stop
+sound_controls	native::configure_sound(0, s16(100), 75);	s16(scenario::SoundSlotOperation::Volume)
+sound_controls	native::configure_sound(0, 101, 0);	scenario::SoundSlotOperation::Pan
+sound_controls	native::configure_sound(4, (100 + 2), 0);	encoded(scenario::SoundSlotOperation::Stop, 100 + 2)
+sound_controls	native::configure_sound(0, 255, 0);	operation: 255
+sound_controls	result = -1;	result = -1;
+catalogues	native::yield_command(0, 1);	scenario::WaitCondition::Ticks
+catalogues	result = native::set_actor_property(999999, 10, 1);	scenario::ActorSelector::Controlled	scenario::ActorProperty::DisableGrounding
+catalogues	result = native::set_camera_property(10, 20);	scenario::CameraProperty::PositionMinY
+catalogues	native::set_camera_orbit(330,0,270,1510);	x_degrees: 330	distance: 1510
+catalogues	native::set_camera_target_actor(999999);	scenario::ActorSelector::Controlled
+catalogues	native::set_camera_target_offset(0,0,87);	z: 87
+catalogues	native::camera_path_command(19,999999,0,0,87,0);	scenario::CameraPathCommand::ReadAnglesToActor	x_or_value: scenario::ActorSelector::Controlled	timing_or_offset_z: 87
+catalogues	native::camera_path_command(14,999999,0,0,1,0);	x_or_value: 999999
+catalogues	native::configure_dialogue(0, s16(flags(scenario::DialogueFlag::AutoSide, scenario::DialogueFlag::Persistent)), -1, 1, 0, 0, u16(4), u16(5));	flags(scenario::DialogueFlag::Persistent, scenario::DialogueFlag::AutoSide)
+catalogues	native::learn_title(257);	characters::TitleId::ColetteFledglingChosen
+catalogues	native::learn_technique(1, 1);	techniques::TechniqueId::DemonFangLloyd
+catalogues	native::learn_recipe(0);	recipes::RecipeId::Sandwich
+catalogues	native::configure_ex_gem(1, 0, 1, 1);	characters::ExSkillId::Strong
+catalogues	result = native::set_equipped_title(2, 257);	characters::TitleId::ColetteFledglingChosen
+catalogues	result = native::load_portrait(851968);	skits::PortraitId::LloydNeutral
+catalogues	native::set_portrait_talking(1, 714523);	skits::PortraitTalkMode::Exclusive

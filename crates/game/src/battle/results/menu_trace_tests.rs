@@ -1,97 +1,8 @@
 //! Stock battle trace captured before unifying the command and editor runtimes.
 //! Replay physical and shared inputs through the lifecycle, without injected orders.
-use super::item_tests::{native_item, native_item_id};
-use super::tech_connections_tests::fixture_control;
-use super::test_support::{
-    PreparedFixture, command_visit, edge, enter_battle, native_fixture, native_session,
-};
-use super::*;
-use crate::{
-    battle::command::{self, Event, Input, View},
-    menu::{MenuAction, Page, script::test_controller},
-};
-use resonance_battle::{
-    ActionDefinitions, ActorSetup, CompanionDefinition, ControllerPort, PreparedBattle, item,
-};
-use resonance_content::battle_profile::{CompanionNormalSelection, CompanionPositioning};
-
-// The same stock row can be assigned a different battle policy by a mod.
-pub(super) fn fixture_with_effect(
-    effect: item::Effect,
-    enabled: u8,
-    prepare: impl FnOnce(&mut ActorSetup, &mut ActionDefinitions) -> Result<()>,
-) -> Result<PreparedFixture> {
-    let lens_id = native_item_id(native_session(), 37)?;
-    let mut f = native_fixture(
-        &[1, 2],
-        |party, session, menus| {
-            let lens = native_item(session, 37)?;
-            party.items = [(lens.clone(), 2)].into();
-            party.settings.battle_controls = [0; 4];
-            menus.items.get_mut(&lens).unwrap().battle_usable = true;
-            Ok(())
-        },
-        |mut actors, setup| {
-            setup.story = crate::menu::unison::UNLOCK_STORY as u32;
-            actors[1].control_slot = ControllerPort::Two;
-            actors[2].position = [100., 0., 0.];
-            let mut enemy = setup.enemies[0].clone();
-            enemy.actor = ActorId::from_index(actors.len())?;
-            setup.enemies.push(enemy);
-            actors.push(actors[2].clone());
-            actors[3].position = [200., 0., 0.];
-
-            // Live control and companion policies let Tech and Strategy commit normally.
-            let mut actions = ActionDefinitions::default();
-            let control = fixture_control(&mut actions);
-            let mut setups = vec![ActorSetup::default(); actors.len()];
-            for actor in &mut setups[..2] {
-                actor.control = Some(control.clone());
-                actor.companion = Some(CompanionDefinition {
-                    tactics: Default::default(),
-                    initial_policy: [0; 3],
-                    defaults: [1; 3],
-                    target_strategies: resonance_battle::TargetPolicy::PARTY,
-                    limits: Default::default(),
-                    positioning: CompanionPositioning {
-                        idle_arrival_distance: 1.,
-                        formation_radius: 2.,
-                        formation_occupancy_unit: 1.,
-                        approach_timeout_ticks: 1,
-                    },
-                    normal_selection: CompanionNormalSelection {
-                        airborne_target_height: 1.,
-                    },
-                });
-            }
-            prepare(&mut setups[0], &mut actions)?;
-            let user = Some(item::ActorDefinition {
-                motion: None,
-                quick: false,
-            });
-            PreparedBattle::new(actors.into_iter().zip(setups).collect(), actions, 1)?
-                .with_items(item::Definition {
-                    policies: Arc::new(
-                        [(
-                            lens_id,
-                            item::Policy {
-                                effect,
-                                records_gel_use: false,
-                                records_potion_use: false,
-                            },
-                        )]
-                        .into(),
-                    ),
-                    actors: vec![user, user, None, None],
-                    targets: vec![Default::default(); 4],
-                })?
-                .finish()
-        },
-    )?;
-    f.enable_commands(enabled)?;
-    enter_battle(&mut f.candidate, &mut f.battle)?;
-    Ok(f)
-}
+use super::{test_support::*, *};
+use crate::menu::script::test_controller;
+use resonance_battle::item;
 
 #[test]
 fn stock_battle_menu_replay() -> Result<()> {
@@ -111,37 +22,30 @@ fn stock_battle_menu_replay() -> Result<()> {
         Closed,
     }
 
-    let lens_id = native_item_id(native_session(), 37)?;
-    let lens = native_item(native_session(), 37)?;
+    let (lens, lens_id) = native_item_with_id(native_session(), 37)?;
     let mut f = fixture_with_effect(item::Effect::Scan, u8::MAX, |_, _| Ok(()))?;
     let mut tick = 0;
     let mut visit = |input: Input, expected: Screen, cues: &[Event]| -> Result<()> {
         tick += 1;
-        let (frame, events) = command_visit(&mut f, input)?;
-        let ui = || &f.candidate.command_script().unwrap().ui;
-        let view = match f.lifecycle.command_frame().map(|v| v.view) {
+        let (frame, events) = f.command(input)?;
+        let ui = || &f.live().command_script().unwrap().ui;
+        let view = match f.lifecycle.commands().frame().map(|v| v.visible()) {
             None => Closed,
             Some(View::Strip) => Strip(ui().get("menu::battle_state::selected", 0)),
-            Some(View::Editor(Page::Tech)) => {
-                Tech(f.candidate.editor_value("menu::tech_state::focus"))
-            }
-            Some(View::Editor(Page::Unison)) => {
-                Unison(f.candidate.editor_value("menu::unison_state::slot"))
-            }
+            Some(View::Editor(Page::Tech)) => Tech(f.ui_value("menu::tech_state::focus")),
+            Some(View::Editor(Page::Unison)) => Unison(f.ui_value("menu::unison_state::slot")),
             Some(View::Editor(Page::Strategy)) => {
-                Strategy(f.candidate.editor_value("menu::strategy_state::view.fade"))
+                Strategy(f.ui_value("menu::strategy_state::view.fade"))
             }
-            Some(View::Editor(Page::Equip)) => {
-                Equip(f.candidate.editor_value("menu::equip_state::fade"))
-            }
-            Some(View::Inventory(list)) => {
-                assert_eq!(list.rows.len(), 1);
-                assert!(list.rows[0].battle_supported);
-                assert_eq!((list.rows[0].id, list.rows[0].count), (lens_id, 2));
+            Some(View::Editor(Page::Equip)) => Equip(f.ui_value("menu::equip_state::fade")),
+            Some(View::Inventory(list, _)) => {
+                assert_eq!(list.len(), 1);
+                assert!(list[0].battle_supported);
+                assert_eq!((list[0].id, list[0].count), (lens_id, 2));
                 Inventory(ui().get("menu::items_state::page_fade", -1))
             }
-            Some(View::User(_)) => User(ui().get("menu::battle_state::actor", 0)),
-            Some(View::Enemy { target }) => Target(target.index()),
+            Some(View::User(..)) => User(ui().get("menu::battle_state::actor", 0)),
+            Some(View::Enemy { target, .. }) => Target(target.index()),
             other => anyhow::bail!("unexpected view on tick {tick}: {other:?}"),
         };
         assert_eq!(
@@ -149,7 +53,7 @@ fn stock_battle_menu_replay() -> Result<()> {
             (expected, true, cues),
             "menu tick {tick}"
         );
-        assert_eq!(f.candidate.party.items[&lens], 2);
+        assert_eq!(f.live().party.items[&lens], 2);
         Ok(())
     };
 
@@ -210,28 +114,24 @@ fn stock_battle_menu_replay() -> Result<()> {
     visit(accept, Closed, &[Cue(2), VoiceStreamsPaused(false)])?;
 
     assert_eq!(f.battle.actors()[0].control, Control::SemiAuto);
-    assert_eq!(f.candidate.party.settings.battle_controls, [1, 0, 0, 0]);
-    assert_eq!(f.candidate.party.members[0].strategy, [1, 0, 0]);
-    assert_eq!(
-        f.battle.companion_choices(f.candidate.setup.actors[0].0),
-        Some([1, 0, 0])
-    );
-    let enemy = &f.candidate.setup.enemies[1];
+    assert_eq!(f.live().party.settings.battle_controls, [1, 0, 0, 0]);
+    assert_eq!(f.live().party.members[0].strategy, [1, 0, 0]);
+    assert_eq!(f.battle.companion_choices(f.leader()), Some([1, 0, 0]));
+    let enemy = &f.live().setup.enemies[1];
     let monster = enemy.reward.monster.clone();
     let queued = item::Release {
-        user: f.candidate.setup.actors[1].0,
+        user: f.actor_id(1),
         target: enemy.actor,
         item: lens_id,
     };
     for _ in 0..20 {
-        assert_eq!(f.battle.pending_item(), Some(queued));
-        assert_eq!(f.candidate.party.items[&lens], 2);
-        let (frame, events) = command_visit(&mut f, idle)?;
+        observe!(f.battle.pending_item() => Some(queued), f.live().party.items[&lens] => 2);
+        let (frame, events) = f.command(idle)?;
         assert!(!frame.clock.paused() && events.is_empty());
     }
     assert_eq!(f.battle.pending_item(), None);
-    assert_eq!(f.candidate.party.items[&lens], 1);
-    assert!(f.candidate.party.monsters[&monster].scanned);
+    assert_eq!(f.live().party.items[&lens], 1);
+    assert!(f.live().party.monsters[&monster].scanned);
     assert_eq!(f.field.items[&lens], 2);
     Ok(())
 }
@@ -243,27 +143,21 @@ fn pick_next() -> Input {
     }
 }
 
-fn open_items(effect: item::Effect, from: &str, to: &str) -> Result<PreparedFixture> {
+fn open_items(effect: item::Effect, from: &str, to: &str) -> Result<Scenario> {
     let mut f = fixture_with_effect(effect, u8::MAX, |_, _| Ok(()))?;
     let catalog = test_controller("battle_controls", from, to)?;
-    f.candidate.set_menu_scripts(Arc::new(catalog));
+    f.lifecycle.live_mut().set_menu_scripts(Arc::new(catalog));
     f.open_command(command::Command::Items)?;
     Ok(f)
 }
 
-fn choose_item(f: &mut PreparedFixture) -> Result<()> {
-    let idle = Input::default();
-    assert!(matches!(f.view(), View::Inventory(_)));
-    for _ in 0..10 {
-        command_visit(f, idle)?;
-    }
+fn choose_item(f: &mut Scenario) -> Result<()> {
+    assert!(matches!(f.view(), View::Inventory(..)));
+    f.idle(10)?;
     let mut input = Input::shared(MenuAction::Confirm);
     input.controller = ControllerPort::Two;
-    assert_eq!(command_visit(f, input)?.1, [Event::Cue(2)]);
-    for _ in 0..11 {
-        command_visit(f, idle)?;
-    }
-    Ok(())
+    assert_eq!(f.command(input)?.1, [Event::Cue(2)]);
+    f.idle(11)
 }
 
 #[test]
@@ -272,30 +166,36 @@ fn the_same_item_row_can_require_an_ally_or_queue_immediately() -> Result<()> {
     let item = native_item_id(native_session(), 37)?;
     let idle = Input::default();
     let accept = Input::confirm();
-    for effect in [Effect::Recover { hp: 20, tp: 0 }, Effect::Hourglass] {
+    for effect in [
+        Effect::Recover {
+            hp: 20,
+            tp: 0,
+            party: false,
+        },
+        Effect::Hourglass,
+    ] {
         let mut f = open_items(effect, "", "")?;
-        let user = f.candidate.setup.actors[0].0;
-        command_visit(&mut f, accept)?;
+        let user = f.leader();
+        f.command(accept)?;
         choose_item(&mut f)?;
-        let target = if matches!(effect, Effect::Recover { .. }) {
-            assert!(matches!(f.view(), View::Ally(_)));
+        let target = if matches!(effect, Effect::Recover { party: false, .. }) {
+            assert!(matches!(f.view(), View::Ally(..)));
             assert!(f.battle.pending_item().is_none());
             let mut back = idle;
             back.cancel_y = edge();
-            command_visit(&mut f, back)?;
+            f.command(back)?;
             choose_item(&mut f)?;
-            command_visit(&mut f, pick_next())?;
-            command_visit(&mut f, accept)?;
-            f.candidate.setup.actors[1].0
+            f.command(pick_next())?;
+            f.command(accept)?;
+            f.actor_id(1)
         } else {
             user
         };
-        assert_eq!(
-            f.battle.pending_item(),
-            Some(item::Release { user, target, item })
+        observe!("committed item choice";
+            f.battle.pending_item() => Some(item::Release { user, target, item });
+            f.lifecycle.commands().frame().is_none();
+            f.lifecycle.take_menu_failure().is_none();
         );
-        assert!(f.lifecycle.command_frame().is_none());
-        assert!(f.lifecycle.take_menu_failure().is_none());
     }
     Ok(())
 }
@@ -308,42 +208,38 @@ fn script_can_choose_inventory_before_user_and_still_needs_live_stock() -> Resul
         "fn first_picker() -> Request {\n    return Request::User;",
         "fn first_picker() -> Request {\n    return Request::Inventory;",
     )?;
-    let item = native_item_id(native_session(), 37)?;
-    let lens = native_item(native_session(), 37)?;
-    let idle = Input::default();
+    let (lens, item) = native_item_with_id(native_session(), 37)?;
     let accept = Input::confirm();
     choose_item(&mut f)?;
-    assert!(matches!(f.view(), View::User(_)));
+    assert!(matches!(f.view(), View::User(..)));
     assert!(f.battle.pending_item().is_none());
-    command_visit(&mut f, pick_next())?;
-    assert_eq!(command_visit(&mut f, accept)?.1, [Cue(2)]);
+    f.command(pick_next())?;
+    assert_eq!(f.command(accept)?.1, [Cue(2)]);
     assert!(matches!(f.view(), View::Enemy { .. }));
-    assert_eq!(command_visit(&mut f, Input::step(1))?.1, [Cue(108)]);
-    let user = f.candidate.setup.actors[1].0;
-    let target = f.candidate.setup.enemies[1].actor;
-    assert_eq!(f.view(), View::Enemy { target });
+    assert_eq!(f.command(Input::step(1))?.1, [Cue(108)]);
+    let user = f.actor_id(1);
+    let target = f.live().setup.enemies[1].actor;
+    assert_eq!(
+        f.view(),
+        View::Enemy {
+            target,
+            draft: command::Draft { user, item }
+        }
+    );
 
     // A validated draft cannot reserve an item after its stack disappears.
-    f.candidate.party.items.remove(&lens);
-    assert_eq!(command_visit(&mut f, accept)?.1, [Cue(4)]);
-    assert!(f.battle.pending_item().is_none());
-    f.candidate.party.items.insert(lens.clone(), 2);
-    assert_eq!(
-        command_visit(&mut f, accept)?.1,
-        [Cue(2), VoiceStreamsPaused(false)]
+    f.lifecycle.live_mut().party.items.remove(&lens);
+    observe!(f.command(accept)?.1 => [Cue(4)], f.battle.pending_item().is_none());
+    f.lifecycle.live_mut().party.items.insert(lens.clone(), 2);
+    observe!("restored Lens stack";
+        f.command(accept)?.1 => [Cue(2), VoiceStreamsPaused(false)];
+        f.battle.pending_item() => Some(item::Release { user, target, item });
+        f.live().party.items[&lens] => 2;
     );
-    assert_eq!(
-        f.battle.pending_item(),
-        Some(item::Release { user, target, item })
-    );
-    assert_eq!(f.candidate.party.items[&lens], 2);
-    for _ in 0..20 {
-        command_visit(&mut f, idle)?;
-    }
-    assert_eq!(f.candidate.party.items[&lens], 1);
-    assert!(f.battle.item_cooldown() > 0);
-    command_visit(&mut f, Input::open())?;
-    assert_eq!(command_visit(&mut f, accept)?.1, [Cue(4)]);
+    f.idle(20)?;
+    observe!(f.live().party.items[&lens] => 1, f.battle.item_cooldown() > 0);
+    f.command(Input::open())?;
+    assert_eq!(f.command(accept)?.1, [Cue(4)]);
     assert_eq!(f.view(), View::Strip);
     assert!(f.battle.pending_item().is_none());
     assert!(f.lifecycle.take_menu_failure().is_none());
@@ -357,11 +253,11 @@ fn requesting_a_target_without_an_item_cannot_queue_or_leave_the_picker() -> Res
         "request = after_picker(Request::User);",
         "request = Request::Target;",
     )?;
-    let (_, cues) = command_visit(&mut f, Input::confirm())?;
+    let (_, cues) = f.command(Input::confirm())?;
     assert_eq!(cues, [Event::Cue(4)]);
-    assert!(matches!(f.view(), View::User(_)));
+    assert!(matches!(f.view(), View::User(..)));
     assert!(f.battle.pending_item().is_none());
-    command_visit(&mut f, Input::cancel())?;
+    f.command(Input::cancel())?;
     assert_eq!(f.view(), View::Strip);
     Ok(())
 }

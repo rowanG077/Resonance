@@ -1,50 +1,52 @@
 //! Bind just the selected action against the resident battle data. The menu
 //! needs no formation, inventory, opponents, audio player or battle state.
-use super::{Appearance, Common, RenderModel};
+use super::{Appearance, Arte, Common};
 use crate::battle::{
-    self, EffectResource,
+    self, EffectSelection,
     encounter::{
-        assets::SelectedArtes,
-        preparation::{Handles, PartyArt},
+        assets::SceneBanks,
+        outfit::{Fitting, PartyArt},
+        preparation::Artwork,
         render,
-        resources::Resources,
+        resources::{Resources, weapon_bank},
     },
 };
-use anyhow::{Context, Result};
-use resonance_battle::{ActionExecution, ArteScene, ModelDefinition, ResourceId, TechniqueTarget};
+use crate::prelude::*;
+use resonance_battle::{ActionDefinition, ArteScene, ModelDefinition, ResourceId, TechniqueTarget};
 use resonance_content::{
-    action, arte, battle_audio,
-    battle_effect::{EffectOperation, Tints, declaration::Declaration, document as effects},
-    battle_model::{Attachment, ModelPart},
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    action,
+    battle_effect::document as effects,
+    battle_model::{Attachment, SharedPart},
+    field_audio,
 };
 
 pub(super) struct PreparedAction {
-    pub execution: ActionExecution,
-    pub resources: battle::ActionResources,
-    pub models: Vec<RenderModel>,
+    pub definition: ActionDefinition,
+    pub effects: resonance_battle::Effects,
     pub cast: Option<battle::feedback::CastingFeedback>,
     pub contacts: Option<battle::contact_audio::ContactAudio>,
-    pub audio: battle_audio::Selection,
-    pub tints: Option<Arc<Tints>>,
 }
 
 pub(super) fn prepare(
     common: &Common,
     appearance: &Appearance,
-    key: &arte::document::Key,
+    arte: Arte<'_>,
     art: &PartyArt<'_>,
-    equipment: &[Attachment],
+    equipment: &[Arc<Attachment>],
     definition: &mut Arc<ModelDefinition>,
-    handles: &mut Handles,
-) -> Result<Option<PreparedAction>> {
+    output: &mut Artwork<'_>,
+) -> Result<
+    Option<(
+        PreparedAction,
+        Vec<render::RenderEffect>,
+        field_audio::Selection,
+    )>,
+> {
     let files = &common.files;
     let rules = &common.rules;
-    let entry = rules.techniques.entries().get(key)?;
-    let action = files.resource(&entry.action)?;
+    let key = arte.key;
+    let entry = arte.entry;
+    let action = common.actions.get(&entry.action)?;
     if matches!(action.execution, action::Execution::Unavailable) {
         return Ok(None);
     }
@@ -55,104 +57,66 @@ pub(super) fn prepare(
         .battle
         .as_ref()
         .context("missing menu battle profile")?;
-    let mut selection = SelectedArtes::default();
-    selection.select(library, &rules.techniques, key)?;
-    let mut motions = battle::authored::MotionBindings::default();
-    motions.bind(
-        files,
-        &entry.action,
-        action,
-        Some(profile),
-        &art.source.null_motions,
-        definition,
-    )?;
-    let mut bank = |bank| EffectResource {
-        bank,
-        resource: handles.resource(),
-        members: Vec::new(),
-        models: BTreeMap::new(),
-    };
-    let mut arte_scenes = BTreeMap::new();
-    for (id, scene_key) in selection.scenes {
-        let scene = common
-            .scenes
-            .get(&scene_key)
-            .with_context(|| format!("missing preview scene {scene_key} for {key}"))?;
-        let scene = scene.map_bank(|source| Ok(source.clone().map(|source| bank(Some(source)))))?;
-        arte_scenes.insert(id, scene);
+    let mut selection = action::Selection::default();
+    selection.include(library, key, Some(profile))?;
+    let scenes = SceneBanks {
+        artes: selection.resolve_scenes(&common.scenes)?,
+        authored: common.authored.clone(),
+        unison: BTreeMap::new(),
+        entrances: BTreeMap::new(),
     }
-    let mut authored_effects = BTreeMap::new();
-    // Named effects may also be reached through a projectile or rebound.
-    for (key, _) in files.catalogue::<action::Effect>()?.iter() {
-        if let Some(source) = common.banks.get(&key.entry_path()) {
-            authored_effects.insert(key.clone(), bank(Some(source.clone())));
-        }
-    }
-    let common_effects = bank(common.banks.get(effects::COMMON).cloned());
-    let techniques = bank(common.banks.get(effects::TECHNIQUES).cloned());
-    let mut models = Vec::new();
+    .try_map(|bank| -> Result<_> { output.reserve_bank(Some(&bank)) })?;
+    let common_effects = output.reserve_bank(common.banks.get(effects::COMMON))?;
+    let techniques = output.reserve_bank(common.banks.get(effects::TECHNIQUES))?;
     let mut skill_weapons = BTreeMap::new();
-    for (&id, scene) in &arte_scenes {
-        if let ArteScene::Skill(id) = id
-            && let Some(weapon) = &scene.choreography.weapon
-            && battle::authored::equips_skill_weapon(action, profile)
-        {
-            let member = rules.party.member(&appearance.who)?;
-            let prepared = art.equipment(
-                member.combat.weapon_attachment,
-                weapon,
-                false,
-                handles,
-                |_, _| Ok(None),
-            )?;
-            models.extend(prepared.models);
-            skill_weapons.insert((appearance.who.clone(), id), prepared.weapons);
+    for id in selection.skill_weapons {
+        if let Some(weapon) = &scenes.artes[&ArteScene::Skill(id)].choreography.weapon {
+            skill_weapons.insert(id, art.fit(output, weapon, Fitting::Weapon)?);
         }
     }
-    let actions = BTreeMap::from([(entry.action.clone(), action.clone())]);
     let tints = battle::effect_program::load_tints(files)?;
-    let mut feedback = battle::feedback::Feedback::default();
-    let mut audio = battle_audio::Selection::default();
-    let mut sound = |id| common.audio.collect(&mut audio, files.diagnostics(), id);
+    let mut audio = field_audio::Selection::default();
+    let mut sound = |id| common.audio.collect(&mut audio, id);
     let voices = battle::voice::Resolver::new(files, &rules.party, [])?;
     let mut resources = Resources {
         files,
-        menus: None,
-        costumes: BTreeMap::from([(&appearance.who, &appearance.costume)]),
-        enemies: &[],
-        catalogue: &rules.techniques,
-        recoil: &battle::recoil::Parameters::from_table(rules.recoil.clone()),
-        party_null_motions: BTreeMap::from([(appearance.who.clone(), &art.source.null_motions)]),
-        projectiles: &rules.projectiles,
+        encounter: None,
+        rules,
         item_policies: Default::default(),
-        tints: tints.as_deref(),
         voices: &voices,
         common: common_effects,
         techniques,
-        authored_effects,
-        actions: &actions,
-        authored_motions: &motions,
-        unison_scenes: BTreeMap::new(),
-        enemy_effects: BTreeMap::new(),
-        arte_scenes,
-        skill_weapons,
-        prepared: Default::default(),
-        feedback: &mut feedback,
+        scenes,
+        actions: &common.actions,
+        authored_motions: Default::default(),
+        enemy_effects: Vec::new(),
+        definitions: Default::default(),
+        prepared: std::mem::take(&mut output.banks),
+        feedback: battle::feedback::Feedback {
+            tints,
+            ..Default::default()
+        },
         spells: BTreeMap::new(),
         sound: &mut sound,
     };
-    let mut bindings = battle::ActionDefinitions::default();
-    let selected = resources.prepare_techniques(
-        &appearance.who,
-        Some(definition),
-        profile,
-        None,
-        std::slice::from_ref(key),
-        &mut bindings,
+    resources.install_motions(
+        Some(Arc::make_mut(definition)),
+        &selection.actions,
+        Some(&selection.local_slots),
+        &art.source.null_motions,
     )?;
-    let id = selected
-        .into_values()
-        .next()
+    let owner = battle::model::ModelSource::Party(appearance.who.clone());
+    let performer = battle::martial::Performer {
+        source: &owner,
+        profile,
+        guard: rules.party.member(&appearance.who)?.special_guard.as_ref(),
+        form: None,
+        costume: &appearance.costume,
+        null_motions: &art.source.null_motions,
+        skills: &skill_weapons,
+    };
+    let id = resources
+        .prepare_technique(performer, Some(definition), arte)?
         .with_context(|| format!("no action for {} using {key}", appearance.who))?;
     // One selected action can bind at most one thrown weapon model.
     let thrown = selection
@@ -160,30 +124,19 @@ pub(super) fn prepare(
         .into_iter()
         .next()
         .and_then(|(skill, slot)| {
-            let resource = match skill {
-                Some(id) => {
-                    resources
-                        .arte_scenes
-                        .get(&ArteScene::Skill(id))?
-                        .bank
-                        .as_ref()?
-                        .resource
-                }
-                None => resources.techniques.resource,
-            };
-            let part = equipment.iter().find_map(|item| match item {
-                Attachment::Weapon(weapon) => weapon.parts.get(&0),
-                _ => None,
-            })?;
+            let resource = weapon_bank(&resources.scenes.artes, resources.techniques, skill)?;
+            let part = equipment
+                .iter()
+                .filter(|item| !item.shield())
+                .find_map(|item| item.model.as_ref()?.parts.get(&0))?;
             Some((resource, slot, part))
         });
-    for request in resources.prepared.effects.values_mut() {
-        bind_models(common, art, request, thrown, handles, &mut models)?;
+    for (&resource, request) in &mut resources.prepared.0 {
+        bind_models(resource, request, thrown, output)?;
     }
     // The passive opponent cannot attack or guard. Only prepare the
     // performer's possible impact sounds, excluding unrelated reaction lines.
     let contacts = if entry.rules.capabilities.target == TechniqueTarget::Enemy {
-        let owner = battle::model::ModelSource::Party(appearance.who.clone());
         let contacts = battle::contact_audio::prepare(&voices, &[owner], |id| Ok(Some(id)))?;
         let weapon = appearance
             .weapon
@@ -193,7 +146,7 @@ pub(super) fn prepare(
             .elements
             .into_iter()
             .flatten()
-            .chain(contacts.actors[0].neutral)
+            .chain(contacts.neutral[0])
             .chain(weapon.copied())
         {
             (resources.sound)(id)?;
@@ -202,71 +155,46 @@ pub(super) fn prepare(
     } else {
         None
     };
-    Ok(Some(PreparedAction {
-        execution: bindings[id].execution.clone(),
-        resources: resources.prepared,
-        models,
-        cast: feedback.casting.remove(&id),
+    let (banks, render) = resources.publish_effects(&common.effect_programs)?;
+    let action = PreparedAction {
+        definition: resources.definitions[id].clone(),
+        effects: resonance_battle::Effects::new(banks, None, 1, files.diagnostics().clone())?,
+        cast: resources
+            .feedback
+            .actions
+            .remove(&id)
+            .and_then(|action| action.cast.map(|cast| *cast)),
         contacts,
-        audio,
-        tints,
-    }))
+    };
+    Ok(Some((action, render, audio)))
 }
 
 /// A resident bank contains models shared by many unrelated spells. Only
 /// publish templates that the selected programs and their children can spawn.
 fn bind_models(
-    common: &Common,
-    art: &PartyArt<'_>,
-    request: &mut EffectResource,
-    thrown: Option<(ResourceId, u8, &ModelPart)>,
-    handles: &mut Handles,
-    models: &mut Vec<RenderModel>,
+    resource: ResourceId,
+    request: &mut EffectSelection,
+    thrown: Option<(ResourceId, u8, &SharedPart)>,
+    output: &mut Artwork<'_>,
 ) -> Result<()> {
-    let Some(source) = request.bank.as_deref() else {
+    let Some(source) = request.source.as_deref() else {
         return Ok(());
     };
-    let mut slots = BTreeSet::new();
-    for &member in &request.members {
-        for event in source
-            .programs
-            .get(usize::from(member))
-            .into_iter()
-            .flatten()
-        {
-            if let EffectOperation::Spawn {
-                particle, birth, ..
-            } = &event.operation
-                && let Some(Declaration::ModelParticle { binding, .. }) =
-                    source.actors.get(usize::from(*particle))
-            {
-                slots.insert(binding.slot);
-                if let Some(range) = birth.model {
-                    slots.extend(range.min as u8..=range.max as u8);
-                }
+    for &slot in &request.slots {
+        use render::EffectModel;
+        let (part, style) = match thrown {
+            Some((id, weapon, part)) if id == resource && weapon == slot => {
+                (part, EffectModel::Equipment)
             }
-        }
-    }
-    for slot in slots {
-        let weapon =
-            thrown.filter(|&(resource, index, _)| resource == request.resource && index == slot);
-        let part = weapon
-            .map(|(_, _, part)| part)
-            .or_else(|| source.art.as_ref()?.models.get(&slot));
-        if let Some(part) = part
-            && let Some((model, mut render)) = render::effect_model(
-                art.files,
-                part,
-                handles.resource(),
-                weapon.is_some(),
-                &common.effect_models,
-            )?
-        {
-            if weapon.is_none() {
-                render.suppressed_nodes = render::suppressed_body_nodes(&part.rig.skeleton, false);
+            _ => {
+                let Some(part) = source.art.as_ref().and_then(|art| art.models.get(&slot)) else {
+                    continue;
+                };
+                (part, EffectModel::Scene)
             }
+        };
+        if let Some(model) = output.effect_model(part, style)? {
             request.models.insert(slot, model);
-            models.push(render);
         }
     }
     Ok(())

@@ -1,4 +1,4 @@
-use super::{ARENA_RADIUS, Actor, ActorId, distance, planar_length};
+use super::*;
 use anyhow::Result;
 
 const BODY_SPACING: f32 = 8.;
@@ -19,8 +19,8 @@ pub(super) fn clear_position(
     let cell = |position: [f32; 3]| {
         [position[0], position[2]].map(|value| (value / POSITION_CELL_SIZE) as i16)
     };
-    let origin = cell(actors[owner.index()].position);
-    let target = cell(actors[target.index()].position);
+    let origin = cell(actors[owner].position);
+    let target = cell(actors[target].position);
     let limit = (ARENA_RADIUS / POSITION_CELL_SIZE) as i16;
     for radius in 1..=limit + 1 {
         let span = (radius + 1) as u16;
@@ -37,13 +37,8 @@ pub(super) fn clear_position(
                     return false;
                 }
                 let center = cell(actor.position);
-                let radius = i16::from(
-                    actor
-                        .movement
-                        .steering
-                        .positioning_radius
-                        .min(MAX_OCCUPIED_RADIUS),
-                );
+                let cells = actor.movement.steering.positioning_radius;
+                let radius = i16::from(cells.min(MAX_OCCUPIED_RADIUS));
                 (0..2).all(|axis| (center[axis] - candidate[axis]).abs() <= radius)
             });
             if !occupied && distance(target) > distance(origin) {
@@ -65,16 +60,9 @@ pub(super) fn clear_position(
 /// Prefer the requested position, then the nearest clear side of an obstructing body.
 /// Returning None leaves the actor in place when the neighborhood is fully occupied.
 pub(super) fn select(actors: &[Actor], owner: ActorId, preferred: [f32; 3]) -> Option<[f32; 3]> {
-    let actor = &actors[owner.index()];
+    let actor = &actors[owner];
     let radius = (ARENA_RADIUS - actor.body_radius() - BODY_SPACING).max(0.);
-    let clamp = |mut point: [f32; 3]| {
-        point[1] = 0.;
-        let length = planar_length(point);
-        if length > radius {
-            point = point.map(|v| v * radius / length);
-        }
-        point
-    };
+    let clamp = |point| clamp_arena(point, radius);
     let obstacles: Vec<_> = actors
         .iter()
         .enumerate()
@@ -83,14 +71,10 @@ pub(super) fn select(actors: &[Actor], owner: ActorId, preferred: [f32; 3]) -> O
         })
         .map(|(_, other)| (other, clearance(actor, other)))
         .collect();
-    let clear = |point: [f32; 3]| {
-        obstacles.iter().all(|(other, radius)| {
-            planar_length([
-                point[0] - other.position[0],
-                0.,
-                point[2] - other.position[2],
-            ]) >= *radius
-        })
+    let clear = |point| {
+        obstacles
+            .iter()
+            .all(|(other, r)| planar_gap(point, other.position) >= *r)
     };
     let preferred = clamp(preferred);
     if clear(preferred) {
@@ -110,12 +94,7 @@ pub(super) fn select(actors: &[Actor], owner: ActorId, preferred: [f32; 3]) -> O
             })
         })
         .filter(|&point| clear(point))
-        .min_by(|a, b| {
-            let gap = |point: &[f32; 3]| {
-                planar_length([point[0] - preferred[0], 0., point[2] - preferred[2]])
-            };
-            gap(a).total_cmp(&gap(b))
-        })
+        .min_by(|a, b| planar_gap(*a, preferred).total_cmp(&planar_gap(*b, preferred)))
 }
 
 #[cfg(test)]
@@ -124,8 +103,7 @@ mod tests {
     use crate::{ActorAvailability, Side, tests::actor};
 
     fn body(side: Side, position: [f32; 3], radius: f32) -> Actor {
-        let mut actor = actor(side);
-        actor.position = position;
+        let mut actor = actor(side).at(position);
         actor.body.collider = Some(crate::Collider::sphere(radius));
         actor
     }

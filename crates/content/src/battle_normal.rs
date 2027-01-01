@@ -1,16 +1,16 @@
 //! Authored normal attacks, prepared on one elapsed gameplay timeline.
+#[cfg(test)]
+use crate::battle_action::Command as Op;
+use crate::prelude::*;
 use crate::{
-    battle_action::{ActionHit, ActionPose, MeleeContact, WeaponSlot},
+    battle_action::{ActionHit, ActionPose, Command, MeleeContact, WeaponSlot},
     battle_voice::Sound,
 };
-use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 
 pub mod document;
 
 /// One continuous shot on the attacker's timeline. The last key ends the shot.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq)]
 pub struct CameraShot {
     pub vertical_fov_degrees: f32,
     pub keys: Vec<CameraKey>,
@@ -18,52 +18,38 @@ pub struct CameraShot {
 
 impl CameraShot {
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            (1.0..179.).contains(&self.vertical_fov_degrees),
-            "camera_shot.vertical_fov_degrees must be in [1, 179)"
-        );
-        ensure!(
-            self.keys.len() >= 2,
-            "camera_shot requires at least two keys"
-        );
-        ensure!(
-            self.keys[0].tick == 0,
-            "camera_shot.keys[0].tick must be zero"
-        );
+        (1.0..179.)
+            .contains(&self.vertical_fov_degrees)
+            .require("camera_shot.vertical_fov_degrees must be in [1, 179)")?;
+        (self.keys.len() >= 2).require("camera_shot requires at least two keys")?;
+        (self.keys[0].tick == 0).require("camera_shot.keys[0].tick must be zero")?;
         for (i, key) in self.keys.iter().enumerate() {
-            ensure!(
-                i == 0 || self.keys[i - 1].tick < key.tick,
-                "camera_shot.keys[{i}].tick must increase"
-            );
-            ensure!(
-                key.distance.is_finite() && key.distance > 0.,
-                "camera_shot.keys[{i}].distance must be positive"
-            );
-            ensure!(
-                key.pitch.abs() < 90.,
-                "camera_shot.keys[{i}].pitch must be between -90 and 90 degrees"
-            );
-            ensure!(
-                key.yaw.is_finite() && key.focus_offset.into_iter().all(f32::is_finite),
-                "camera_shot.keys[{i}] needs finite yaw and focus_offset"
-            );
+            (i == 0 || self.keys[i - 1].tick < key.tick)
+                .require_with(|| format!("camera_shot.keys[{i}].tick must increase"))?;
+            (key.distance.is_finite() && key.distance > 0.)
+                .require_with(|| format!("camera_shot.keys[{i}].distance must be positive"))?;
+            (key.pitch.abs() < 90.).require_with(|| {
+                format!("camera_shot.keys[{i}].pitch must be between -90 and 90 degrees")
+            })?;
+            (key.yaw.is_finite() && key.focus_offset.into_iter().all(f32::is_finite))
+                .require_with(|| {
+                    format!("camera_shot.keys[{i}] needs finite yaw and focus_offset")
+                })?;
         }
         Ok(())
     }
 
     pub fn validate_end(&self, start: u16, end: u16) -> Result<()> {
-        ensure!(
-            self.keys
-                .last()
-                .is_some_and(|key| key.tick <= end.saturating_sub(start)),
-            "camera_shot starting at tick {start} exceeds the final tick {end}"
-        );
-        Ok(())
+        self.keys
+            .last()
+            .is_some_and(|key| key.tick <= end.saturating_sub(start))
+            .require_with(|| {
+                format!("camera_shot starting at tick {start} exceeds the final tick {end}")
+            })
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq)]
 pub struct CameraKey {
     /// Gameplay ticks since the camera event.
     pub tick: u16,
@@ -75,30 +61,26 @@ pub struct CameraKey {
     pub pitch: f32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, PartialEq)]
 pub struct Attack {
     pub duration: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_at: Option<u16>,
     /// Inclusive input deadline for this attack when earlier than its end.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub combo_input_until: Option<u16>,
     pub recovery: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_pose: Option<ActionPose>,
     pub events: Vec<(u16, Event)>,
 }
 
 /// A resident member uses the timeline's hit. A named projectile owns its hit and rebounds.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 #[serde(untagged)]
 pub enum ProjectileRef {
     Resident(u8),
     Named(crate::action::ProjectileKey),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none, PartialEq)]
 #[serde(
     rename_all = "snake_case",
     bound(
@@ -118,14 +100,11 @@ pub enum Event<
 > {
     Effect(E),
     Pose(ActionPose<M>),
-    AnimationRate(f32),
-    Contact(MeleeContact<H>),
+    Contact(MeleeContact<H, crate::battle_action::ContactAttachments>),
     /// Release a shared projectile.
     Projectile {
         member: P,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         hit: Option<H>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         feedback: Option<F>,
     },
     /// A callback-owned launch normalized to the same projectile recipe as the
@@ -133,15 +112,7 @@ pub enum Event<
     EmitProjectile {
         definition: Box<crate::battle_projectile::Projectile>,
         hit: H,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         feedback: Option<F>,
-    },
-    /// Recover living allies within horizontal range, excluding the action owner.
-    HealOtherAllies {
-        radius: f32,
-        percent: u8,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tint: Option<[u8; 3]>,
     },
     Throw {
         slot: WeaponSlot,
@@ -149,55 +120,8 @@ pub enum Event<
         radius: f32,
         hit: H,
     },
-    Forward(f32),
-    Vertical(f32),
-    Gravity(f32),
-    Turn(f32),
-    /// Cross to the far side of the target over a finite, eased movement.
-    TraverseTarget {
-        duration: u16,
-        clearance: f32,
-        /// Maximum planar travel, including the clearance beyond the target.
-        max_distance: f32,
-    },
-    /// Suppress hit reactions for this many updates; zero clears the protection.
-    ReactionArmor(u16),
-    TransitionProtection(u16),
-    /// Reserve new action admissions while existing combat work continues.
-    ActionScene {
-        party_protection: u16,
-    },
-    /// Restore a percentage of maximum HP on this frame.
-    HealSelf(u8),
-    DefenseUp(i16),
-    SecondaryWind {
-        enabled: bool,
-        duration: u16,
-    },
-    CameraShot(CameraShot),
-    CameraDistance {
-        distance: f32,
-        duration: u16,
-        /// Local point on the attacker, sampled once when the shot starts.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        focus_offset: Option<[f32; 3]>,
-    },
-    PassThrough(bool),
-    Braking(f32),
-    WeaponVisibility {
-        slot: WeaponSlot,
-        visible: bool,
-    },
-    /// Restore the original carried appearance when this action ends or is interrupted.
-    ActionWeaponVisibility {
-        slot: WeaponSlot,
-        visible: bool,
-    },
-    Trail {
-        slot: WeaponSlot,
-        duration: u16,
-    },
     Sound {
+        #[asset_schema(as = "crate::sound::EffectKey<S>")]
         cue: S,
         priority: u8,
     },
@@ -208,28 +132,17 @@ pub enum Event<
     /// change from a direct request for the same technique.
     VoiceChoice {
         options: Vec<V>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         elemental_change: Option<bool>,
         /// A shorter take for a call held behind a previous line.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         short_if_delayed: Option<V>,
     },
+    #[serde(untagged)]
+    Command(Command),
 }
 
 impl<H, E, S, V, P, F, M> Event<H, E, S, V, P, F, M> {
     pub fn sound(cue: S) -> Self {
         Self::Sound { cue, priority: 1 }
-    }
-
-    #[expect(
-        clippy::type_complexity,
-        reason = "Only the motion type changes across the seven event parameters."
-    )]
-    pub fn try_map_motion<N, Error>(
-        self,
-        bind: impl FnMut(M) -> Result<N, Error>,
-    ) -> Result<Event<H, E, S, V, P, F, N>, Error> {
-        self.try_map(Ok, Ok, Ok, Ok, Ok, Ok, bind)
     }
 
     pub(crate) fn hit(&self) -> Option<&H> {
@@ -245,13 +158,7 @@ impl<H, E, S, V, P, F, M> Event<H, E, S, V, P, F, M> {
 
 impl<S, V> Event<ActionHit, u16, S, V> {
     pub(crate) fn uses_skill_projectile_effect(&self) -> bool {
-        let Self::EmitProjectile { definition, .. } = self else {
-            return false;
-        };
-        let row = &definition.bindings;
-        [row.birth_effect, row.trail_effect, row.ground_effect]
-            .iter()
-            .any(|effect| effect.bank == 2 && effect.member != 0)
+        matches!(self, Self::EmitProjectile { definition, .. } if definition.uses_skill_effect())
     }
 
     pub(crate) fn feedback_sounds(&self) -> impl Iterator<Item = Sound> {
@@ -300,7 +207,7 @@ impl Event {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy, PartialEq)]
 pub struct WeaponFlight {
     pub outbound_ticks: u16,
     pub speed: f32,
@@ -321,16 +228,9 @@ mod tests {
         let explicit: Event = serde_json::from_str(
             r#"{"traverse_target":{"duration":9,"clearance":70.0,"max_distance":120.0}}"#,
         )?;
-        assert!(matches!(
-            explicit,
-            Event::TraverseTarget {
-                max_distance: 120.,
-                ..
-            }
-        ));
-        assert_eq!(
-            serde_json::from_value::<Event>(serde_json::to_value(&explicit)?)?,
-            explicit
+        crate::observe!("explicit traversal command round trip";
+            matches!(explicit, Event::Command(Op::TraverseTarget { max_distance: 120.,.. }));
+            serde_json::from_value::<Event>(serde_json::to_value(&explicit)?)? => explicit;
         );
         Ok(())
     }

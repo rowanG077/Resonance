@@ -1,7 +1,5 @@
 //! Prepared menu artwork; slots themselves belong to the persistence service.
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use crate::prelude::*;
 pub mod casino;
 pub mod document;
 pub mod sprites;
@@ -72,56 +70,161 @@ pub(crate) fn decode_labels(
     Ok(labels)
 }
 
-pub(crate) trait Captioned: crate::resources::Resource {
-    type Caption: serde::de::DeserializeOwned;
-    const CAPTION_KIND: &'static str;
-    const NAME_KIND: &'static str = Self::CAPTION_KIND;
-    fn text(&self) -> &serde_json::Value;
+/// Decode the optional part of a resource once. A malformed translation is
+/// still available to dialogue for name substitution and to diagnostics.
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Caption<T> {
+    Ready(T),
+    Unavailable(serde_json::Value),
 }
 
-impl<T: crate::resources::Resource> crate::resources::Catalogue<T> {
-    pub(crate) fn captions(
-        &self,
-        diagnostics: &crate::diagnostics::Diagnostics,
-    ) -> Result<BTreeMap<crate::resources::Key<T>, Option<T::Caption>>>
-    where
-        T: Captioned,
-    {
-        self.iter()
-            .map(|(key, entry)| {
-                let caption = if entry.text().is_null() {
-                    None
-                } else {
-                    diagnostics.attempt(
-                        &format!("{} caption {key}", T::CAPTION_KIND),
-                        T::Caption::deserialize(entry.text()).map_err(Into::into),
-                    )?
-                };
-                Ok((key.clone(), caption))
-            })
-            .collect()
+impl<T: symphonia_script::schema::AssetSchema> symphonia_script::schema::AssetSchema
+    for Caption<T>
+{
+    fn register(graph: &mut symphonia_script::schema::Graph) -> symphonia_script::schema::TypeId {
+        graph.declare::<Self>(|graph| {
+            symphonia_script::schema::Shape::Json(Some(graph.register::<Option<T>>()))
+        })
+    }
+}
+
+impl<T> Default for Caption<T> {
+    fn default() -> Self {
+        Self::Unavailable(serde_json::Value::Null)
+    }
+}
+
+impl<T> Caption<T> {
+    pub fn as_ref(&self) -> Option<&T> {
+        match self {
+            Self::Ready(text) => Some(text),
+            Self::Unavailable(_) => None,
+        }
     }
 
-    /// The name remains usable when another field of an optional caption is malformed.
-    pub(crate) fn names(
-        &self,
-        diagnostics: &crate::diagnostics::Diagnostics,
-    ) -> Result<BTreeMap<crate::resources::Key<T>, String>>
-    where
-        T: Captioned,
-    {
-        let mut names = BTreeMap::new();
-        for (key, entry) in self.iter() {
-            if !entry.text().is_null()
-                && let Some(name) = diagnostics.attempt(
-                    &format!("{} name {key}", T::NAME_KIND),
-                    String::deserialize(&entry.text()["name"]).map_err(Into::into),
-                )?
-            {
-                names.insert(key.clone(), name);
+    pub fn as_mut(&mut self) -> Option<&mut T> {
+        match self {
+            Self::Ready(text) => Some(text),
+            Self::Unavailable(_) => None,
+        }
+    }
+
+    pub(crate) fn missing(&self) -> bool {
+        matches!(self, Self::Unavailable(serde_json::Value::Null))
+    }
+}
+
+pub trait Captioned: crate::resources::Resource {
+    type Text: serde::de::DeserializeOwned;
+    const NAME_KIND: &'static str;
+    fn text(&self) -> &Caption<Self::Text>;
+    fn display_name(&self) -> Option<&str>;
+}
+
+macro_rules! captioned {
+    ($($entry:ty => $text:ty, $kind:literal;)+) => {$(
+        impl Captioned for $entry {
+            type Text = $text;
+            const NAME_KIND: &'static str = $kind;
+
+            fn text(&self) -> &Caption<Self::Text> { &self.text }
+
+            fn display_name(&self) -> Option<&str> {
+                match &self.text {
+                    Caption::Ready(text) => Some(&text.name),
+                    Caption::Unavailable(raw) => raw.get("name")?.as_str(),
+                }
             }
         }
-        Ok(names)
+    )+};
+}
+
+captioned! {
+    crate::items::Entry => crate::menu_data::ItemText, "item";
+    crate::titles::Entry => crate::menu_data::NamedText, "title";
+    crate::arte::document::Entry => crate::menu_data::NamedText, "technique";
+    crate::cooking::Recipe => crate::menu_data::NamedText, "recipe";
+    crate::ex_skills::Skill => crate::menu_data::ExCaption, "EX skill";
+}
+
+impl crate::library::Library {
+    // Only re-decode rejected text. A caption may combine fields from several mods.
+    pub(crate) fn check_caption<T: Captioned>(
+        &self,
+        key: &crate::resources::Key<T>,
+        raw: &serde_json::Value,
+    ) -> Result<()> {
+        T::Text::deserialize(raw)
+            .map(drop)
+            .with_context(|| self.property_context(&key.entry_path(), r#"$["text"]"#))
+    }
+}
+
+impl<T: Captioned> crate::resources::Catalogue<T> {
+    pub(super) fn caption(&self, key: &crate::resources::Key<T>) -> Result<&T::Text> {
+        self.get(key)?
+            .text()
+            .as_ref()
+            .with_context(|| format!("unknown {} caption", T::FAMILY))
+    }
+
+    pub(super) fn captions(&self) -> impl Iterator<Item = &T::Text> {
+        self.values().filter_map(|entry| entry.text().as_ref())
+    }
+
+    pub(super) fn unavailable(
+        &self,
+    ) -> impl Iterator<Item = (&crate::resources::Key<T>, &serde_json::Value)> {
+        self.iter().filter_map(|(key, entry)| match entry.text() {
+            Caption::Ready(_) => None,
+            Caption::Unavailable(raw) => Some((key, raw)),
+        })
+    }
+
+    pub(crate) fn validate_captions(
+        &self,
+        library: &crate::library::Library,
+        diagnostics: &crate::diagnostics::Diagnostics,
+    ) -> Result<()> {
+        for (key, raw) in self.unavailable() {
+            if !raw.is_null() {
+                diagnostics.attempt(
+                    &format!("{} caption {key}", T::FAMILY),
+                    library.check_caption(key, raw),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_names(&self, diagnostics: &crate::diagnostics::Diagnostics) -> Result<()> {
+        for (key, raw) in self.unavailable() {
+            if !raw.is_null() && !raw["name"].is_string() {
+                diagnostics.attempt(
+                    &format!("{} name {key}", T::NAME_KIND),
+                    String::deserialize(&raw["name"]).map_err(Into::into),
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl crate::library::Library {
+    /// Check optional dialogue substitutions before play. Character names are
+    /// required strings in their catalogue, even for non-playable companions.
+    pub fn validate_message_names(
+        &self,
+        diagnostics: &crate::diagnostics::Diagnostics,
+    ) -> Result<()> {
+        self.catalogue::<crate::characters::Entry>()?;
+        self.catalogue::<crate::items::Entry>()?
+            .validate_names(diagnostics)?;
+        self.catalogue::<crate::titles::Entry>()?
+            .validate_names(diagnostics)?;
+        self.catalogue::<crate::arte::document::Entry>()?
+            .validate_names(diagnostics)
     }
 }
 
@@ -139,57 +242,34 @@ pub struct MenuArt {
     pub labels: BTreeMap<String, String>,
     pub sprites: MenuSprites,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WindowArt {
-    pub patterns: [usize; 6],
-    pub heading: Option<usize>,
-    pub cursor: Option<usize>,
-    pub cursor_motion: [f32; 2],
-    pub cursor_trail_alpha: u8,
-    /// A plain beveled window has no decorative slices.
-    pub slices: Option<[usize; 12]>,
-    pub outset: u8,
-    pub flourish_outset: [u8; 2],
-    pub right_flourish_inset: [u8; 2],
-    pub foot_outset: u8,
-    pub left_joins: [u8; 2],
-    pub left_strip: [u8; 2],
-}
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum Sprite {
-    Buttons,
-    ItemImages,
-    Recipes,
-    CookingStars,
-    ItemTabs,
-    TechRanks,
-    Elements,
-    Items,
-    Portraits,
-    PetrifiedPortraits,
-    ConditionIcons,
-    EquipmentMarkers,
-    StrategyCharacters,
-    Technique,
-    Numbers,
-    Leader,
-    WorldHud,
-    Blackjack,
-    Slots,
-    CasinoPortraits,
-    CasinoLabels,
+pub type WindowArt = document::Window<usize>;
+asset_choices! {
+    script;
+    #[derive(PartialOrd, Ord)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Sprite {
+        Buttons,
+        ItemImages,
+        Recipes,
+        CookingStars,
+        ItemTabs,
+        TechRanks,
+        Elements,
+        Items,
+        Portraits,
+        PetrifiedPortraits,
+        ConditionIcons,
+        EquipmentMarkers,
+        StrategyCharacters,
+        Technique,
+        Numbers,
+        Leader,
+        WorldHud,
+        Blackjack,
+        Slots,
+        CasinoPortraits,
+        CasinoLabels,
+    }
 }
 #[derive(Debug, Clone, Default)]
 pub struct MenuSprites {
@@ -215,52 +295,11 @@ impl MenuSprites {
     }
 }
 
-fn decode_art_group<T: serde::de::DeserializeOwned + Default>(
-    value: serde_json::Value,
-    diagnostics: &crate::diagnostics::Diagnostics,
-    scope: &str,
-) -> Result<T> {
-    if value.is_null() {
-        return Ok(T::default());
-    }
-    Ok(diagnostics
-        .attempt(
-            scope,
-            serde_json::from_value(value).map_err(anyhow::Error::from),
-        )?
-        .unwrap_or_default())
-}
-fn decode_art_rows<K: serde::de::DeserializeOwned + Ord, V: serde::de::DeserializeOwned>(
-    value: serde_json::Value,
-    diagnostics: &crate::diagnostics::Diagnostics,
-    scope: &str,
-) -> Result<BTreeMap<K, V>> {
-    let rows: BTreeMap<String, serde_json::Value> = decode_art_group(value, diagnostics, scope)?;
-    let mut accepted = BTreeMap::new();
-    for (key, value) in rows {
-        let row = serde_json::Value::Object([(key.clone(), value)].into_iter().collect());
-        if let Some(row) = diagnostics.attempt(
-            &format!("{scope} {key}"),
-            serde_json::from_value::<BTreeMap<K, V>>(row).map_err(anyhow::Error::from),
-        )? {
-            accepted.extend(row);
-        }
-    }
-    Ok(accepted)
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MenuTexture {
-    pub path: String,
-    pub width: u32,
-    pub height: u32,
-    pub repeat: bool,
-    /// Window patterns take opacity from their vertex color, not the image.
-    pub opaque: bool,
-}
+pub use document::Image as MenuTexture;
 
 impl MenuTexture {
     fn contains(&self, rect: [u32; 4]) -> bool {
-        crate::contains_rect([self.width, self.height], rect)
+        crate::contains_rect(self.size, rect)
     }
 }
 impl MenuArt {
@@ -281,8 +320,7 @@ impl MenuArt {
 
     /// Shared drawing invariants; page-specific resources are checked when selected.
     pub fn validate_structure(&self) -> Result<()> {
-        ensure!(self.palette.len() == 11, "unsupported menu artwork");
-        Ok(())
+        (self.palette.len() == 11).require("unsupported menu artwork")
     }
 
     fn validate_window(&self, index: usize, background: usize) -> Result<()> {
@@ -290,12 +328,13 @@ impl MenuArt {
             .windows
             .get(&index)
             .context("missing menu window style")?;
-        let pattern = window
-            .patterns
+        let pattern = *window
+            .patterns()
             .get(background)
             .context("invalid menu background selection")?;
-        for &index in std::iter::once(pattern)
-            .chain(window.slices.iter().flatten())
+        for &index in std::iter::once(&pattern)
+            .chain(window.frame.as_ref().map(|_| &window.fill))
+            .chain(window.frame.iter().flatten())
             .chain(&window.heading)
             .chain(&window.cursor)
         {
@@ -310,11 +349,8 @@ impl MenuArt {
             .get(&index)
             .context("missing selected menu texture")?;
         crate::validate_asset_path(&texture.path)?;
-        ensure!(
-            texture.width > 0 && texture.height > 0,
-            "unavailable menu image dimensions: {}",
-            texture.path
-        );
+        (!texture.size.contains(&0))
+            .require_with(|| format!("unavailable menu image dimensions: {}", texture.path))?;
         Ok(texture)
     }
 
@@ -326,11 +362,9 @@ impl MenuArt {
             .get(&image.image)
             .and_then(|sizes| sizes.get(&image.size))
             .with_context(|| format!("unprepared menu image: {}", image.image))?;
-        ensure!(
-            self.texture(index)?.contains(image.rect),
-            "invalid menu image region: {}",
-            image.image
-        );
+        self.texture(index)?
+            .contains(image.rect)
+            .require_with(|| format!("invalid menu image region: {}", image.image))?;
         Ok(index)
     }
 
@@ -365,10 +399,9 @@ impl MenuArt {
                 .position(|(_, role)| *role == group)
                 .map_or(Self::ATLAS_TEXTURE, |index| casino::FIRST_TEXTURE + index),
         };
-        ensure!(
-            self.texture(texture)?.contains(rect),
-            "invalid menu sprite {group:?}[{index}]"
-        );
+        self.texture(texture)?
+            .contains(rect)
+            .require_with(|| format!("invalid menu sprite {group:?}[{index}]"))?;
         Ok(Some((rect, texture)))
     }
 
@@ -380,7 +413,7 @@ impl MenuArt {
     ) -> Result<()> {
         self.validate_structure()?;
         for (&index, window) in &self.windows {
-            for background in 0..window.patterns.len() {
+            for background in 0..window.patterns().len() {
                 self.validate_window(index, background)?;
             }
         }
@@ -413,23 +446,18 @@ impl MenuArt {
             (Sprite::Leader, 1),
             (Sprite::WorldHud, 7),
         ] {
-            ensure!(
-                self.sprites.group(group)?.len() == count,
-                "invalid menu sprite group {group:?}"
-            );
+            (self.sprites.group(group)?.len() == count)
+                .require_with(|| format!("invalid menu sprite group {group:?}"))?;
         }
         for (&group, rects) in &self.sprites.rects {
             for index in 0..rects.len() {
                 self.sprite_with_texture(group, index)?;
             }
         }
-        ensure!(
-            self.sprites.number_colors.len() == 18
-                && self.sprites.bar_colors.len() == 3
-                && self.sprites.names.len() == character_count
-                && self.sprites.names.iter().all(|name| !name.is_empty()),
-            "incomplete menu glyph styles"
-        );
-        Ok(())
+        (self.sprites.number_colors.len() == 18
+            && self.sprites.bar_colors.len() == 3
+            && self.sprites.names.len() == character_count
+            && self.sprites.names.iter().all(|name| !name.is_empty()))
+        .require("incomplete menu glyph styles")
     }
 }

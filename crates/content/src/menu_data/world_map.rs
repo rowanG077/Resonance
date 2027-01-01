@@ -1,26 +1,20 @@
 use super::*;
+use crate::Required;
+#[cfg(test)]
+use crate::observe;
 use crate::overworld::{Landmark, landmarks::Key as LocationKey};
 pub mod document;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default)]
 pub struct WorldMapData {
-    /// Prepared from the shared landmark document; never written into menu data.
-    #[serde(skip)]
-    pub locations: BTreeMap<LocationKey, Landmark>,
+    pub locations: crate::resources::Catalogue<Landmark>,
     pub field_locations: BTreeMap<crate::field::document::Key, LocationKey>,
-    pub shops: BTreeMap<ShopKey, Shop>,
+    pub shops: crate::resources::Catalogue<Shop>,
 }
 
-pub type ShopKey = crate::resources::Key<Shop>;
-impl crate::resources::Resource for Shop {
-    const FAMILY: &'static str = "shop";
-    const ROOT: &'static str = "shops";
-    const ENTRY: &'static str = "shop.jsonc";
-}
+resource_paths!(Shop as ShopKey; "shop", "shops");
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Shop {
     pub name: String,
     pub stock: BTreeMap<crate::items::Key, i32>,
@@ -32,18 +26,12 @@ impl Shop {
         crate::resources::ordered_keys(&self.stock)
     }
     pub fn validate(&self, items: &super::MenuItems) -> Result<()> {
-        ensure!(
-            !self.stock.is_empty() && self.stock.keys().all(|item| items.contains_key(item)),
-            "invalid shop stock"
-        );
-        Ok(())
+        (!self.stock.is_empty() && self.stock.keys().all(|item| items.contains_key(item)))
+            .require("invalid shop stock")
     }
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
 pub enum ShopTrade {
     Buy,
     Sell,
@@ -64,20 +52,16 @@ impl Item {
 
 impl WorldMapData {
     pub fn validate_shop_visits(&self) -> Result<()> {
-        ensure!(
-            self.shops
-                .values()
-                .all(|shop| shop.visits.iter().all(|key| self.shops.contains_key(key))),
-            "unknown shop visit reference"
-        );
-        Ok(())
+        self.shops
+            .values()
+            .all(|shop| shop.visits.iter().all(|key| self.shops.contains_key(key)))
+            .require("unknown shop visit reference")
     }
     pub fn validate_field(&self, field: &crate::field::document::Key) -> Result<()> {
         if let Some(location) = self.field_locations.get(field) {
-            ensure!(
-                self.locations.contains_key(location),
-                "field {field} references missing world location {location}"
-            );
+            self.locations.contains_key(location).require_with(|| {
+                format!("field {field} references missing world location {location}")
+            })?;
         }
         Ok(())
     }
@@ -87,36 +71,29 @@ impl WorldMapData {
         for shop in self.shops.values() {
             shop.validate(items)?;
         }
-        for (id, location) in &self.locations {
-            ensure!(
-                location
-                    .visit_alias
-                    .as_ref()
-                    .is_none_or(|v| self.locations.contains_key(v))
-                    && location.shop_variants.iter().all(|v| v.global < 256)
-                    && location
-                        .shops
-                        .iter()
-                        .chain(location.shop_variants.iter().flat_map(|v| &v.shops))
-                        .all(|key| self.shops.contains_key(key)),
-                "invalid world location data {id}"
-            );
+        for (id, location) in self.locations.iter() {
+            (location
+                .visit_alias
+                .as_ref()
+                .is_none_or(|v| self.locations.contains_key(v))
+                && location.shop_variants.iter().all(|v| v.global < 256)
+                && location
+                    .shops
+                    .iter()
+                    .chain(location.shop_variants.iter().flat_map(|v| &v.shops))
+                    .all(|key| self.shops.contains_key(key)))
+            .require_with(|| format!("invalid world location data {id}"))?;
             let point = location.map_point();
-            ensure!(
-                !location.name.is_empty()
-                    && location.position.iter().all(|value| value.is_finite())
-                    && (0..384).contains(&point[0])
-                    && (0..288).contains(&point[1]),
-                "invalid world map position or name {id}"
-            );
+            (!location.name.is_empty()
+                && location.position.iter().all(|value| value.is_finite())
+                && (0..384).contains(&point[0])
+                && (0..288).contains(&point[1]))
+            .require_with(|| format!("invalid world map position or name {id}"))?;
         }
-        ensure!(
-            self.field_locations
-                .values()
-                .all(|id| self.locations.contains_key(id)),
-            "invalid world map field or shop reference"
-        );
-        Ok(())
+        self.field_locations
+            .values()
+            .all(|id| self.locations.contains_key(id))
+            .require("invalid world map field or shop reference")
     }
 }
 
@@ -127,45 +104,34 @@ mod tests {
     #[test]
     fn shop_visit_references_are_checked_without_native_slot_bounds() -> Result<()> {
         let fixture = crate::library::tests::Fixture::new();
-        fixture.publish(
-            "base",
-            "items/test/item.jsonc",
-            serde_json::json!({"category":"gel"}),
-        );
+        let item = crate::items::Key::new("items/test")?;
+        fixture.base(&item.entry_path(), serde_json::json!({"category":"gel"}));
         let files = fixture.files(crate::diagnostics::Diagnostics::new(true))?;
-        let items = crate::items::load(&files)?.menu;
-        let keys: Vec<_> = (0..4)
-            .map(|i| ShopKey::new(format!("shops/shop-{i}")).unwrap())
-            .collect();
-        let group = [keys[0].clone(), keys[2].clone(), keys[3].clone()]
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>();
-        let shops = keys
-            .iter()
-            .enumerate()
-            .map(|(i, key)| {
-                (
-                    key.clone(),
-                    Shop {
-                        name: format!("Shop {i}"),
-                        stock: [(crate::items::Key::new("items/test").unwrap(), 0)].into(),
-                        visits: if i == 1 {
-                            Default::default()
-                        } else {
-                            group.clone()
-                        },
-                    },
-                )
-            })
-            .collect();
+        let items = files.catalogue::<Item>()?.clone();
+        let keys = [0, 1, 2, 3].map(|i| ShopKey::new(format!("shops/shop-{i}")).unwrap());
+        let group: std::collections::BTreeSet<_> = [0, 2, 3].map(|i| keys[i].clone()).into();
         let mut data = WorldMapData {
             locations: Default::default(),
             field_locations: Default::default(),
-            shops,
+            shops: Default::default(),
         };
+        for (i, key) in keys.iter().enumerate() {
+            let visits = if i == 1 {
+                Default::default()
+            } else {
+                group.clone()
+            };
+            data.shops.insert(
+                key.clone(),
+                Shop {
+                    name: format!("Shop {i}"),
+                    stock: [(item.clone(), 0)].into(),
+                    visits,
+                },
+            );
+        }
         data.validate(&items)?;
-        assert_eq!(data.shops[&keys[2]].visits, group);
-        assert!(data.shops[&keys[1]].visits.is_empty());
+        observe!(data.shops[&keys[2]].visits => group, data.shops[&keys[1]].visits.is_empty());
         let missing = ShopKey::new("shops/a-new-unbound-owner")?;
         data.shops
             .get_mut(&keys[2])
@@ -176,9 +142,7 @@ mod tests {
         data.shops.insert(missing, data.shops[&keys[1]].clone());
         data.validate(&items)?;
         let shop = data.shops.get_mut(&keys[1]).unwrap();
-        let item = crate::items::Key::new("items/test")?;
-        assert_eq!(shop.stock.insert(item.clone(), 42), Some(0));
-        assert_eq!(shop.items(), [item]);
+        observe!(shop.stock.insert(item.clone(), 42) => Some(0), shop.items() => [item]);
         shop.stock
             .insert(crate::items::Key::new("items/missing")?, 0);
         assert!(data.validate(&items).is_err());
@@ -191,9 +155,9 @@ mod tests {
         let other = crate::field::document::Key::new("fields/other").unwrap();
         let location = LocationKey::new("world/locations/place").unwrap();
         let mut data = WorldMapData {
-            locations: BTreeMap::new(),
+            locations: Default::default(),
             field_locations: [(field.clone(), location.clone())].into(),
-            shops: BTreeMap::new(),
+            shops: Default::default(),
         };
         assert!(data.validate_field(&other).is_ok());
         assert!(data.validate_field(&field).is_err());
@@ -210,92 +174,51 @@ mod tests {
             .unwrap()
             .shops
             .push(ShopKey::new("shops/missing").unwrap());
-        assert!(data.validate_field(&field).is_ok());
-        assert!(
-            data.validate(&MenuItems::new()).is_err(),
-            "the shop page validates its own references"
+        crate::observe!("field and shop validation boundaries";
+            data.validate_field(&field).is_ok();
+            data.validate(&MenuItems::default()).is_err(), "the shop page validates its own references";
         );
     }
 
     #[test]
     fn map_uses_shared_location_edits_and_retains_captured_versions() -> Result<()> {
-        use crate::{
-            diagnostics::Diagnostics,
-            library::{Descriptor, GAME, Library, VERSION},
-            prepared::Files,
-        };
+        use crate::{library::tests, prepared::Files};
         use serde_json::json;
-        let root = tempfile::tempdir()?;
-        let base = root.path().join("base");
-        let modified = root.path().join("mod");
-        let write = |root: &std::path::Path, path: &str, value: &serde_json::Value| -> Result<()> {
-            let path = root.join(path);
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            Ok(std::fs::write(path, serde_json::to_vec_pretty(value)?)?)
-        };
-        write(
-            &base,
-            crate::library::DESCRIPTOR,
-            &serde_json::to_value(Descriptor {
-                version: VERSION,
-                game: GAME.into(),
-            })?,
-        )?;
-        crate::library::init_mod(&modified)?;
+        let fixture = tests::Fixture::new();
+        let mods = fixture.packages(["mod"])?;
         let first = LocationKey::new("world/locations/first")?;
         let second = LocationKey::new("world/locations/second")?;
         let other = LocationKey::new("world/locations/other")?;
-        write(
-            &base,
-            "fields/place/field.jsonc",
-            &json!({
-                "script":"fields/place/scenario.sym", "scene":"fields/place/scene.jsonc",
-                "actors":"fields/place/actors.jsonc"
-            }),
-        )?;
-        write(
-            &base,
-            crate::menu_data::WORLD_MAP_PATH,
-            &json!({"names":{},"field_locations":{"fields/place":second}}),
-        )?;
+        fixture.field("base", "place");
+        let source = json!({"names":{},"field_locations":{"fields/place":second}});
+        fixture.base(crate::menu_data::WORLD_MAP_PATH, &source);
         let shops = [ShopKey::new("shops/first")?, ShopKey::new("shops/second")?];
         for (index, shop) in shops.iter().enumerate() {
             let item = format!("items/item-{index}");
-            write(
-                &base,
-                &format!("{item}/item.jsonc"),
-                &json!({"category":"gel"}),
-            )?;
-            write(
-                &base,
-                &shop.entry_path(),
-                &json!({"name":format!("Shop {index}"),"stock":{(item):0}}),
-            )?;
+            crate::check::install! { fixture, "base";
+                format!("{item}/item.jsonc") => json {"category":"gel"};
+                shop.entry_path() => json {"name":format!("Shop {index}"),"stock":{(item):0}};
+            }
         }
         let original = json!({"world":"sylvarant","name":"First","position":[199.75,400.],"radius":40.,"map_listed":true,"shops":[shops[0]]});
-        write(&base, &first.entry_path(), &original)?;
-        write(
-            &base,
-            &second.entry_path(),
-            &json!({"world":"sylvarant","name":"Second","position":[800.,1000.],"radius":50.}),
-        )?;
-        write(
-            &base,
-            &other.entry_path(),
-            &json!({"world":"tethe_alla","name":"Other world","position":[1000.,1000.],"radius":50.}),
-        )?;
+        let mut alias =
+            json!({"world":"sylvarant","name":"Second","position":[800.,1000.],"radius":50.});
+        crate::check::install! { fixture, "base";
+            first.entry_path() => value(&original);
+            second.entry_path() => value(&alias);
+            other.entry_path() => json {"world":"tethe_alla","name":"Other world","position":[1000.,1000.],"radius":50.};
+        }
         let capture = || -> Result<Files> {
-            let library = Library::open_paths(&base, std::slice::from_ref(&modified))?;
-            let mut snapshot = library.snapshot();
-            snapshot.capture_catalogue::<Landmark>(&|| false)?;
-            Files::from_snapshot(snapshot, || false, Diagnostics::new(true))
+            let mut snapshot = fixture.open_packages(&mods)?.snapshot();
+            snapshot.capture_catalogue::<Landmark>()?;
+            tests::prepare(snapshot, true)
         };
         let retained = capture()?;
         let prepare = |files: &Files| -> Result<WorldMapData> {
             let data = files
                 .document::<document::Document>(crate::menu_data::WORLD_MAP_PATH)?
-                .prepare(files)?;
-            data.validate(&crate::items::load(files)?.menu)?;
+                .prepare(files.namespace()?)?;
+            data.validate(files.catalogue()?)?;
             Ok(data)
         };
         let before = prepare(&retained)?;
@@ -306,21 +229,17 @@ mod tests {
         edit["map_listed"] = false.into();
         edit["shops"] = json!([shops[1]]);
         edit["shop_variants"] = json!([{"global":16,"at_least":10,"shops":shops}]);
-        write(&modified, &first.entry_path(), &edit)?;
-        write(
-            &modified,
-            &second.entry_path(),
-            &json!({"world":"sylvarant","name":"Second","position":[800.,1000.],"radius":50.,"visit_alias":first}),
-        )?;
+        fixture.publish("mod", &first.entry_path(), edit);
+        alias["visit_alias"] = json!(first);
+        fixture.publish("mod", &second.entry_path(), alias);
         let current = prepare(&capture()?)?;
-        assert_eq!(current.locations[&first].name, "Renamed town");
-        assert_eq!(current.locations[&first].map_point(), [21, 31]);
-        assert!(!current.locations[&first].map_listed);
-        assert_eq!(
-            current.locations[&second].visit_alias.as_ref(),
-            Some(&first)
+        observe!(
+            current.locations[&first].name => "Renamed town",
+            current.locations[&first].map_point() => [21, 31],
+            !current.locations[&first].map_listed,
+            current.locations[&second].visit_alias.as_ref() => Some(&first),
+            current.locations[&other] => before.locations[&other],
         );
-        assert_eq!(current.locations[&other], before.locations[&other]);
         let mut globals = [0; 256];
         globals[16] = 9;
         assert_eq!(
@@ -329,28 +248,25 @@ mod tests {
         );
         globals[16] = 10;
         assert_eq!(current.locations[&first].shops(&globals), &shops);
-        assert_eq!(prepare(&retained)?.locations, before.locations);
+        assert!(
+            prepare(&retained)?
+                .locations
+                .same_selection(&before.locations)
+        );
         let document = retained.document::<document::Document>(crate::menu_data::WORLD_MAP_PATH)?;
-        let source = json!({"names":{},"field_locations":{"fields/place":second}});
         assert_eq!(
             serde_json::to_value(document)?,
             source,
             "prepared locations must not become another editable copy"
         );
-        let mut old_format = source.clone();
-        old_format["locations"] = json!({});
-        assert!(serde_json::from_value::<document::Document>(old_format).is_err());
+        crate::check::reject_changes::<document::Document>(&source, [("/locations", json!({}))]);
         assert!(prepare(&Files::default()).is_err());
         let mut missing = current.clone();
         missing.field_locations.insert(
             crate::field::document::Key::new("fields/unknown")?,
             LocationKey::new("world/locations/missing")?,
         );
-        assert!(
-            missing
-                .validate(&crate::items::load(&retained)?.menu)
-                .is_err()
-        );
+        assert!(missing.validate(retained.catalogue()?).is_err());
         Ok(())
     }
 }

@@ -1,11 +1,12 @@
 //! World prompts and skits share the field bitmap font and portrait renderer.
 use super::*;
+use resonance_game::overworld::Session;
 #[path = "field_ui_world_map.rs"]
 mod map;
 
 pub(crate) struct Artwork {
     pub(crate) common: super::Artwork,
-    graphics: Graphics,
+    graphics: DrawList,
     camera_mode: Option<bool>,
     camera_notice: Option<u32>,
 }
@@ -17,23 +18,16 @@ impl Artwork {
         files: &resonance_content::prepared::Files,
         server: &AssetServer,
         commands: &mut Commands,
-        materials: &mut Assets<Surface>,
         images: &mut Assets<Image>,
         resident: &Resident,
     ) -> Result<Self> {
-        let mut common = super::Artwork::load_shared(
-            files,
-            &BTreeMap::new(),
-            server,
-            materials,
-            images,
-            resident,
-        )?;
-        common.prepare(commands, materials);
-        common.images.extend(common.menu.prepare_world_maps()?);
+        let mut common = super::Artwork::load_shared(files, server, images, resident)?;
+        // Validate before allocating canvases. A language switch may replace these images later.
+        let _ = common.menu.world_images()?;
+        common.prepare(commands);
         let graphics = match resident.0.lock().unwrap().world.clone() {
             Some(graphics) => graphics,
-            None => Graphics::prepare(&common.menu, &common.surfaces[FONT_ATLAS], commands)?,
+            None => DrawList::new(commands, default()),
         };
         Ok(Self {
             common,
@@ -43,44 +37,48 @@ impl Artwork {
         })
     }
     pub fn ready(&self, images: &Assets<Image>, server: &AssetServer) -> Result<bool> {
-        Ok(self.common.essential_ready(images, server)? && self.common.ready(images))
+        let mut ready = self.common.essential_ready(images, server)?;
+        for image in self.common.menu.world_images()? {
+            ready &= crate::field_view::image_ready(server, images, image)?;
+        }
+        Ok(ready && self.common.ready(images))
     }
     pub fn despawn(mut self, world: &mut World) {
-        self.graphics.map.despawn(world);
-        resident::retire(world, self.graphics.layer.entity);
+        resident::retire(world, self.graphics.entity);
         self.common.despawn(world);
     }
     #[allow(clippy::too_many_arguments)] // Shared UI artwork and Bevy asset stores.
     pub fn render(
         &mut self,
-        session: &resonance_game::overworld::Session,
+        session: &Session,
         viewer: Option<&crate::menu_scene::Viewer>,
         mut prediction: Option<&mut crate::field_view::Prediction>,
-        text: &resonance_content::session::GameText,
         resolution: crate::Resolution,
         commands: &mut Commands,
         images: &mut Assets<Image>,
-        materials: &mut Assets<Surface>,
         server: &AssetServer,
     ) -> Result<()> {
         let mut batch = Batch::default();
+        let menu = &self.common.menu;
+        let font = self.common.font().as_ref();
+        let tick = session.events.tick();
         let camera_mode = session.travel.state().alternate_perspective;
         if self
             .camera_mode
-            .is_some_and(|previous| previous != camera_mode)
+            .replace(camera_mode)
+            .is_some_and(|old| old != camera_mode)
         {
-            self.camera_notice = Some(session.events.tick());
+            self.camera_notice = Some(tick);
         }
-        self.camera_mode = Some(camera_mode);
         if session.player_has_control()
             && self
                 .camera_notice
-                .is_some_and(|start| session.events.tick().saturating_sub(start) < 120)
+                .is_some_and(|start| tick.saturating_sub(start) < 120)
         {
             skit::centered(
                 &mut batch,
-                &self.common.font,
-                self.common.menu.label(if camera_mode {
+                font,
+                menu.label(if camera_mode {
                     "world_camera_far"
                 } else {
                     "world_camera_near"
@@ -91,22 +89,18 @@ impl Artwork {
                 false,
             )?;
         }
-        self.graphics.map.render(
-            &self.common.menu,
-            session,
-            prediction
-                .as_ref()
-                .and_then(|p| p.world().map(|w| (&w.session, p.alpha))),
-            &mut batch,
-            commands,
-        )?;
+        let future = prediction
+            .as_ref()
+            .and_then(|p| Some((&p.world()?.session, p.alpha)));
+        let map = menu.world_map_art(session.travel.state().world.index())?;
+        let (atlas, sprites) = menu.world_hud_art()?;
+        let (background, compass) = map::draw(session, future, &mut batch, map.size, sprites);
         if let Some((line, alpha)) = session.cinematic.as_ref().and_then(|c| c.dialogue()) {
-            let alpha = prediction
-                .as_ref()
-                .and_then(|p| {
-                    let (next, b) = p.world()?.session.cinematic.as_ref()?.dialogue()?;
+            let alpha = future
+                .and_then(|(session, t)| {
+                    let (next, b) = session.cinematic.as_ref()?.dialogue()?;
                     (next.text == line.text && next.speaker == line.speaker)
-                        .then_some(alpha + (b - alpha) * p.alpha)
+                        .then_some(alpha + (b - alpha) * t)
                 })
                 .unwrap_or(alpha);
             let name = session
@@ -115,250 +109,94 @@ impl Artwork {
                 .party
                 .as_ref()
                 .and_then(|party| party.member(&line.speaker))
-                .and_then(|member| member.saved_name(self.common.font.as_ref()))
+                .and_then(|member| member.saved_name(font))
                 .or_else(|| {
-                    text.characters
-                        .get(&line.speaker)
-                        .map(|name| name.as_str().into())
+                    session
+                        .events
+                        .resources()
+                        .character_name(&line.speaker)
+                        .map(Into::into)
                 });
-            if self.common.spec.layout.widescreen {
-                widescreen_subtitle(
-                    &mut batch,
-                    &self.common,
-                    resolution,
-                    &line.text,
-                    name.as_deref(),
-                    alpha,
-                )?;
-            } else {
-                let font = &self.common.font;
-                let lines = line.text.lines();
-                let y = 424. - lines.clone().count() as f32 * 26.;
-                batch.quad(
-                    [0., y - 16., 640., 440.],
-                    [0.5; 4],
-                    [0., 0., 0., alpha * 0.5],
-                );
-                let width = lines
-                    .clone()
-                    .map(|line| cinematic_width(font, line, 24.))
-                    .collect::<Result<Vec<_>>>()?
-                    .into_iter()
-                    .fold(0., f32::max);
-                let x = ((640. - width) / 2.).trunc();
-                for (index, line) in lines.enumerate() {
-                    let position = [x, y + 8. + index as f32 * 26.];
-                    cinematic_text(&mut batch, font, line, position, 24., alpha)?;
-                }
-                if let Some(name) = name.as_deref() {
-                    let width = cinematic_width(font, name, 16.)?;
-                    cinematic_text(&mut batch, font, name, [x - width, y - 8.], 16., alpha)?;
-                }
-            }
+            let spec = &menu.skin().dialogue;
+            let wide = spec.layout.widescreen.then_some(&spec.glyph_widths);
+            subtitle(
+                &mut batch,
+                font,
+                wide,
+                resolution,
+                &line.text,
+                name.as_deref(),
+                alpha,
+            )?;
         }
-        let menu = &self.common.menu;
-        let prompt = match session.prompt() {
-            Some(resonance_game::overworld::Prompt::ChangeWorld { destination }) => Some(
-                if *destination == resonance_game::overworld::World::Sylvarant {
-                    menu.world_label("world_to_sylvarant", "Go to Sylvarant?")
-                } else {
-                    menu.world_label("world_to_tethe_alla", "Go to Tethe'alla?")
-                }
-                .into(),
-            ),
-            Some(resonance_game::overworld::Prompt::Enter { name, .. }) => Some(name.clone()),
-            Some(resonance_game::overworld::Prompt::Guidepost { name }) => Some(
-                menu.world_label(
-                    "world_guidepost",
-                    "Long-range Mode is now available in\n%s.",
-                )
-                .replace("%s", name),
-            ),
-            Some(resonance_game::overworld::Prompt::Item { item, received }) => {
-                let template = if *received {
-                    menu.world_label("world_item", "Obtained %s.")
-                } else {
-                    menu.world_label(
-                        "world_item_full",
-                        "Found %s,\nbut you cannot carry any more.",
-                    )
-                };
-                Some(template.replace(
-                    "%s",
-                    text.items.get(item).context("world item name missing")?,
-                ))
-            }
-            None => None,
-        };
-        self.common
-            .render_world_notifications(session, prediction.as_deref_mut(), commands)?;
-        if !batch.indices.is_empty() {
-            self.graphics.layer.update(
-                batch.clone(),
-                [self.common.font.width, self.common.font.height],
-            );
+        let prompt = menu.world_prompt(session)?;
+        let source = Source::World(session, prompt.as_deref());
+        self.graphics.paint(commands, |draw| {
+            draw(2., map, &background);
+            draw(3., self.common.dialogue.font(), &batch);
+            draw(3.1, atlas, &compass);
+        });
+        let art = &mut self.common;
+        art.resolution = resolution;
+        art.render_prompt(source, prediction.as_deref_mut(), commands)?;
+        let next = prediction.as_deref();
+        if art.render_skit(source, next, commands, images, server)? {
+            art.render_dialogue(source, next, &BTreeMap::new(), commands)?;
+            let tick = source.menu().map_or(tick, |m| m.tick);
+            art.menu
+                .render_scene(source, tick, resolution, viewer, prediction, commands)?;
         }
-        self.graphics
-            .layer
-            .show(!batch.indices.is_empty(), commands);
-        self.common.resolution = resolution;
-        if !self.common.skits.render(
-            session.active_skit.as_ref(),
-            prediction.as_ref().and_then(|p| {
-                p.world()?
-                    .session
-                    .active_skit
-                    .as_ref()
-                    .map(|s| (s, p.alpha))
-            }),
-            &self.common.font,
-            resolution,
-            commands,
-            images,
-            materials,
-            server,
-        )? {
-            return Ok(());
-        }
-        let empty_dialogue = BTreeMap::new();
-        let (world, dialogue) = session
-            .active_skit
-            .as_ref()
-            .map_or((&session.events.world, &empty_dialogue), |skit| {
-                (&skit.events.world, &skit.dialogue)
-            });
-        self.common.render_dialogue(
-            world,
-            dialogue,
-            world,
-            prediction.as_deref(),
-            session
-                .active_skit
-                .as_ref()
-                .map_or(session.events.tick(), |skit| skit.events.tick()),
-            &BTreeMap::new(),
-            commands,
-            materials,
-        )?;
-        self.common.menu.render(
-            menu::Source::World(session, prompt.as_deref()),
-            &self.common.font,
-            &self.common.spec,
-            session
-                .menu
-                .as_ref()
-                .map_or(session.events.tick(), |m| m.tick),
-            resolution,
-            viewer,
-            prediction,
-            commands,
-        )
+        Ok(())
     }
 }
 
 // The widescreen cutscene uses a 1280×720 canvas. Its bar reserves 30 pixels
 // per line, while the text printer advances by the glyph height plus three.
-fn widescreen_subtitle(
+fn subtitle(
     batch: &mut Batch,
-    art: &super::Artwork,
+    font: &BitmapFont,
+    widths: Option<&BTreeMap<char, u16>>,
     resolution: crate::Resolution,
     text: &str,
     name: Option<&str>,
     alpha: f32,
 ) -> Result<()> {
+    use bitmap_text::{Caption, WidescreenText};
     let lines = text.lines();
-    let top = 644. - lines.clone().count() as f32 * 30.;
-    let [left, _, right, _] = resolution.ui_rect();
-    batch.quad(
-        [left, (top - 22.) / 1.5, right, 666. / 1.5],
-        [0.5; 4],
-        [0., 0., 0., alpha * 0.5],
-    );
-
-    let printer = bitmap_text::WidescreenText {
-        font: &art.font,
-        widths: Some(&art.spec.glyph_widths),
+    let count = lines.clone().count() as f32;
+    let wide = WidescreenText {
+        font,
+        widths,
         scale_x: 1.,
     };
-    let widest = lines
-        .clone()
-        .map(|line| printer.width(line, 28.))
-        .fold(0., f32::max);
-    let x = ((1280. - widest) / 2.).trunc();
-    let y = top + 9.;
-    for (index, line) in lines.enumerate() {
-        printer.draw(batch, line, [x, y + index as f32 * 31.], 28., alpha)?;
+    let (printer, bar, [width, y, height, pitch, name_size]) = if widths.is_some() {
+        let top = 644. - count * 30.;
+        let [left, _, right, _] = resolution.ui_rect();
+        (
+            Caption::Wide(&wide),
+            [left, (top - 22.) / 1.5, right, 666. / 1.5],
+            [1280., top + 9., 28., 31., 22.],
+        )
+    } else {
+        let top = 424. - count * 26.;
+        (
+            Caption::Cinema(font),
+            [0., top - 16., 640., 440.],
+            [640., top + 8., 24., 26., 16.],
+        )
+    };
+    batch.quad(bar, [0.5; 4], [0., 0., 0., alpha * 0.5]);
+    let mut widest = 0f32;
+    for line in lines.clone() {
+        widest = widest.max(printer.width(line, height)?);
+    }
+    let x = ((width - widest) / 2.).trunc();
+    for (i, line) in lines.enumerate() {
+        printer.draw(batch, line, [x, y + i as f32 * pitch], height, alpha)?;
     }
     if let Some(name) = name {
-        printer.draw(
-            batch,
-            name,
-            [x - printer.width(name, 22.), y - 22.],
-            22.,
-            alpha,
-        )?;
+        let at = [x - printer.width(name, name_size)?, y - name_size];
+        printer.draw(batch, name, at, name_size, alpha)?;
     }
     Ok(())
-}
-
-fn cinematic_width(font: &BitmapFont, text: &str, height: f32) -> Result<f32> {
-    let characters: Vec<_> = text.chars().collect();
-    characters
-        .iter()
-        .enumerate()
-        .map(|(index, &c)| {
-            let narrow = resonance_content::font::is_single_byte(c);
-            let measure = if narrow {
-                characters.get(index + 1).copied().unwrap_or(' ')
-            } else {
-                c
-            };
-            let glyph = font
-                .glyphs
-                .get(&measure)
-                .context("missing cinematic glyph")?;
-            Ok((glyph.advance as f32 * height / if narrow { 34. } else { 25. }).trunc())
-        })
-        .sum()
-}
-fn cinematic_text(
-    batch: &mut Batch,
-    font: &BitmapFont,
-    text: &str,
-    [mut x, y]: [f32; 2],
-    height: f32,
-    alpha: f32,
-) -> Result<()> {
-    for c in text.chars() {
-        let glyph = font.glyphs.get(&c).context("missing cinematic glyph")?;
-        let narrow = resonance_content::font::is_single_byte(c);
-        let width = height * if narrow { 0.5 } else { 1. };
-        batch.quad(
-            [x, y, x + width, y + height],
-            glyph_uv(glyph.rect),
-            [1., 1., 1., alpha],
-        );
-        x += (glyph.advance as f32 * height / if narrow { 34. } else { 25. }).trunc();
-    }
-    Ok(())
-}
-
-#[derive(Clone)]
-pub(super) struct Graphics {
-    layer: Layer,
-    map: map::Artwork,
-}
-impl Graphics {
-    pub(super) fn prepare(
-        menu: &menu::MenuArtwork,
-        font: &Handle<Surface>,
-        commands: &mut Commands,
-    ) -> Result<Self> {
-        let map = map::Artwork::prepare(menu, commands)?;
-        let layer = Layer::new(font.clone(), 3., commands);
-        Ok(Self { layer, map })
-    }
-    pub(super) fn layers(&self) -> impl Iterator<Item = &Layer> {
-        std::iter::once(&self.layer).chain(self.map.layers())
-    }
 }

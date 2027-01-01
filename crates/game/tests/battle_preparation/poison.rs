@@ -1,58 +1,47 @@
 use super::*;
 use resonance_battle::{ActorId, Cue, Effects};
 use resonance_content::diagnostics::Diagnostics;
-use resonance_events::{
-    battle::DefeatPolicy,
-    party::{Party, Poison},
-};
+use resonance_events::party::Poison;
 
 #[test]
 #[ignore = "requires current opening encounter and poison effect publications; no devices"]
 fn saved_poison_emits_scene_feedback_that_expires() -> Result<()> {
-    let (retained, data, menus) = super::installed_session()?;
-    let mut party = Party::new(&data, Default::default())?;
-    party.formation = [1, 2, 3]
-        .map(|id| native_key::<resonance_content::characters::Entry>(&retained, id))
-        .into_iter()
-        .collect::<Result<_>>()?;
-    let index = party
-        .member_index(&party.formation[0])
-        .map_err(anyhow::Error::msg)?;
+    let fixture = ColdEncounter::load()?;
+    let mut party = fixture.party(&[1, 2, 3])?;
+    let index = formation_index(&party, 0)?;
     party.members[index].ailments.poison = Poison::Mild;
     party.settings.battle_controls = [0; 4];
-    let (_, prepared) = prepare_encounter(
-        &retained,
-        &menus,
-        &data,
-        &party,
-        opening_setup(&retained, 1, DefeatPolicy::GameOver)?,
-        opening_options(&retained, 17)?,
-    )?;
+    let options = opening_options(&fixture.files, 17)?;
+    let (_, prepared) = fixture.prepare_with(&party, 1, DefeatPolicy::GameOver, options)?;
 
     let diagnostics = Diagnostics::new(true);
+    let poison = prepared
+        .feedback
+        .effect(symphonia_constants::CommonEffect::Poison)
+        .context("missing poison effect")?;
     let mut effects = Effects::new(
-        prepared.effect_banks,
-        Some(prepared.poison_effect),
+        prepared.programs.banks,
+        Some(poison),
         1,
         diagnostics.clone(),
     )?
-    .with_head_anchors(prepared.head_anchors);
+    .with_head_anchors(prepared.programs.head_anchors);
     let mut battle = prepared.core;
     let owner = ActorId::from_index(0)?;
-    let pulse = Cue::PoisonPulse { actor: owner };
     let mut pulsed = false;
     let mut emitted = false;
     for _ in 0..1200 {
-        let mut frame = battle.step(BattleInput::default())?;
-        let clock = frame.clock;
-        battle.advance_models(&mut frame, clock, true)?;
+        let frame = step_and_animate(&mut battle, BattleInput::default(), true)?;
         effects.advance(&frame, false)?;
-        pulsed |= frame.cues.contains(&pulse);
+        pulsed |= frame
+            .cues
+            .iter()
+            .any(|cue| matches!(cue,Cue::PoisonPulse{actor,..} if *actor == owner));
         if pulsed {
             let actor = &frame.actors[0];
             emitted = effects.frames().iter().any(|particle| {
                 particle.owner == owner
-                    && particle.resource == prepared.poison_effect.resource
+                    && particle.resource == poison.resource
                     && particle.origin[1] > actor.position[1]
             });
             if emitted {

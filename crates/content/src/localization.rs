@@ -1,49 +1,22 @@
 //! Text selection is independent of the spoken dialogue catalogue.
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-#[derive(
-    Debug,
-    Default,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "lowercase")]
-pub enum Language {
-    #[default]
-    English,
-    French,
-    Spanish,
-    German,
-    Italian,
+asset_choices! {
+    mapped name -> &'static str;
+    #[derive(Default, Hash)]
+    #[serde(rename_all = "lowercase")]
+    pub enum Language {
+        #[default]
+        English => "english",
+        French => "french",
+        Spanish => "spanish",
+        German => "german",
+        Italian => "italian",
+    }
 }
 
 impl Language {
-    pub const ALL: [Self; 5] = [
-        Self::English,
-        Self::French,
-        Self::Spanish,
-        Self::German,
-        Self::Italian,
-    ];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::English => "english",
-            Self::French => "french",
-            Self::Spanish => "spanish",
-            Self::German => "german",
-            Self::Italian => "italian",
-        }
-    }
-
     /// Shown in the language itself so the user can always find it.
     pub fn label(self) -> &'static str {
         match self {
@@ -61,7 +34,7 @@ impl Language {
     }
 }
 
-pub use symphonia_script_compiler::MESSAGE_MARKER;
+pub use symphonia_script::compiler::MESSAGE_MARKER;
 
 pub fn path(language: Language, logical: &str) -> String {
     format!("localization/{}/{logical}", language.name())

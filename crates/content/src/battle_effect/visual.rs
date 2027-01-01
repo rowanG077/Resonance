@@ -1,49 +1,36 @@
 //! Render choices resolved while importing an effect.
-use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+use crate::Required;
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ParticleBlend {
+    Alpha,
+    Additive,
+    Subtractive,
+}
+
+#[symphonia_script::asset(sparse, PartialEq)]
 pub struct ParticleVisual {
     #[serde(default)]
     pub geometry: ParticleShape,
     #[serde(default)]
     pub orientation: Orientation,
+    #[required]
     pub texture: ParticleTexture,
     /// Sample the completed scene through the texture's opacity mask.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene_sample: Option<[i8; 2]>,
-    #[serde(with = "super::labels::blend")]
-    pub blend: u8,
-    #[serde(
-        default = "crate::defaults::enabled",
-        skip_serializing_if = "crate::defaults::is_enabled"
-    )]
+    #[required]
+    pub blend: ParticleBlend,
+    #[initial(true)]
     pub depth_test: bool,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub depth_write: bool,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub ground_relative: bool,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub anchored: bool,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub copies: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub copy_rotation: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub after_actor: bool,
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, Default, PartialEq, Eq)]
 pub enum Orientation {
     World,
     FixedWorld,
@@ -54,10 +41,7 @@ pub enum Orientation {
 }
 
 /// Texture-panel layout, independent of the geometry's tessellation.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[symphonia_script::asset(kind, Copy, PartialEq, Eq)]
 pub enum UvLayout {
     Repeat,
     Advance,
@@ -70,10 +54,51 @@ pub enum UvLayout {
     },
 }
 
-#[derive(
-    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
+impl UvLayout {
+    pub fn validate(self) -> anyhow::Result<()> {
+        (!matches!(self, Self::AlternatingHalves { panels_per_half: 0 }))
+            .require("particle UV layout has no panels per half")
+    }
+
+    /// The atlas packer and live renderer must select the same signed
+    /// texel rectangle, including half-width panels and unsigned cycles.
+    pub fn panel(self, mut rect: [i32; 4], panel: u16, columns: u8) -> [i32; 4] {
+        let column = match self {
+            Self::Repeat => 0,
+            Self::Advance => panel,
+            Self::Cycle if columns == 0 => panel,
+            Self::Cycle => panel % u16::from(columns),
+            Self::HalfWidthCycle => {
+                rect[2] >>= 1;
+                panel % (u16::from(columns.max(1)) * 2)
+            }
+            Self::AlternatingHalves { panels_per_half } => {
+                rect[2] >>= 1;
+                (panel / u16::from(panels_per_half)) % 2
+            }
+        };
+        rect[0] += rect[2] * i32::from(column);
+        rect
+    }
+}
+
+#[symphonia_script::asset(
+    kind,
+    sparse(
+        flared,
+        hidden,
+        flat,
+        depth,
+        radius_step,
+        segment_offset,
+        fade_edge,
+        elliptical,
+        copy_axis,
+        local_copies
+    ),
+    Default,
+    PartialEq
 )]
-#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ParticleShape {
     NoDraw,
     #[default]
@@ -84,28 +109,21 @@ pub enum ParticleShape {
     SquareBand,
     Ring {
         segments: u8,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         flared: bool,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         hidden: bool,
         uv_layout: UvLayout,
     },
     Orbit,
     RadialQuads {
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         flat: bool,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
-        advance_u: bool,
+        uv_layout: UvLayout,
     },
     BillboardTrail,
     Ribbon {
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         depth: bool,
     },
     Spiral {
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         radius_step: f32,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         segment_offset: [f32; 3],
         steps_per_segment: u8,
         uv_layout: UvLayout,
@@ -113,12 +131,10 @@ pub enum ParticleShape {
     Disc {
         segments: u8,
         /// Preserve the rim's hue while fading to transparent at its radius.
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         fade_edge: bool,
     },
     Shell {
         segments: u8,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         elliptical: bool,
         uv_layout: UvLayout,
     },
@@ -129,9 +145,7 @@ pub enum ParticleShape {
         columns: u8,
     },
     VertexQuad {
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         copy_axis: u8,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         local_copies: bool,
     },
     Unsupported {
@@ -139,18 +153,13 @@ pub enum ParticleShape {
     },
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[symphonia_script::asset(sparse, kind, Copy, PartialEq, Eq)]
 pub enum ParticleTexture {
     Untextured,
     Atlas {
         #[serde(with = "super::labels::atlas")]
         slot: u8,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         dual: bool,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         palette_set: u8,
     },
 }
@@ -175,21 +184,13 @@ impl ParticleTexture {
     }
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(sparse, Copy, PartialEq, Eq)]
 pub struct ModelVisual {
-    #[serde(with = "super::labels::blend")]
-    pub blend: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    #[required]
+    pub blend: ParticleBlend,
     pub lit: bool,
-    #[serde(
-        default = "crate::defaults::enabled",
-        skip_serializing_if = "crate::defaults::is_enabled"
-    )]
+    #[initial(true)]
     pub depth_test: bool,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub cull_back: bool,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub before_actor: bool,
 }

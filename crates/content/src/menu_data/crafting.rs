@@ -1,29 +1,17 @@
 //! Equipment customization recipes and vendor labels.
-use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use crate::prelude::*;
 pub mod document;
-pub type RecipeKey = crate::resources::Key<Recipe>;
-pub type VendorKey = crate::resources::Key<Vendor>;
-impl crate::resources::Resource for Recipe {
-    const FAMILY: &'static str = "crafting-recipe";
-    const ROOT: &'static str = "crafting/recipes";
-    const ENTRY: &'static str = "recipe.jsonc";
-}
-impl crate::resources::Resource for Vendor {
-    const FAMILY: &'static str = "crafting-vendor";
-    const ROOT: &'static str = "crafting/vendors";
-    const ENTRY: &'static str = "vendor.jsonc";
-}
+resource_paths!(Recipe as RecipeKey; "crafting-recipe", "crafting/recipes", "recipe.jsonc");
+resource_paths!(Vendor as VendorKey; "crafting-vendor", "crafting/vendors", "vendor.jsonc");
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[derive(Debug, Clone, Default)]
 pub struct Data {
-    pub recipes: BTreeMap<RecipeKey, Recipe>,
-    pub vendors: BTreeMap<VendorKey, Vendor>,
+    pub recipes: crate::resources::Catalogue<Recipe>,
+    pub vendors: crate::resources::Catalogue<Vendor>,
     pub labels: Labels,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Default)]
 pub struct Labels {
     pub heading: String,
     pub confirmation: String,
@@ -47,13 +35,13 @@ impl Labels {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct Recipe {
     pub result: crate::items::Key,
     pub ingredients: BTreeMap<crate::items::Key, u16>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct Vendor {
     pub name: String,
     pub recipes: BTreeMap<RecipeKey, i32>,
@@ -66,29 +54,25 @@ impl Vendor {
 }
 impl Data {
     pub fn validate(&self, items: &super::MenuItems) -> Result<()> {
-        ensure!(
-            self.labels.texts().all(|s| !s.is_empty()),
-            "missing crafting labels"
-        );
-        for (key, recipe) in &self.recipes {
-            ensure!(
-                items.contains_key(&recipe.result)
-                    && recipe
-                        .ingredients
-                        .iter()
-                        .all(|(item, count)| items.contains_key(item) && *count > 0),
-                "invalid crafting recipe {key}"
-            );
+        self.labels
+            .texts()
+            .all(|s| !s.is_empty())
+            .require("missing crafting labels")?;
+        for (key, recipe) in self.recipes.iter() {
+            (items.contains_key(&recipe.result)
+                && recipe
+                    .ingredients
+                    .iter()
+                    .all(|(item, count)| items.contains_key(item) && *count > 0))
+            .require_with(|| format!("invalid crafting recipe {key}"))?;
         }
-        for (key, vendor) in &self.vendors {
-            ensure!(
-                !vendor.name.is_empty()
-                    && vendor
-                        .recipes
-                        .keys()
-                        .all(|recipe| self.recipes.contains_key(recipe)),
-                "invalid crafting vendor {key}"
-            );
+        for (key, vendor) in self.vendors.iter() {
+            (!vendor.name.is_empty()
+                && vendor
+                    .recipes
+                    .keys()
+                    .all(|recipe| self.recipes.contains_key(recipe)))
+            .require_with(|| format!("invalid crafting vendor {key}"))?;
         }
         Ok(())
     }

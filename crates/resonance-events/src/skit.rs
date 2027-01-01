@@ -1,13 +1,9 @@
 //! A skit owns its portraits and media clock while the field is suspended.
-use anyhow::{Context, Result};
-use resonance_content::skit::{
-    PortraitAsset, PortraitFrame, PortraitRecipe, PortraitTile, SkitCatalog, document::portraits,
-};
-use std::collections::BTreeMap;
+use crate::prelude::*;
+use resonance_content::skit::{PortraitRecipe, PortraitTile, SkitCatalog, document::portraits};
 
 #[derive(Default, Clone)]
 pub struct Scene {
-    pub definition: Option<resonance_content::skit::document::Key>,
     /// The caller's story clock stays suspended while the skit clock advances.
     pub story_tick: u32,
     pub portraits: BTreeMap<u8, Portrait>,
@@ -65,7 +61,7 @@ pub struct Media {
     pub started: u32,
     pub frames: u32,
     pub sample_rate: u32,
-    voice_pending: bool,
+    pub(crate) voice_pending: bool,
     pub sound: resonance_content::sound::Key,
 }
 impl Media {
@@ -75,22 +71,6 @@ impl Media {
     // Completion includes the final complete block and the mono output buffer.
     const PCM_FIFO_SAMPLES: u64 = 4096;
 
-    pub(crate) fn new(
-        original: Option<u32>,
-        started: u32,
-        sound: resonance_content::sound::Key,
-        media: &resonance_content::skit::SkitMedia,
-        sample_rate: u32,
-    ) -> Self {
-        Self {
-            original,
-            started,
-            frames: media.frames,
-            sample_rate,
-            voice_pending: media.voice.is_some(),
-            sound,
-        }
-    }
     pub fn ready(&self, tick: u32) -> bool {
         tick.saturating_sub(self.started) >= Self::PREPARE_UPDATES
     }
@@ -129,7 +109,7 @@ impl Media {
         None
     }
 }
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Portrait {
     pub id: i32,
     pub(crate) authored_handle: Option<i32>,
@@ -161,40 +141,33 @@ pub struct Portrait {
 impl Portrait {
     const MOUTH: usize = 1;
 
-    pub(crate) fn new(id: i32, resource: u32, asset: &PortraitAsset) -> Self {
+    pub(crate) fn new(
+        id: i32,
+        resource: u32,
+        asset: &portraits::Document,
+        [x, y]: [f32; 2],
+    ) -> Self {
         Self {
             id,
-            authored_handle: None,
             resource,
-            position: [320., 240., 0.],
-            drawn_position: [320., 240.],
-            motion: None,
-            size: asset.size.map(|v| v as f32),
-            angle: 0.,
-            tilt: [0.; 2],
+            position: [x, y, 0.],
+            drawn_position: [x, y],
+            size: asset.size().map(|v| v as f32),
             color: [1.; 4],
             opacity: 1.,
             scale: 1.,
-            talking: false,
-            timeline: None,
-            tiles: portraits::initial_tiles(asset.size),
-            track: None,
-            fade_step: 0.,
             scale_target: 1.,
-            scale_step: 0.,
-            cursors: [0; 3],
-            forced: [None; 2],
-            counters: [0; 3],
-            manual: [false; 3],
+            tiles: portraits::initial_tiles(asset.size()),
+            ..Self::default()
         }
     }
+
     pub(crate) fn source<'a>(
         &self,
         catalog: &'a SkitCatalog,
-    ) -> Result<(&'a PortraitAsset, Option<&'a PortraitRecipe>)> {
+    ) -> Result<(&'a portraits::Document, Option<&'a PortraitRecipe>)> {
         let asset = catalog
-            .portraits
-            .get(&self.resource)
+            .portrait(self.resource)
             .with_context(|| format!("uncooked skit portrait {}", self.resource))?;
         let recipe = self
             .timeline
@@ -214,36 +187,22 @@ impl Portrait {
         self.talking = talking;
     }
 
-    pub fn play_track(&mut self, asset: &PortraitAsset, name: &str) -> Result<()> {
-        anyhow::ensure!(
-            asset.tracks.contains_key(name),
-            "portrait track {name} is absent"
-        );
+    pub fn play_track(&mut self, asset: &portraits::Document, name: &str) -> Result<()> {
+        asset
+            .tracks
+            .contains_key(name)
+            .require_with(|| format!("portrait track {name} is absent"))?;
         self.track = Some((name.into(), 0, 0));
         Ok(())
     }
     pub fn copy_layer(
         &mut self,
-        asset: &PortraitAsset,
+        asset: &portraits::Document,
         recipe: Option<&PortraitRecipe>,
         name: &str,
         position: [i16; 2],
     ) -> Result<()> {
-        let image = asset
-            .images
-            .iter()
-            .position(|cutout| cutout.name == name)
-            .with_context(|| format!("portrait layer {name} is absent"))?;
-        portraits::copy_named_tiles(
-            asset.size,
-            &asset.images,
-            &mut self.tiles,
-            &PortraitFrame {
-                image: Some(u16::try_from(image)?),
-                position,
-                ticks: 0,
-            },
-        )?;
+        asset.copy_layer(&mut self.tiles, name, position)?;
         // Imported channels redraw their cutouts every tick. An authored layer
         // takes over just the channel writing at that destination.
         if let Some(recipe) = recipe {
@@ -256,7 +215,7 @@ impl Portrait {
         Ok(())
     }
 
-    fn step(&mut self, asset: &PortraitAsset, recipe: Option<&PortraitRecipe>) -> Result<()> {
+    fn step(&mut self, asset: &portraits::Document, recipe: Option<&PortraitRecipe>) -> Result<()> {
         if let Some(motion) = &self.motion {
             // Travel takes place in the portrait plane, even when the script
             // supplies a depth coordinate for the duration calculation.
@@ -347,14 +306,10 @@ impl Portrait {
         }
         for channel in PortraitRecipe::COPY_ORDER {
             if let Some(frame) = frames[channel] {
-                self.patch(asset, frame)?;
+                asset.copy_frame(&mut self.tiles, frame)?;
             }
         }
         Ok(())
-    }
-
-    fn patch(&mut self, asset: &PortraitAsset, frame: &PortraitFrame) -> Result<()> {
-        portraits::copy_tiles(asset.size, &asset.images, &mut self.tiles, frame)
     }
 }
 impl Scene {
@@ -407,32 +362,24 @@ impl Scene {
 mod tests {
     use super::*;
     use portraits::{Cutout, Layer, NamedFrame, NamedTrack};
+    use resonance_content::skit::PortraitFrame;
 
-    fn fixture() -> (PortraitAsset, Portrait) {
-        let asset = PortraitAsset {
-            size: [16; 2],
-            scale: [1; 2],
+    fn fixture() -> (portraits::Document, Portrait) {
+        let asset = portraits::Document {
             tracks: Default::default(),
-            images: [
-                ("base", [16; 2]),
-                ("eyes", [8; 2]),
-                ("mouth", [8; 2]),
-                ("closed", [8; 2]),
-            ]
-            .into_iter()
-            .map(|(name, size)| Cutout {
-                name: name.into(),
-                image: format!("{name}.ktx2"),
-                size,
-            })
-            .collect(),
+            images: ["base", "eyes", "mouth", "closed"]
+                .into_iter()
+                .map(|name| Cutout {
+                    name: name.into(),
+                    image: format!("{name}.ktx2"),
+                    size: if name == "base" { [16; 2] } else { [8; 2] },
+                })
+                .collect(),
         };
         let portrait = Portrait {
-            position: [0.; 3],
-            drawn_position: [0.; 2],
             talking: true,
             timeline: Some(0),
-            ..Portrait::new(0, 0, &asset)
+            ..Portrait::new(0, 0, &asset, [0.; 2])
         };
         (asset, portrait)
     }
@@ -459,35 +406,43 @@ mod tests {
         };
         portrait.step(&asset, Some(&recipe))?;
         assert_eq!(portrait.tiles[0].image, 2); // Mouth overwrites eyes and extra.
-        recipe.tracks[2][1].image = Some(3);
-        portrait.step(&asset, Some(&recipe))?;
-        assert_eq!(portrait.tiles[0].image, 3); // Skipped writes do not restore old expressions.
-        recipe.tracks[2][1].image = None;
-        portrait.step(&asset, Some(&recipe))?;
-        assert_eq!(portrait.tiles[0].image, 3);
-        portrait.patch(&asset, &frame(Some(1), 0, [-8, 8]))?;
+        for image in [Some(3), None] {
+            recipe.tracks[2][1].image = image;
+            portrait.step(&asset, Some(&recipe))?;
+            assert_eq!(
+                portrait.tiles[0].image, 3,
+                "a skipped write keeps the expression"
+            );
+        }
+        let copy = |portrait: &mut Portrait, position| {
+            asset.copy_frame(&mut portrait.tiles, &frame(Some(1), 0, position))
+        };
+        copy(&mut portrait, [-8, 8])?;
         assert_eq!(portrait.tiles[1], PortraitTile { image: 1, block: 0 });
-        portrait.patch(&asset, &frame(Some(1), 0, [-7, -7]))?;
+        copy(&mut portrait, [-7, -7])?;
         assert_eq!(portrait.tiles[0].image, 1);
-        assert!(portrait.patch(&asset, &frame(Some(1), 0, [-8, 0])).is_err());
-        assert!(portrait.patch(&asset, &frame(Some(1), 0, [0, 16])).is_err());
+        for position in [[-8, 0], [0, 16]] {
+            assert!(
+                copy(&mut portrait, position).is_err(),
+                "unexpected success at {position:?}"
+            );
+        }
         portrait.copy_layer(&asset, None, "base", [0; 2])?;
-        assert_eq!(portrait.tiles, portraits::initial_tiles(asset.size)); // A named base restores the source.
+        assert_eq!(portrait.tiles, portraits::initial_tiles(asset.size())); // A named base restores the source.
         asset.images[1].size = [16, 8];
         for position in [[8, 0], [-8, 8], [0, 16], [0, 1]] {
             assert!(portrait.copy_layer(&asset, None, "eyes", position).is_err());
-            assert_eq!(portrait.tiles, portraits::initial_tiles(asset.size));
+            assert_eq!(portrait.tiles, portraits::initial_tiles(asset.size()));
         }
         portrait.copy_layer(&asset, None, "eyes", [0, 8])?;
         assert_eq!(portrait.tiles[3], PortraitTile { image: 1, block: 1 });
         let mut narrow = asset;
-        narrow.size = [10, 8];
-        narrow.images[0].size = narrow.size;
+        narrow.images[0].size = [10, 8];
         portrait.tiles = vec![
             PortraitTile { image: 2, block: 0 },
             PortraitTile { image: 3, block: 0 },
         ];
-        portrait.patch(&narrow, &frame(Some(0), 0, [8, 0]))?;
+        narrow.copy_frame(&mut portrait.tiles, &frame(Some(0), 0, [8, 0]))?;
         assert_eq!(portrait.tiles[1], portrait.tiles[0]);
         Ok(())
     }
@@ -527,34 +482,20 @@ mod tests {
         portrait.forced[1] = Some(1);
         portrait.counters[1] = 7;
         portrait.step(&asset, Some(&recipe))?;
-        assert_eq!(
-            (
-                portrait.tiles[0].image,
-                portrait.cursors[1],
-                portrait.counters[1]
-            ),
-            (2, 0, 7)
-        );
+        assert_eq!(portrait.tiles[0].image, 2);
+        assert_eq!((portrait.cursors[1], portrait.counters[1]), (0, 7));
+        let blink = [("closed", 2), ("eyes", 1)].map(|(image, duration_ticks)| NamedFrame {
+            duration_ticks,
+            layer: Some(Layer {
+                image: image.into(),
+                position: [8, 0],
+            }),
+        });
         asset.tracks.insert(
             "blink".into(),
             NamedTrack {
                 repeat: false,
-                frames: vec![
-                    NamedFrame {
-                        duration_ticks: 2,
-                        layer: Some(Layer {
-                            image: "closed".into(),
-                            position: [8, 0],
-                        }),
-                    },
-                    NamedFrame {
-                        duration_ticks: 1,
-                        layer: Some(Layer {
-                            image: "eyes".into(),
-                            position: [8, 0],
-                        }),
-                    },
-                ],
+                frames: blink.into(),
             },
         );
         portrait.play_track(&asset, "blink")?;

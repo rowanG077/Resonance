@@ -14,14 +14,17 @@ fn paint_samples_deals_translated_pages_and_reel_wins() -> Result<()> {
             format!("{{move}} First{{page}}Second {{card:{rank}}}"),
         );
     }
-    let render = |casino: &Casino, ui: &UiState| -> Result<DrawBatches> {
-        let mut draw = fixture.drawing(10);
-        draw.paint_casino_test(casino, &fixture.party, ui)?;
+    let mut field = script_external::service(&fixture, resonance_events::menu::Target::Blackjack)?;
+    let casino = field.service.as_mut().unwrap();
+    let mut render = |game: &Casino, ui: &UiState| -> Result<DrawBatches> {
+        casino.activity.controller = FieldController::Casino(game.clone());
+        let draw = fixture.stock(Owner::Service(casino, &fixture.party), ui, 10)?;
         assert!(draw.batches.keys().any(|key| key.1 == DrawRole::Content));
         assert!(
             draw.batches
                 .values()
-                .flat_map(|b| &b.positions)
+                .flat_map(|b| b.iter())
+                .flat_map(|q| &q.positions)
                 .flatten()
                 .all(|v| v.is_finite())
         );

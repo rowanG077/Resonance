@@ -1,12 +1,8 @@
 //! An omitted shadow uses the ordinary footprint; null disables it.
-use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(default, deny_unknown_fields)]
+#[symphonia_script::asset(overrides, strict, Copy, PartialEq)]
 pub struct Shadow {
-    #[serde(skip_serializing_if = "crate::defaults::is_unit")]
     pub scale: f32,
-    #[serde(skip_serializing_if = "ordinary_color")]
     pub color: [u8; 4],
 }
 
@@ -17,16 +13,6 @@ impl Default for Shadow {
             color: [16, 16, 16, 176],
         }
     }
-}
-
-fn ordinary_color(color: &[u8; 4]) -> bool {
-    *color == Shadow::default().color
-}
-pub(super) fn default() -> Option<Shadow> {
-    Some(Shadow::default())
-}
-pub(super) fn is_default(value: &Option<Shadow>) -> bool {
-    *value == default()
 }
 
 #[cfg(test)]

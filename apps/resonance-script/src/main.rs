@@ -1,16 +1,18 @@
-use anyhow::Context;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::Parser;
+use resonance_script::SourceTree;
 use std::path::PathBuf;
-use symphonia_script_compiler::{ScriptKind, SourceResolver, check, native_reference, script_kind};
-use symphonia_script_tools::{SourceTree, StandardSources};
+use symphonia_script::compiler::{Target, native_reference};
 
-#[derive(Parser)]
-#[command(about = "Check and format SymphoniaScript using Resonance's native API")]
-struct Args {
-    #[command(subcommand)]
-    command: Command,
-}
+#[cfg(feature = "hosts")]
+use {
+    anyhow::Context,
+    clap::ValueEnum,
+    resonance_game::overworld::scripts::Rules,
+    resonance_script::StandardSources,
+    symphonia_script::compiler::{ScriptKind, SourceResolver, script_kind},
+};
 
+#[cfg(feature = "hosts")]
 #[derive(Clone, Copy, ValueEnum)]
 enum Host {
     Field,
@@ -22,6 +24,7 @@ enum Host {
     Model,
 }
 
+#[cfg(feature = "hosts")]
 impl Host {
     fn kind(self) -> ScriptKind {
         match self {
@@ -37,25 +40,31 @@ impl Host {
             Self::World => resonance_game::overworld::scripts::native_declarations(),
             Self::Menu => resonance_game::menu::script::native_declarations(),
             Self::Paint => resonance_game::menu::script::paint::native_declarations(),
-            Self::Model => resonance_model_behavior::native_declarations(),
+            Self::Model => resonance_content::model_behavior::native_declarations(),
         }
     }
 }
 
-#[derive(Subcommand)]
+#[derive(Parser)]
+#[command(about = "Check, format and translate SymphoniaScript")]
 enum Command {
     /// Compile modules and their imports without starting the game.
     Check {
-        /// Select a runtime host. Use paint for painters outside the menu::paint namespace.
+        /// Use the project standard library and no host functions.
         #[arg(long)]
+        standalone: bool,
+        /// Select a runtime host. Use paint for painters outside the menu::paint namespace.
+        #[cfg(feature = "hosts")]
+        #[arg(long, conflicts_with = "standalone")]
         host: Option<Host>,
         /// Resolve std modules from this cooked asset directory.
-        #[arg(long)]
+        #[cfg(feature = "hosts")]
+        #[arg(long, conflicts_with = "standalone")]
         assets: Option<PathBuf>,
         /// Read .messages under this directory, mirroring the paths below ROOT.
         #[arg(long)]
         messages_root: Option<PathBuf>,
-        root: String,
+        root: PathBuf,
         #[arg(required = true)]
         modules: Vec<String>,
     },
@@ -65,20 +74,27 @@ enum Command {
         check: bool,
         /// Resolve scenario dialogue labels while keeping translations separate.
         #[arg(long)]
-        messages_root: Option<String>,
-        root: String,
+        messages_root: Option<PathBuf>,
+        root: PathBuf,
         modules: Vec<String>,
     },
     /// Print script signatures and named data types for the selected host.
-    Api { host: Host },
+    Api {
+        #[cfg(feature = "hosts")]
+        host: Option<Host>,
+    },
+    /// Translate between .ssb bytecode, .sym scripts and lossless .ssasm assembly.
+    Scenario(resonance_script::Scenario),
+    #[cfg(feature = "hosts")]
     /// Print optional .sym node references from a model's current GLB skeleton.
     Nodes { model: PathBuf },
 }
 
 fn main() -> anyhow::Result<()> {
-    let args = Args::parse();
-    match args.command {
+    match Command::parse() {
+        #[cfg(feature = "hosts")]
         Command::Check {
+            standalone: false,
             host,
             assets,
             messages_root,
@@ -99,6 +115,15 @@ fn main() -> anyhow::Result<()> {
                     .unwrap_or(&generated),
             };
             for module in &modules {
+                if module == Rules::MODULE {
+                    anyhow::ensure!(
+                        matches!(host, None | Some(Host::World)),
+                        "{} requires the world host",
+                        Rules::MODULE
+                    );
+                    Rules::prepare(&sources).context("checking world rules")?;
+                    continue;
+                }
                 let source = sources
                     .source(module)
                     .with_context(|| format!("module not found: {module}"))?;
@@ -120,13 +145,16 @@ fn main() -> anyhow::Result<()> {
                 );
                 let natives = selected.map(Host::declarations).unwrap_or_default();
                 let painter = matches!(selected, Some(Host::Paint));
-                if let (ScriptKind::Library, Some(host)) = (kind, selected) {
-                    symphonia_script_compiler::check_library(module, &sources, &natives, host.kind(), painter)
-                } else if kind == ScriptKind::Menu && painter {
-                    symphonia_script_compiler::compile_menu_painter(module, &sources, &natives).map(drop)
-                } else {
-                    check(module, &sources, &natives)
-                }
+                let target = match (kind, selected) {
+                    (ScriptKind::Library, Some(host)) => Target::Library {
+                        natives: &natives,
+                        host: host.kind(),
+                        painter,
+                    },
+                    (ScriptKind::Menu, Some(Host::Paint)) => Target::Painter(&natives),
+                    _ => Target::Program(&natives),
+                };
+                target.compile(module, &sources)
                     .with_context(|| if kind == ScriptKind::Library && selected.is_none() {
                         format!("checking library '{module}' without host natives; for host services, check an entry importing this library or specify --host")
                     } else {
@@ -135,35 +163,31 @@ fn main() -> anyhow::Result<()> {
             }
             println!("checked {} module(s)", modules.len());
         }
+        Command::Check {
+            root,
+            messages_root,
+            modules,
+            ..
+        } => {
+            let tree = SourceTree::load(root)?.with_messages(messages_root.as_deref(), &modules)?;
+            for module in &modules {
+                Target::Program(&[]).compile(module, &tree)?;
+            }
+            println!("checked {} module(s)", modules.len());
+        }
         Command::Fmt {
             check,
             messages_root,
             root,
             modules,
-        } => {
-            let mut command = vec!["fmt".into()];
-            if check {
-                command.push("--check".into());
-            }
-            if let Some(messages_root) = messages_root {
-                command.extend(["--messages-root".into(), messages_root]);
-            }
-            command.push(root);
-            command.extend(modules);
-            symphonia_script_tools::run(command, &[], &mut std::io::stdout().lock())?;
-        }
-        Command::Api { host } => {
-            let reference = match host {
-                Host::Field => symphonia_script_compiler::native_reference_with_parameters(
-                    resonance_events::authored::native_signatures(),
-                ),
-                Host::Menu => resonance_game::menu::script::native_reference(),
-                Host::Paint => resonance_game::menu::script::paint::native_reference(),
-                _ => native_reference(&host.declarations()),
-            };
-            print!("{reference}");
-        }
+        } => SourceTree::load(root)?.format(modules, messages_root.as_deref(), check)?,
+        #[cfg(feature = "hosts")]
+        Command::Api { host: Some(host) } => print!("{}", native_reference(&host.declarations())),
+        Command::Api { .. } => print!("{}", native_reference(&[])),
+        Command::Scenario(command) => command.run()?,
+        #[cfg(feature = "hosts")]
         Command::Nodes { model } => {
+            resonance_script::reject_symlinks(&model)?;
             let bytes =
                 std::fs::read(&model).with_context(|| format!("read model {}", model.display()))?;
             let names = resonance_content::animation::joint_names_from_glb(&bytes)?;

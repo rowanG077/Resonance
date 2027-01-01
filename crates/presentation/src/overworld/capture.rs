@@ -1,14 +1,8 @@
 //! Render a documented world observer using the production package and renderer.
 use super::*;
-use bevy::{
-    camera::RenderTarget,
-    render::view::screenshot::{Screenshot, ScreenshotCaptured},
-    window::ExitCondition,
-};
+use crate::field_view::observer::{Snapshot, Target};
+use crate::prelude::*;
 use resonance_events::input::Button;
-use std::path::Path;
-use symphonia_constants::GlobalId;
-use symphonia_script::scenario::known_global_address;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,10 +106,7 @@ fn named_world_renderer_uses_only_captured_resources() -> Result<()> {
 pub(super) struct Scene(pub super::Scene);
 #[derive(Resource)]
 struct Capture {
-    path: std::path::PathBuf,
-    start: std::time::Instant,
-    settled: u32,
-    requested: bool,
+    snapshot: Snapshot,
     transition_failure: bool,
     simulation_ticks: u16,
     _skit_scope: Option<crate::loading::LoadTasks>,
@@ -134,14 +125,19 @@ pub fn capture_overworld(root: &Path, output: &Path, probe: &Probe) -> Result<()
         })
         .transpose()?;
     let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
-    let mut selected = library.snapshot();
-    resonance_content::preparation::gameplay(&mut selected, &diagnostics, &|| false)?;
-    let selected =
-        resonance_content::prepared::Files::from_snapshot(selected, || false, diagnostics.clone())?;
+    let mut selected = library.prepare(diagnostics.clone(), &|| false);
+    resonance_content::preparation::gameplay(&mut selected)?;
+    let selected = resonance_content::prepared::Files::from_snapshot(selected)?;
     let data = resonance_content::session::SessionData::load(&selected)?;
-    let mut party = resonance_events::party::Party::new(&data, Default::default())?;
+    let mut persistent = crate::new_game::story_progress(&data, probe.story)?;
+    persistent.event_flags = probe.event_flags.clone();
+    let party = persistent
+        .story
+        .party
+        .as_mut()
+        .context("missing world capture party")?;
     if let Some(formation) = &probe.formation {
-        anyhow::ensure!(!formation.is_empty(), "capture needs a party leader");
+        (!formation.is_empty()).require("capture needs a party leader")?;
         party.formation = formation
             .iter()
             .map(|id| library.native_key::<resonance_content::characters::Entry>(u32::from(*id)))
@@ -149,30 +145,13 @@ pub fn capture_overworld(root: &Path, output: &Path, probe: &Probe) -> Result<()
         party.field_leader = party.formation.first().cloned();
     }
     party.validate(&data)?;
-    let models = super::Package::required_models(&library, &party, &[])?;
-    let prepared = super::Package::capture_for(
-        &library,
-        &mut Default::default(),
-        cinematic.as_ref(),
-        &[],
-        &models,
-        || false,
-        diagnostics,
-    )?;
+    let mut selection = super::Selection::party(&library, party, vec![])?;
+    selection.cinematic = cinematic.clone();
+    let prepared = selection.capture(&library, &mut Default::default(), || false, diagnostics)?;
     let audio = prepared.audio.clone();
     let mut skit_files = None;
     let package = prepared.world;
-    let mut persistent = resonance_events::PersistentState {
-        event_flags: probe.event_flags.clone(),
-        party: Some(party),
-        ..Default::default()
-    };
-    persistent.party.as_mut().unwrap().encounter_modifier = probe.encounter_modifier.clone();
-    persistent.memory.write(
-        known_global_address(GlobalId::Story),
-        symphonia_script::Width::S32,
-        probe.story,
-    )?;
+    party.encounter_modifier = probe.encounter_modifier.clone();
     persistent.memory.write(
         resonance_content::appearance::ANGEL_PROGRESS,
         symphonia_script::Width::S32,
@@ -184,13 +163,7 @@ pub fn capture_overworld(root: &Path, output: &Path, probe: &Probe) -> Result<()
         probe.state.world.index() as i32,
     )?;
     let mut session = if let Some(id) = probe.cinematic {
-        let definition = package
-            .definition
-            .visuals
-            .cinematics
-            .get(cinematic.as_ref().unwrap())
-            .context("capture cinematic missing")?;
-        persistent.party.as_mut().unwrap().travel.overworld = Some(probe.state.clone());
+        party.travel.overworld = Some(probe.state.clone());
         let mut source = resonance_events::GameWorld::default();
         source.party = persistent.party.clone();
         source
@@ -200,23 +173,13 @@ pub fn capture_overworld(root: &Path, output: &Path, probe: &Probe) -> Result<()
                     original: Some(id),
                     following: resonance_events::SceneDestination::ResumeWorld,
                 },
-                &package.resources,
+                package.resources(),
             )
             .map_err(anyhow::Error::msg)?;
-        game::Session::play_cinematic(
-            &package,
-            source.world_transition.as_ref().unwrap(),
-            Arc::new(definition.clone()),
-            persistent,
-            Default::default(),
-        )?
+        let request = source.world_transition.as_ref().unwrap();
+        package.enter(&request.target, persistent, Default::default())?
     } else {
-        game::Session::enter(
-            package.assets(probe.state.world, &persistent)?,
-            probe.state.clone(),
-            persistent,
-            Default::default(),
-        )?
+        package.start(probe.state.clone(), persistent, Default::default())?
     };
     for _ in 0..if probe.cinematic.is_none() {
         probe.camera_ticks
@@ -229,8 +192,8 @@ pub fn capture_overworld(root: &Path, output: &Path, probe: &Probe) -> Result<()
         let key =
             library.native_key::<resonance_content::skit::document::Definition>(u32::from(id))?;
         let selected = crate::new_game::PreparedSkit::capture(
-            package.files.clone(),
-            (*package.resources).clone(),
+            package.menu().files.clone(),
+            package.resources(),
             key,
             audio.clone(),
             session.events.skit_assets()?,
@@ -251,17 +214,13 @@ pub fn capture_overworld(root: &Path, output: &Path, probe: &Probe) -> Result<()
             ..Default::default()
         })?;
         clock.advance();
-        if let Some(destination) = session.world_destination() {
-            let persistent = session.events.persistent_state()?;
-            session = session.change_world(package.assets(destination, &persistent)?)?;
+        if session.world_destination().is_some() {
+            session = game::Entry::from_transition(&session, Some(&session))?.start(&package)?;
         }
     }
     if probe.menu {
         session.step(game::Input {
-            menu: resonance_game::field::FieldInput {
-                pressed_buttons: [Button::Menu].into(),
-                ..Default::default()
-            },
+            menu: resonance_game::field::tap(Button::Menu),
             ..Default::default()
         })?;
         clock.advance();
@@ -284,75 +243,38 @@ pub fn capture_overworld(root: &Path, output: &Path, probe: &Probe) -> Result<()
     }
     let mut app = App::new();
     super::init_renderer_resources(&mut app);
-    crate::loading::install(&mut app, package.files.library());
-    *app.world()
-        .resource::<crate::loading::Resident>()
-        .files
-        .write()
-        .unwrap() = Some(package.files.clone());
+    let render_plugin = crate::renderer::plugin(&mut app, false);
+    crate::scene::capture_app(
+        &mut app,
+        &root,
+        &package.menu().files,
+        probe.resolution,
+        crate::renderer::render_plugins(render_plugin),
+        resonance_game::clock::UPDATE_STEP,
+    );
     let skit_scope = skit_files.map(|files| {
         app.world()
             .resource::<crate::loading::Resident>()
             .scope(files)
     });
-    let render_plugin = crate::renderer::plugin(&mut app, false);
-    app.add_plugins(
-        crate::renderer::render_plugins(render_plugin)
-            .set(AssetPlugin {
-                file_path: root.to_string_lossy().into_owned(),
-                ..default()
-            })
-            .set(WindowPlugin {
-                primary_window: None,
-                exit_condition: ExitCondition::DontExit,
-                ..default()
-            })
-            .disable::<bevy::winit::WinitPlugin>()
-            .disable::<bevy::gilrs::GilrsPlugin>(),
-    )
-    .add_plugins(bevy::app::ScheduleRunnerPlugin::run_loop(
-        resonance_game::clock::UPDATE_STEP,
-    ))
-    .add_plugins((
-        crate::materials::install_surface_material,
-        crate::materials::install_output_materials,
-    ))
-    .insert_resource(crate::display::Display(probe.resolution))
-    .init_resource::<crate::scene::SampledImages>()
-    .insert_resource(Scene(scene))
-    .insert_resource(crate::Clock(clock))
-    .insert_resource(Capture {
-        path: output.into(),
-        start: std::time::Instant::now(),
-        settled: 0,
-        requested: false,
-        transition_failure: probe.transition_failure,
-        simulation_ticks: probe.settle_simulation_ticks,
-        _skit_scope: skit_scope,
-    })
-    .insert_resource(ClearColor(Color::srgb(0.32, 0.52, 0.68)))
-    .add_systems(Startup, setup)
-    .add_systems(
-        Update,
-        (
-            load,
-            prepare,
-            instances,
-            bind,
-            pose,
-            super::residency::sync_hidden,
-            camera,
-            particles::render,
-            ui,
-            crate::skin_bounds,
-            capture,
+    app.insert_resource(Scene(scene))
+        .insert_resource(crate::Clock(clock))
+        .insert_resource(Capture {
+            snapshot: Snapshot::new(output),
+            transition_failure: probe.transition_failure,
+            simulation_ticks: probe.settle_simulation_ticks,
+            _skit_scope: skit_scope,
+        })
+        .insert_resource(ClearColor(Color::srgb(0.32, 0.52, 0.68)))
+        .add_systems(Startup, setup)
+        .add_systems(
+            Update,
+            (load, prepare, pose, particles::render, ui, capture).chain(),
         )
-            .chain(),
-    )
-    .add_systems(
-        PostUpdate,
-        animate.before(bevy::transform::TransformSystems::Propagate),
-    );
+        .add_systems(
+            PostUpdate,
+            animate.before(bevy::transform::TransformSystems::Propagate),
+        );
     app.add_systems(
         Update,
         crate::field_ui::transition_failure
@@ -363,35 +285,17 @@ pub fn capture_overworld(root: &Path, output: &Path, probe: &Probe) -> Result<()
     crate::materials::install(&mut app);
     sparse_animation::affine::install(&mut app);
     crate::renderer::configure(&mut app);
-    anyhow::ensure!(app.run() == AppExit::Success, "overworld capture failed");
-    Ok(())
+    crate::field_view::observer::run(&mut app, "overworld capture failed")
 }
-fn setup(
-    mut commands: Commands,
-    display: Res<crate::display::Display>,
-    mut images: ResMut<Assets<Image>>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut outputs: ResMut<Assets<TitleOutput>>,
-) {
-    let (source, _) = crate::display::Targets::capture(
-        &mut commands,
-        &mut images,
-        &mut meshes,
-        &mut outputs,
-        display.0,
+fn setup(mut target: Target) {
+    target.camera(
+        target.display.0,
+        (
+            Camera3d::default(),
+            crate::native::DistanceFog::default(),
+            Transform::default(),
+        ),
     );
-    commands.spawn((
-        Camera3d::default(),
-        crate::native::DistanceFog::default(),
-        Msaa::Off,
-        RenderTarget::Image(source.into()),
-        crate::FieldCamera,
-        Camera {
-            order: -1,
-            ..default()
-        },
-        Transform::default(),
-    ));
 }
 #[allow(clippy::too_many_arguments)]
 fn capture(
@@ -403,8 +307,7 @@ fn capture(
     images: Res<Assets<Image>>,
     server: Res<AssetServer>,
     parts: Query<(Entity, &Instance, &Visibility)>,
-    children: Query<&Children>,
-    geometry: Query<(&super::super::materials::MaterialSlot, &Visibility)>,
+    geometry: Query<&ModelBatch>,
     surfaces: Res<Assets<WorldSurface>>,
     framebuffer: Res<crate::Framebuffer>,
     ready: Res<crate::RenderReady>,
@@ -412,29 +315,24 @@ fn capture(
     cameras: Query<&Projection, With<crate::FieldCamera>>,
     mut exit: crate::diagnostics::Fatal,
 ) {
-    if capture.requested {
-        return;
-    }
-    if capture.start.elapsed().as_secs() > 180 {
-        exit.fail("World capture", anyhow::anyhow!("timed out"));
+    if !capture.snapshot.pending(&mut exit, "World capture", 180) {
         return;
     }
     let Some(art) = art.as_mut().filter(|art| art.ready) else {
-        capture.settled = 0;
+        capture.snapshot.settled = 0;
         return;
     };
     if parts.is_empty()
-        || parts.iter().any(|(_, p, _)| !p.prepared)
         || !resident.active.load(Ordering::Acquire)
         || !ready.0.load(Ordering::Acquire)
     {
-        capture.settled = 0;
+        capture.snapshot.settled = 0;
         return;
     }
     match art.skit_ready(&scene.0.session, &images, &server) {
         Ok(true) => {}
         Ok(false) => {
-            capture.settled = 0;
+            capture.snapshot.settled = 0;
             return;
         }
         Err(error) => {
@@ -442,7 +340,7 @@ fn capture(
             return;
         }
     }
-    if capture.settled == 0 && capture.transition_failure {
+    if capture.snapshot.settled == 0 && capture.transition_failure {
         commands.insert_resource(crate::new_game::TransitionFailure);
     }
     if capture.simulation_ticks > 0 {
@@ -454,12 +352,12 @@ fn capture(
         }
         return;
     }
-    capture.settled += 1;
-    if capture.settled < 20 {
+    capture.snapshot.settled += 1;
+    if capture.snapshot.settled < 20 {
         return;
     }
     let native_camera = cameras.single().is_ok_and(|projection| {
-        matches!(projection, Projection::Custom(p) if p.get::<crate::camera::TitleProjection>().is_some())
+        matches!(projection, Projection::Custom(p) if p.get::<crate::camera::SceneProjection>().is_some_and(|lens|lens.1==crate::camera::Framing::Scene))
     });
     if !native_camera {
         exit.fail(
@@ -468,16 +366,16 @@ fn capture(
         );
         return;
     }
-    capture.requested = true;
-    let path = capture.path.clone();
+    let local_part = |p: &Instance| p.part - art.models[&p.role.model].start;
+    let leader = Model::Character(scene.0.leader().clone(), false);
     let hidden_geometry: Vec<_> = parts
         .iter()
-        .filter(|(_, p, _)| p.model == Model::Character(scene.0.leader().clone(), false))
+        .filter(|(_, p, _)| p.role.model == leader)
         .map(|(root, p, _)| {
-            serde_json::json!({"part": p.part, "model": p.resource, "hidden_materials": children.iter_descendants(root)
-            .filter_map(|entity| geometry.get(entity).ok())
-            .filter(|(_, visibility)| **visibility == Visibility::Hidden)
-            .map(|(slot, _)| slot.0).collect::<Vec<_>>()})
+            let hidden = geometry.get(root).into_iter().flat_map(|batch| {
+                batch.data.draws.iter().zip(&batch.visible).filter_map(|(draw, &visible)| (!visible).then_some(draw.slot.0))
+            }).collect::<Vec<_>>();
+            serde_json::json!({"part": local_part(p), "model": scene.0.selected_models.get(&p.role.model), "hidden_materials": hidden})
         })
         .collect();
     let enemy_symbols: Vec<_> = (0..game::enemies::SLOTS)
@@ -491,29 +389,23 @@ fn capture(
         .collect();
     let enemy_materials: Vec<_> = parts
         .iter()
-        .filter_map(|(_, part, visibility)| {
-            part.enemy.map(|slot| {
-                serde_json::json!({"slot": slot, "model": format!("{:?}", part.model),
-                    "part": part.part, "visible": *visibility != Visibility::Hidden,
-                    "surfaces": part.materials.iter()
-                        .filter_map(|handle| surfaces.get(handle))
-                        .map(|surface| serde_json::json!({"tint": surface.tint.to_array(),
-                            "alpha_blend": surface.blend == Some(Blend::Alpha)}))
-                        .collect::<Vec<_>>()})
-            })
+        .filter_map(|(root, part, visibility)| {
+            let Placement::Enemy(slot) = part.role.placement else {
+                return None;
+            };
+            Some(
+                serde_json::json!({"slot": slot, "model": format!("{:?}", part.role.model),
+                    "part": local_part(part), "visible": *visibility != Visibility::Hidden,
+                    "surfaces": geometry.get(root).into_iter().flat_map(|batch| &batch.slots)
+                        .filter_map(|slot| surfaces.get(&slot.material))
+                        .map(|surface| serde_json::json!({"tint": surface.uniform.tint.to_array(),
+                            "alpha_blend": surface.blend() == Some(Blend::Alpha)}))
+                        .collect::<Vec<_>>()}),
+            )
         })
         .collect();
     let state = serde_json::json!({"kind":"overworld-development-observer", "native_camera":native_camera, "presentation_tick": clock.0.tick(), "state": scene.0.session.travel.state(), "camera_angle":scene.0.session.camera.angle(), "cinematic":scene.0.session.cinematic.as_ref().map(|c| serde_json::json!({"key":c.key, "original":c.original, "ticks":c.ticks(), "camera":c.camera()})), "transition_failure": capture.transition_failure, "instances": parts.iter().count(), "hidden_geometry": hidden_geometry, "enemy_symbols": enemy_symbols, "enemy_materials": enemy_materials, "late_asset_reads": resident.unprepared_reads.load(Ordering::Acquire)});
-    commands.spawn(Screenshot(framebuffer.0.clone())).observe(
-        move |event: On<ScreenshotCaptured>, mut exit: crate::diagnostics::Fatal| {
-            match crate::screenshot::write(&event.image, &path, Some(&state)) {
-                Ok(()) => {
-                    exit.success();
-                }
-                Err(error) => {
-                    exit.fail("World capture failed", error);
-                }
-            }
-        },
-    );
+    capture
+        .snapshot
+        .save(&mut commands, &framebuffer, state, "World capture failed");
 }

@@ -2,198 +2,138 @@ use super::*;
 use crate::skit::{SkitCatalog, SkitMedia, document};
 
 fn wave(rate: u32, frames: u32) -> Result<Vec<u8>> {
-    resonance_asset_writer::flac::encode(1, rate, &vec![123; frames as usize], None)
+    resonance_formats::flac::encode(1, rate, &vec![123; frames as usize], None)
+}
+
+const SCRIPT: &str = "skits/arrival/scenario.sym";
+const LINE: &str = "audio/speech/skits/line.flac";
+const REPLACEMENT: &str = "audio/speech/skits/replacement.flac";
+
+fn script(f: &Fixture, imports: &str, task: &str) {
+    f.put(
+        "base",
+        SCRIPT,
+        format!(
+            "script scenario;
+        {imports}
+        events {{ entry entry; auxiliary messages; }}
+        task entry() {{ {task} end; }}
+        messages: data {{ word(0); word(0); }}"
+        ),
+    );
+}
+
+fn silence(frames: u32, rate: u32) -> Value {
+    json!({"silence":{"frames":frames,"sample_rate":rate,"channels":1}})
 }
 
 fn fixture() -> Result<Fixture> {
-    let fixture = Fixture::new();
-    fixture.field("base", "house-of-salvation");
-    fixture.field("base", "another-place");
-    fixture.publish(
-        "base",
-        FIELDS,
-        serde_json::json!({"81":"fields/house-of-salvation","82":"fields/another-place"}),
+    let f = Fixture::new();
+    let fields = [(81, "house-of-salvation"), (82, "another-place")];
+    f.fields(&fields);
+    crate::check::install! { f, "base";
+        document::BINDINGS => json {"1":"skits/arrival"};
+        "skits/arrival/skit.jsonc" => json {
+            "script":SCRIPT,"allow_skip":false,"replay_order":1,"speed":1.000875
+        };
+        "bindings/voices.jsonc" => json {
+            "100":"audio/sounds/line","101":"audio/sounds/line",
+            "102":"audio/sounds/silent","999":"audio/sounds/unselected"
+        };
+        LINE => bytes(wave(32000,16)?);
+    }
+    f.voice("base", "line", LINE);
+    f.voice("base", "silent", silence(1000, 32000));
+    f.voice("base", "unselected", "unselected-missing.flac");
+    script(
+        &f,
+        "",
+        "native::play_voice(100); native::play_voice(101); native::play_voice(102);",
     );
-    fixture.publish(
-        "base",
-        "bindings/skits.jsonc",
-        serde_json::json!({"1":"skits/arrival"}),
-    );
-    fixture.publish(
-        "base",
-        "skits/arrival/skit.jsonc",
-        serde_json::json!({
-            "script":"skits/arrival/scenario.sym","allow_skip":false,"replay_order":1,
-            "media":{"speed":1.000875}
-        }),
-    );
-    fixture.write("base/skits/arrival/scenario.sym", b"script scenario;
-        events { entry entry; auxiliary messages; }
-        task entry() { native::play_voice(100); native::play_voice(101); native::play_voice(102); end; }
-        messages: data { word(0); word(0); }");
-    fixture.publish(
-        "base",
-        "bindings/voices.jsonc",
-        serde_json::json!({
-        "100":"audio/sounds/line","101":"audio/sounds/line",
-        "102":"audio/sounds/silent","999":"audio/sounds/unselected"}),
-    );
-    fixture.publish(
-        "base",
-        "audio/sounds/line/sound.jsonc",
-        serde_json::json!({
-        "kind":"voice","source":"audio/speech/skits/line.flac"}),
-    );
-    fixture.publish(
-        "base",
-        "audio/sounds/silent/sound.jsonc",
-        serde_json::json!({
-        "kind":"voice","source":{"silence":{"frames":1000,"sample_rate":32000,"channels":1}}}),
-    );
-    fixture.publish(
-        "base",
-        "audio/sounds/unselected/sound.jsonc",
-        serde_json::json!({
-        "kind":"voice","source":"unselected-missing.flac"}),
-    );
-    fixture.write("base/audio/speech/skits/line.flac", &wave(32000, 16)?);
-    Ok(fixture)
+    Ok(f)
+}
+
+fn metadata(snapshot: &mut Snapshot) -> Result<SkitCatalog> {
+    document::capture(snapshot)
 }
 
 fn capture(snapshot: &mut Snapshot) -> Result<SkitCatalog> {
     let key = document::Key::new("skits/arrival")?;
-    Ok(document::capture_scenario(snapshot, &key, &|| false)?.0)
+    Ok(document::capture_scenario(snapshot, &key)?.0)
 }
 fn voice(catalog: &SkitCatalog, selector: u32) -> &SkitMedia {
     &catalog.voices[catalog.voice_bindings.target(selector).unwrap()]
 }
-fn timing(catalog: &SkitCatalog, selector: u32) -> Result<(u32, u32)> {
-    let voice = voice(catalog, selector);
-    let speed = &catalog
-        .definitions
-        .get(catalog.selected.as_ref().unwrap())?
-        .media;
-    Ok((voice.frames, speed.playback_rate(voice.sample_rate)?))
+/// Playback clocks may be silent or override the recording's own sample rate.
+fn timing(catalog: &SkitCatalog, selector: u32) -> (u32, u32, Option<u32>) {
+    let media = voice(catalog, selector);
+    let recorded = media.recording.as_ref().map(|_| media.source.sample_rate);
+    (media.source.frames, media.playback_rate, recorded)
 }
 
-#[test]
-fn skit_media_uses_current_pcm_and_merged_mappings_with_shared_silent_clocks() -> Result<()> {
-    let fixture = fixture()?;
-    fixture.write(
-        "mod/bindings/voices.patch.sym",
-        br#"script assets; use assets::VoiceBindings;
-        pub fn patch(original: VoiceBindings) -> VoiceBindings {
-            let mut changed=original; changed[100]="audio/sounds/replacement"; return changed;
-        }"#,
-    );
-    fixture.publish(
-        "mod",
-        "audio/sounds/replacement/sound.jsonc",
-        serde_json::json!({
-        "kind":"voice","source":"audio/speech/skits/replacement.flac"}),
-    );
-    fixture.write("mod/audio/speech/skits/replacement.flac", &wave(24000, 32)?);
-    let library = fixture.open(&["mod"])?;
-    let mut snapshot = library.snapshot();
-    let captured = capture(&mut snapshot)?;
-    // A named selector stays named in memory until a numeric selector replaces it.
-    fixture.write(
-        "base/skits/arrival/scenario.sym",
-        br#"script scenario;
-        asset Line: Sound = "audio/sounds/replacement";
-        events { entry entry; auxiliary messages; }
-        task entry() {
+crate::scenarios! {
+    setup { let fixture = fixture()?; }
+
+    skit_media_uses_current_pcm_and_merged_mappings_with_shared_silent_clocks {
+        fixture.change(
+            "mod",
+            "bindings/voices.patch.sym",
+            "VoiceBindings",
+            r#"value[100]="audio/sounds/replacement";"#,
+        );
+        fixture.voice("mod", "replacement", REPLACEMENT);
+        fixture.put("mod", REPLACEMENT, wave(24000,32)?);
+        let library = fixture.open(&["mod"])?;
+        let mut snapshot = library.snapshot();
+        let captured = capture(&mut snapshot)?;
+        // A named selector stays named in memory until a numeric selector replaces it.
+        script(&fixture, r#"asset Line: Sound = "audio/sounds/replacement";"#, r#"
             result = (memory::i32[0x0808] = Line);
             if (memory::i32[0x080c]) { native::play_voice("audio/sounds/replacement"); }
             native::play_voice(memory::i32[0x0808]);
             result = (memory::i32[0x0808] = 102);
             native::play_voice(memory::i32[0x0808]);
-            end;
+        "#);
+        let named = capture(&mut library.snapshot())?;
+        assert_eq!(named.voices.len(), 2);
+        for skit in [&named, &captured] {
+            assert_eq!(timing(skit, 100), (32, 24021, Some(24000)));
+            assert_eq!(timing(skit, 102), (1000, 32028, None));
         }
-        messages: data { word(0); word(0); }"#,
-    );
-    let named = capture(&mut library.snapshot())?;
-    assert_eq!(named.voices.len(), 2);
-    assert_eq!(timing(&named, 100)?, (32, 24021));
-    assert_eq!(timing(&named, 102)?, (1000, 32028));
-    assert_eq!(timing(&captured, 100)?, (32, 24021));
-    assert_eq!(timing(&captured, 101)?, (16, 32028));
-    assert_eq!(
-        voice(&captured, 101)
-            .voice
-            .as_ref()
-            .unwrap()
-            .source_sample_rate,
-        32000
-    );
-    assert_eq!(timing(&captured, 102)?, (1000, 32028));
-    assert!(voice(&captured, 102).voice.is_none());
-    assert!(
-        !captured
-            .definitions
-            .get(captured.selected.as_ref().unwrap())?
-            .allow_skip
-    );
-    fixture.write("mod/audio/speech/skits/replacement.flac", &wave(48000, 64)?);
-    assert_eq!(voice(&capture(&mut snapshot)?, 100).frames, 32);
-    assert_eq!(
-        timing(&capture(&mut library.snapshot())?, 100)?,
-        (64, 48042)
-    );
-    let files = crate::prepared::Files::from_snapshot(
-        snapshot,
-        || false,
-        crate::diagnostics::Diagnostics::new(true),
-    )?;
-    assert_eq!(
-        files.read("audio/speech/skits/replacement.flac")?.as_ref(),
-        wave(24000, 32)?
-    );
-    let resident = document::read(&files)?;
-    assert!(
-        !resident
-            .definitions
-            .get(&document::Key::new("skits/arrival")?)?
-            .allow_skip
-    );
-    assert!(
-        resident.voices.is_empty(),
-        "common metadata must not reload selected clocks"
-    );
-    assert!(files.keys().all(|path| !path.ends_with(".preload.json")));
-    Ok(())
-}
+        assert_eq!(timing(&captured, 101), (16, 32028, Some(32000)));
+        let selected = captured.selected.as_ref().unwrap();
+        assert!(!captured.definitions.get(selected)?.allow_skip);
+        fixture.put("mod", REPLACEMENT, wave(48000, 64)?);
+        assert_eq!(voice(&capture(&mut snapshot)?, 100).source.frames, 32);
+        let refreshed = capture(&mut library.snapshot())?;
+        assert_eq!(timing(&refreshed, 100), (64, 48042, Some(48000)));
+        let files = prepare(snapshot, true)?;
+        assert_eq!(files.read(REPLACEMENT)?.as_ref(), wave(24000, 32)?);
+        let resident = document::read(&files)?;
+        let arrival = document::Key::new("skits/arrival")?;
+        crate::observe!("skit metadata";
+            !resident.definitions.get(&arrival)?.allow_skip;
+            resident.voices.is_empty(),"common metadata must not reload selected clocks";
+            files.keys().all(|path|!path.ends_with(".preload.json"));
+        );
+    }
 
-#[test]
-fn silent_skit_can_be_voiced_by_changing_only_the_shared_mapping() -> Result<()> {
-    let fixture = fixture()?;
-    fs::create_dir(fixture.0.path().join("mod"))?;
-    let library = fixture.open(&["mod"])?;
-    let mut snapshot = library.snapshot();
-    assert!(voice(&capture(&mut snapshot)?, 102).voice.is_none());
-    fixture.publish(
-        "mod",
-        "audio/sounds/silent/sound.jsonc",
-        serde_json::json!({
-        "kind":"voice","source":"audio/speech/skits/colette-001.flac"}),
-    );
-    fixture.write(
-        "mod/audio/speech/skits/colette-001.flac",
-        &wave(44100, 4410)?,
-    );
-    let fresh = capture(&mut fixture.open(&["mod"])?.snapshot())?;
-    assert_eq!(timing(&fresh, 102)?, (4410, 44138));
-    assert_eq!(
-        voice(&fresh, 102).voice.as_ref().unwrap().path,
-        "audio/speech/skits/colette-001.flac"
-    );
-    assert!(voice(&capture(&mut snapshot)?, 102).voice.is_none());
-    assert_eq!(
-        fresh.voices.len(),
-        2,
-        "the missing unselected FLAC is never opened"
-    );
-    Ok(())
+    silent_skit_can_be_voiced_by_changing_only_the_shared_mapping {
+        fs::create_dir(fixture.path("mod"))?;
+        let library = fixture.open(&["mod"])?;
+        let mut snapshot = library.snapshot();
+        assert!(voice(&capture(&mut snapshot)?, 102).recording.is_none());
+        let path = "audio/speech/skits/colette-001.flac";
+        fixture.voice("mod","silent",path);
+        fixture.put("mod",path,wave(44100,4410)?);
+        let fresh = capture(&mut fixture.snapshot(&["mod"])?)?;
+        crate::observe!("replacement and retained recordings";
+            timing(&fresh, 102) => (4410, 44138, Some(44100));
+            voice(&fresh, 102).recording.as_deref() => Some(path);
+            voice(&capture(&mut snapshot)?, 102).recording.is_none();
+            fresh.voices.len() => 2, "the missing unselected FLAC is never opened";
+        );
+    }
 }
 
 #[test]
@@ -202,264 +142,171 @@ fn skit_voice_selectors_share_localized_recordings_and_silence_clocks() -> Resul
     f.write("base/ui/sign.bin", b"Shop");
     f.write("base/localization/french/ui/sign.bin", b"Boutique");
     for name in ["line", "silent"] {
-        f.publish(
-            "base",
-            &format!("audio/sounds/{name}/sound.jsonc"),
-            serde_json::json!({"kind":"voice","source":format!("audio/sounds#{name}")}),
-        );
+        f.voice("base", name, format!("audio/sounds#{name}"));
     }
-    f.write("base/media/audio/sounds/line.flac", &wave(32000, 16)?);
-    f.write(
-        "base/localization/japanese/media/audio/sounds/silent.flac",
-        &wave(48000, 64)?,
-    );
-    f.publish(
-        "base",
-        "voices.collection.jsonc",
-        serde_json::json!({
-            "audio/sounds#silent":{"silence":{"frames":1000,"sample_rate":32000,"channels":1}},
-            "localization/japanese/audio/sounds#line":{"silence":{"frames":500,"sample_rate":16000,"channels":1}}
-        }),
-    );
+    crate::check::install! { f, "base";
+        "media/audio/sounds/line.flac" => bytes(wave(32000, 16)?);
+        "localization/japanese/media/audio/sounds/silent.flac" => bytes(wave(48000, 64)?);
+        "voices.collection.jsonc" => json {
+            "audio/sounds#silent":silence(1000,32000),
+            "localization/japanese/audio/sounds#line":silence(500,16000)
+        };
+    }
 
-    let root = f.0.path();
-    let mods = [root.join("dub")];
-    init_mod(&mods[0])?;
-    f.write(
-        "dub/localization/japanese/media/audio/sounds/line.flac",
-        &wave(24000, 32)?,
-    );
-    f.publish(
-        "dub",
-        "localization/japanese/audio/sounds/silent/sound.jsonc",
-        serde_json::json!({"/sample_rate":16000}),
-    );
-    let load = |audio, mods: &[PathBuf]| -> Result<SkitCatalog> {
-        let library =
-            Library::open_paths_with_languages(&root.join("base"), mods, "french", audio)?;
+    let mods = f.packages(["dub"])?;
+    crate::check::install! { f, "dub";
+        "localization/japanese/media/audio/sounds/line.flac" => bytes(wave(24000, 32)?);
+        "localization/japanese/audio/sounds/silent/sound.jsonc" => json {"/sample_rate":16000};
+    }
+    let line = (16, 32028, Some(32000));
+    let silent = (1000, 32028, None);
+    let japanese = (64, 48042, Some(48000));
+    let replacement = (32, 24021, Some(24000));
+    let retimed = (64, 16014, Some(48000));
+    for (audio, layers, first, second) in [
+        ("english", mods.as_slice(), line, silent),
+        ("japanese", &[][..], (500, 16014, None), japanese),
+        ("japanese", mods.as_slice(), replacement, retimed),
+    ] {
+        let library = f.localized(layers, "french", audio)?;
         let mut snapshot = library.snapshot();
-        assert_eq!(&*snapshot.read("ui/sign.bin", 32)?, b"Boutique");
-        capture(&mut snapshot)
-    };
-    let english = load("english", &mods)?;
-    let japanese = load("japanese", &[])?;
-    let dubbed = load("japanese", &mods)?;
-    for skit in [&english, &japanese, &dubbed] {
+        snapshot.verify("ui/sign.bin", 32, b"Boutique")?;
+        let skit = capture(&mut snapshot)?;
         let bindings = &skit.voice_bindings;
         assert_eq!(bindings.target(100)?, bindings.target(101)?);
         assert_eq!(bindings.target(100)?.as_str(), "audio/sounds/line");
         assert_eq!(bindings.target(102)?.as_str(), "audio/sounds/silent");
+        for (selector, expected) in [(100, first), (101, first), (102, second)] {
+            assert_eq!(
+                timing(&skit, selector),
+                expected,
+                "{audio} {layers:?} voice {selector}"
+            );
+        }
     }
-    assert_eq!(timing(&english, 100)?, (16, 32028));
-    assert_eq!(timing(&english, 102)?, (1000, 32028));
-    assert!(voice(&english, 102).voice.is_none());
-    assert!(voice(&japanese, 100).voice.is_none());
-    assert_eq!(timing(&japanese, 101)?, (500, 16014));
-    assert_eq!(timing(&japanese, 102)?, (64, 48042));
-    assert_eq!(timing(&dubbed, 100)?, (32, 24021));
-    assert_eq!(timing(&dubbed, 102)?, (64, 16014));
-    let recording = voice(&dubbed, 102).voice.as_ref().unwrap();
-    assert_eq!(recording.source_sample_rate, 48000);
     Ok(())
 }
 
-#[test]
-fn invalid_skit_replacements_and_cancellation_do_not_reuse_old_media() -> Result<()> {
-    let fixture = fixture()?;
-    let library = fixture.open(&[])?;
-    assert!(document::capture_metadata(&mut library.snapshot(), &|| true).is_err());
-    let mut active = library.snapshot();
-    let original = capture(&mut active)?;
-    let files = Arc::new(crate::prepared::Files::from_snapshot(
-        active,
-        || false,
-        crate::diagnostics::Diagnostics::default(),
-    )?);
-    let path = "skits/arrival/scenario.sym";
-    let source = files.read(path)?;
-    fixture.write(
-        "base/skits/arrival/scenario.sym",
-        b"script scenario;
-        events { entry entry; auxiliary messages; }
-        task entry() { end; }
-        messages: data { word(0); word(0); }",
-    );
-    let mut replay = library.snapshot();
-    replay.reuse(files.clone())?;
-    assert!(capture(&mut replay)?.voices.is_empty());
-    assert_eq!(original.voices.len(), 2);
-    fixture.write("base/skits/arrival/scenario.sym", &source);
+crate::scenarios! {
+    setup { let fixture = fixture()?; }
 
-    fixture.write("base/audio/speech/skits/line.flac", b"invalid FLAC");
-    let error = format!("{:#}", capture(&mut library.snapshot()).unwrap_err());
-    assert!(error.contains("audio/speech/skits/line.flac"), "{error}");
-    Ok(())
-}
+    invalid_skit_replacements_and_cancellation_do_not_reuse_old_media {
+        let library = fixture.open(&[])?;
+        assert!(document::capture(&mut library.prepare(Default::default(), &|| true)).is_err());
+        let mut active = library.snapshot();
+        let original = capture(&mut active)?;
+        let files = Arc::new(prepare(active, false)?);
+        let source = files.read(SCRIPT)?;
+        script(&fixture, "", "");
+        let mut replay = library.snapshot();
+        replay.reuse(files.clone())?;
+        assert!(capture(&mut replay)?.voices.is_empty());
+        assert_eq!(original.voices.len(), 2);
+        fixture.put("base", SCRIPT, &source);
 
-#[test]
-fn skit_dialogue_patches_reload_with_the_program() -> Result<()> {
-    let fixture = fixture()?;
-    let key = document::Key::new("skits/arrival")?;
-    fixture.write(
-        "base/skits/arrival/scenario.sym",
-        br#"script scenario;
+        fixture.put("base", LINE, b"invalid FLAC");
+        expect_failure(capture(&mut library.snapshot()), &[LINE]);
+    }
+
+    skit_dialogue_patches_reload_with_the_program {
+        let key = document::Key::new("skits/arrival")?;
+        let source = r#"script scenario;
 events { entry entry; auxiliary lines; }
 task entry() { native::set_skit_subtitle(1, -1, greeting); end; }
 lines: messages32 {
     greeting = j"Hello\0";
     reply = j"Hi\0";
 }
-"#,
-    );
-    let edit = |text| {
-        fixture.write(
-            "mod/skits/arrival/scenario.sym.patch",
-            format!(
-                r#"--- a/skits/arrival/scenario.sym
-+++ b/skits/arrival/scenario.sym
-@@ -4,3 +4,3 @@
- lines: messages32 {{
--    greeting = j"Hello\0";
-+    greeting = j"{text}\0";
-     reply = j"Hi\0";
-"#
-            )
-            .as_bytes(),
-        )
-    };
-    edit("Bonjour");
-    let library = fixture.open(&["mod"])?;
-    let load = || document::capture_scenario(&mut library.snapshot(), &key, &|| false);
-    let (_, first) = load()?;
-    edit("A longer greeting");
-    let (_, next) = load()?;
-    assert_eq!(first.string(0).as_deref(), Some("Bonjour"));
-    assert_eq!(next.string(0).as_deref(), Some("A longer greeting"));
-    assert_eq!(next.string(1).as_deref(), Some("Hi"));
-    let path = "skits/arrival/scenario.sym";
-    fixture.write(&format!("last/{path}"), b"replacement source");
-    let replaced = fixture.open(&["mod", "last"])?;
-    assert!(replaced.overrides().any(|entry| {
-        entry.path == path && entry.previous == "mod" && entry.replacement == "last"
-    }));
-    assert_eq!(
-        &*replaced.snapshot().read(path, 4096)?,
-        b"replacement source"
-    );
-    Ok(())
-}
-
-#[test]
-fn missing_skit_script_fails_preparation() -> Result<()> {
-    let fixture = fixture()?;
-    fs::remove_file(fixture.0.path().join("base/skits/arrival/scenario.sym"))?;
-    let error = format!(
-        "{:#}",
-        capture(&mut fixture.open(&[])?.snapshot()).unwrap_err()
-    );
-    assert!(error.contains("skits/arrival/scenario.sym"), "{error}");
-    Ok(())
-}
-
-#[test]
-fn shared_skit_owners_keep_ids_and_allow_independent_mod_overrides() -> Result<()> {
-    let fixture = fixture()?;
-    fixture.publish(
-        "base",
-        "skits/another/skit.jsonc",
-        serde_json::json!({
-        "script":"skits/arrival/scenario.sym"}),
-    );
-    fixture.publish(
-        "base",
-        "bindings/skits.jsonc",
-        serde_json::json!({"1":"skits/arrival","2":"skits/another"}),
-    );
-    fs::create_dir(fixture.0.path().join("mod"))?;
-    let mut held = fixture.open(&["mod"])?.snapshot();
-    let shared = document::capture_metadata(&mut held, &|| false)?;
-    let first = shared.native_skit(1)?;
-    let second = shared.native_skit(2)?;
-    assert_ne!(first, second);
-    assert_eq!(
-        shared.definitions.get(first)?.script,
-        shared.definitions.get(second)?.script
-    );
-    assert!(
-        !shared.definitions.get(first)?.allow_skip && shared.definitions.get(second)?.allow_skip
-    );
-    fixture.publish(
-        "mod",
-        "skits/another/skit.jsonc",
-        serde_json::json!({
-        "script":"skits/another/scenario.sym"}),
-    );
-    fixture.write("mod/skits/another/scenario.sym", b"replacement source");
-    let fresh = document::capture_metadata(&mut fixture.open(&["mod"])?.snapshot(), &|| false)?;
-    assert_eq!(
-        fresh.definitions.get(first)?.script,
-        "skits/arrival/scenario.sym"
-    );
-    assert_eq!(
-        fresh.definitions.get(second)?.script,
-        "skits/another/scenario.sym"
-    );
-    assert_eq!(
-        document::capture_metadata(&mut held, &|| false)?
-            .definitions
-            .get(second)?
-            .script,
-        "skits/arrival/scenario.sym"
-    );
-    Ok(())
-}
-
-#[test]
-fn skit_field_keys_survive_binding_reordering_and_retained_snapshots() -> Result<()> {
-    let fixture = fixture()?;
-    let key = document::Key::new("skits/arrival")?;
-    fixture.publish(
-        "base",
-        &key.entry_path(),
-        serde_json::json!({
-        "title":"Arrival","script":"skits/arrival/scenario.sym",
-        "notification":{"trigger":"entry","location":{"field":"fields/house-of-salvation"},
-            "condition":{"fields":["fields/house-of-salvation","fields/another-place"]}}}),
-    );
-    let mut retained = fixture.open(&[])?.snapshot();
-    let old = document::capture_metadata(&mut retained, &|| false)?;
-    fixture.publish(
-        "mod",
-        FIELDS,
-        serde_json::json!({"81":"fields/another-place","82":"fields/house-of-salvation"}),
-    );
-    let current = document::capture_metadata(&mut fixture.open(&["mod"])?.snapshot(), &|| false)?;
-    for catalog in [
-        &old,
-        &current,
-        &document::capture_metadata(&mut retained, &|| false)?,
-    ] {
-        let notification = catalog
-            .definitions
-            .get(&key)?
-            .notification
-            .as_ref()
-            .unwrap();
-        assert!(
-            matches!(&notification.location,document::Location::Map(field) if field.as_str()=="fields/house-of-salvation")
-        );
-        assert!(
-            matches!(&notification.condition,document::Condition::Fields(fields)
-            if fields.iter().map(|key|key.as_str()).collect::<Vec<_>>()==["fields/house-of-salvation","fields/another-place"])
-        );
+"#;
+        fixture.put("base", SCRIPT, source);
+        let edit = |text| fixture.diff("mod", SCRIPT, source, &source.replace("Hello", text));
+        edit("Bonjour");
+        let library = fixture.open(&["mod"])?;
+        let load = || document::capture_scenario(&mut library.snapshot(), &key);
+        let (_, first) = load()?;
+        edit("A longer greeting");
+        let (_, next) = load()?;
+        assert_eq!(first.string(0).as_deref(), Some("Bonjour"));
+        assert_eq!(next.string(0).as_deref(), Some("A longer greeting"));
+        assert_eq!(next.string(1).as_deref(), Some("Hi"));
+        let path = SCRIPT;
+        fixture.put("last", path, b"replacement source");
+        let replaced = fixture.open(&["mod", "last"])?;
+        assert!(replaced.overrides().any(|entry| {
+            entry.path == path && entry.previous == "mod" && entry.replacement == "last"
+        }));
+        replaced
+            .snapshot()
+            .verify(path, 4096, b"replacement source")?;
     }
-    fs::remove_file(
-        fixture
-            .0
-            .path()
-            .join("base/fields/house-of-salvation/field.jsonc"),
-    )?;
-    let error = format!("{:#}", fixture.open(&["mod"]).unwrap_err());
-    assert!(error.contains("fields/house-of-salvation"), "{error}");
-    Ok(())
+
+    missing_skit_script_fails_preparation {
+        fs::remove_file(fixture.path("base/skits/arrival/scenario.sym"))?;
+        expect_failure(capture(&mut fixture.snapshot(&[])?), &[SCRIPT]);
+    }
+
+    shared_skit_owners_keep_ids_and_allow_independent_mod_overrides {
+        let other = "skits/another/skit.jsonc";
+        crate::check::install! { fixture, "base";
+            other => json {"script":SCRIPT};
+            document::BINDINGS => json {"1":"skits/arrival","2":"skits/another"};
+        }
+        fs::create_dir(fixture.path("mod"))?;
+        let mut held = fixture.snapshot(&["mod"])?;
+        let shared = metadata(&mut held)?;
+        let first = shared.native_skit(1)?;
+        let second = shared.native_skit(2)?;
+        let first_definition = shared.definitions.get(first)?;
+        let second_definition = shared.definitions.get(second)?;
+        crate::observe!("two owners for one script";
+            first!=second;
+            first_definition.script => second_definition.script;
+            !first_definition.allow_skip;
+            second_definition.allow_skip;
+        );
+        let replacement = "skits/another/scenario.sym";
+        fixture.publish("mod", other, json!({"script":replacement}));
+        fixture.put("mod", replacement, "replacement source");
+        let fresh = metadata(&mut fixture.snapshot(&["mod"])?)?;
+        assert_eq!(fresh.definitions.get(first)?.script, SCRIPT);
+        assert_eq!(fresh.definitions.get(second)?.script, replacement);
+        let retained = metadata(&mut held)?;
+    } => [retained.definitions.get(second)?.script => SCRIPT];
+
+    skit_field_keys_survive_binding_reordering_and_retained_snapshots {
+        let key = document::Key::new("skits/arrival")?;
+        fixture.base(
+            &key.entry_path(),
+            json!({
+            "title":"Arrival","script":"skits/arrival/scenario.sym",
+            "notification":{"trigger":"entry","condition":{"all":[
+                {"fields":["fields/house-of-salvation"]},
+                {"fields":["fields/house-of-salvation","fields/another-place"]}
+            ]}}}),
+        );
+        let mut retained = fixture.snapshot(&[])?;
+        let old = metadata(&mut retained)?;
+        fixture.field_bindings("mod", &[(81, "another-place"), (82, "house-of-salvation")]);
+        let current = metadata(&mut fixture.snapshot(&["mod"])?)?;
+        for catalog in [&old, &current, &metadata(&mut retained)?] {
+            use document::Condition::{All, Fields};
+            let definition = catalog.definitions.get(&key)?;
+            let notification = definition.notification.as_ref().unwrap();
+            let All(conditions) = &notification.condition else {
+                panic!("missing skit conditions")
+            };
+            let [Fields(required), Fields(allowed)] = conditions.as_slice() else {
+                panic!("missing named fields")
+            };
+            let fields = |keys: &[crate::field::document::Key]| {
+                keys.iter().map(ToString::to_string).collect::<Vec<_>>()
+            };
+            crate::observe!("named skit fields";
+                fields(required) => ["fields/house-of-salvation"];
+                fields(allowed) => ["fields/house-of-salvation","fields/another-place"];
+            );
+        }
+        fs::remove_file(fixture.path("base/fields/house-of-salvation/field.jsonc"))?;
+        fixture.rejects(&["mod"], &["fields/house-of-salvation"]);
+    }
 }

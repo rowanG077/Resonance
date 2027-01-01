@@ -1,0 +1,92 @@
+//! Skit tracks address each pose's cutouts in native package order.
+use crate::prelude::*;
+use crate::{resources::Resources, ui_images};
+use resonance_content::skit::{
+    PortraitFrame, PortraitRecipe,
+    document::portraits::{self, Cutout, Document, Key},
+};
+use symphonia_constants::PortraitId;
+
+pub(crate) fn cook(job: Import<'_>, resources: &Resources) -> Result<()> {
+    let mut owners = BTreeMap::new();
+    for (&id, filename) in resources.entries.range(13 << 16..14 << 16) {
+        let Some(filename) = filename else { continue };
+        let key: Key = authoring::source_key(PortraitId::try_from(id)?)?;
+        declare!(owners, key.clone() => id, "duplicate portrait owner {key}");
+        let package = job.source.package(filename)?;
+        let images = read_rows(0..package.len(), |index| {
+            let reference = package.name(index, "missing portrait image")?;
+            let name = if index == 0 {
+                "base".to_owned()
+            } else {
+                format!("cutout-{index:04}")
+            };
+            let path = format!("{key}/{name}.ktx2");
+            let texture = ui_images::cook(job, reference, &path, true)?;
+            Ok(Cutout {
+                name,
+                image: texture.path,
+                size: [texture.width, texture.height],
+            })
+        })?;
+        job.output.publish(
+            &key,
+            &Document {
+                images,
+                tracks: BTreeMap::new(),
+            },
+        )?;
+    }
+    let bindings = NativeBindings::new(owners.into_iter().map(|(key, id)| (id, key)))?;
+    job.output.save(portraits::PATH, &bindings)?;
+    let recipes: BTreeMap<_, _> =
+        read_table(0..230u16, |id| Ok((id, recipe(job.source.image(), id)?)))?;
+    job.output.save(portraits::TRACKS, &recipes)
+}
+
+fn recipe(image: &PeImage, id: u16) -> Result<PortraitRecipe> {
+    let pointer = image.word(0x8b3908 + u32::from(id) * 4)?;
+    let mut recipe = PortraitRecipe::default();
+    if pointer == 0 {
+        return Ok(recipe);
+    }
+    let mut at = pointer + 4;
+    let mut seen = [false; 3];
+    for _ in 0..4 {
+        let header = image.slice(at, 4)?;
+        at += 4;
+        if word(header, 0)? == 0xfefefefe {
+            return Ok(recipe);
+        }
+        let channel = match half(header, 0)? {
+            0x7000 => 0,
+            0x7003 => 1,
+            0x7006 => 2,
+            tag => bail!("unknown portrait channel {tag:#x}"),
+        };
+        (!seen[channel]).require("duplicate portrait track")?;
+        seen[channel] = true;
+        loop {
+            let row = image.slice(at, 8)?;
+            at += 8;
+            let duration = half(row, 4)? as i16;
+            match duration {
+                253 => {
+                    recipe.repeat[channel] = true;
+                    break;
+                }
+                254 => break,
+                _ => {}
+            }
+            native!(le row; index: i16 @ 6 =>
+                duration >= 0 && index >= -1 && recipe.tracks[channel].len() < 255,
+                    "invalid portrait frame");
+            recipe.tracks[channel].push(PortraitFrame {
+                ticks: duration,
+                image: (index != -1).then_some(index as u16),
+                position: [half(row, 0)? as i16, half(row, 2)? as i16],
+            });
+        }
+    }
+    bail!("unterminated portrait recipe")
+}

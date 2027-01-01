@@ -1,58 +1,44 @@
 use super::*;
+use crate::battle_action::Command as Op;
 use crate::{
     arte::document::{Entry, Key},
     battle_normal::Event,
     battle_unison::PATH,
-    library::{Library, tests::Fixture},
+    library::tests::{Fixture, expect_failure},
 };
-use serde_json::{Value, json};
+use serde_json::json;
 
 fn fixture() -> Fixture {
     let files = Fixture::new();
-    let publish = |path: &str, value| files.publish("base", path, value);
     for name in ["first", "second", "third"] {
-        publish(
+        files.base(
             &format!("characters/{name}/character.jsonc"),
             json!({"name":name}),
         );
     }
-    publish(
-        "battle/artes/strike/action.jsonc",
-        json!({"execution":{"kind":"martial","duration":30,"recovery":10,"events":[]}}),
-    );
-    for (name, kind, duration, recovery, events) in [
-        (
-            "late-strike",
-            "opener",
-            35,
-            10,
-            json!([[4,{"forward":1.5}]]),
-        ),
-        ("neutral", "normal", 20, 8, json!([[1,{"forward":2.0}]])),
-    ] {
-        publish(
-            &format!("battle/artes/{name}/action.jsonc"),
-            json!({"execution":{"kind":kind,"track":{
-                "duration":duration,"recovery":recovery,"events":events
-            }}}),
-        );
-    }
     for name in ["thrust", "other-thrust", "lightning", "no-placement"] {
-        publish(
+        files.base(
             &format!("battle/artes/{name}/arte.jsonc"),
             json!({"action":"battle/artes/strike","rules":{}}),
         );
     }
-    publish(
-        "audio/sounds/voice/sound.jsonc",
-        json!({"kind":"voice","source":{"silence":{"frames":16,"sample_rate":22050,"channels":1}}}),
-    );
-    publish(
-        "battle/scenes/duet/scene.jsonc",
-        json!({"duration":100,"actions":{
-            "1":{"status":"prepared","duration":80,"recovery":0,"events":[]}
-        }}),
-    );
+    crate::check::install! { files, "base";
+        "battle/artes/strike/action.jsonc" => json {"execution":{
+                "kind":"martial","duration":30,"recovery":10,"events":[]
+            }};
+        "battle/artes/late-strike/action.jsonc" => json {"execution":{"kind":"opener","track":{
+                "duration":35,"recovery":10,"events":[[4,{"move":{"forward":1.5}}]]
+            }}};
+        "battle/artes/neutral/action.jsonc" => json {"execution":{"kind":"normal","track":{
+                "duration":20,"recovery":8,"events":[[1,{"move":{"forward":2.0}}]]
+            }}};
+        "audio/sounds/voice/sound.jsonc" => json {"kind":"voice","source":{
+                "silence":{"frames":16,"sample_rate":22050,"channels":1}
+            }};
+        "battle/scenes/duet/scene.jsonc" => json {"duration":100,"actions":{
+                "1":{"status":"prepared","duration":80,"recovery":0,"events":[]}
+            }};
+    }
     files
 }
 
@@ -82,179 +68,164 @@ fn document() -> Result<Unison> {
     }))?)
 }
 
-fn admit(files: &Fixture, document: &Unison) -> Result<Library> {
-    files.publish("base", PATH, serde_json::to_value(document)?);
-    files.open(&[])
+fn admit(files: &Fixture, document: &Unison) -> Result<crate::library::Library> {
+    files.admit("base", PATH, document)
 }
 
-#[test]
-fn elemental_placement_can_override_the_base_ingredient_and_timing() -> Result<()> {
-    let files = fixture();
-    let mut doc = document()?;
-    let library = admit(&files, &doc)?;
-    let base = Key::new("battle/artes/thrust")?;
-    let variant = Key::new("battle/artes/lightning")?;
-    let mut entry = library.catalogue::<Entry>()?.get(&variant)?.clone();
-    let actions = library.catalogue::<action::Definition>()?;
-    let execution = &actions.get(&entry.action)?.execution;
-    entry.menu.elemental_base = Some(base.clone());
-    entry.rules.capabilities.offensive = true;
-    entry.rules.capabilities.target = arte::TechniqueTarget::Enemy;
-    let eligible = |doc: &Unison, entry: &Entry, action: &action::Execution| {
-        doc.eligible_ingredient(&variant, entry, action)
-            .map(|(key, placement)| (key.clone(), placement.distance))
-    };
-    assert_eq!(
-        eligible(&doc, &entry, execution),
-        Some((variant.clone(), 400))
-    );
-    doc.placements.remove(&variant);
-    assert_eq!(eligible(&doc, &entry, execution), Some((base, 350)));
-    assert_eq!(
-        eligible(&doc, &entry, &action::Execution::Unavailable),
-        None
-    );
-    entry.rules.capabilities.requires_overlimit = true;
-    assert_eq!(eligible(&doc, &entry, execution), None);
-    entry.rules.capabilities.requires_overlimit = false;
-    entry.rules.capabilities.hp_below_percent = Some(25);
-    assert_eq!(eligible(&doc, &entry, execution), None);
-    Ok(())
-}
+crate::scenarios! {
+    setup { let files = fixture(); }
 
-#[test]
-fn named_groups_preserve_shared_matching_and_order_without_native_table_sizes() -> Result<()> {
-    let files = fixture();
-    let library = admit(&files, &document()?)?;
-    let doc = library.document::<Unison>(PATH)?;
-    let thrust = Key::new("battle/artes/thrust")?;
-    let lightning = Key::new("battle/artes/lightning")?;
-    assert_eq!(doc.members.len(), 3);
-    assert_eq!(doc.placements.len(), 3);
-    assert!(
-        !doc.placements
-            .contains_key(&Key::new("battle/artes/no-placement")?)
-    );
-    for key in [&thrust, &Key::new("battle/artes/other-thrust")?] {
-        let (ingredient, placement) = doc.ingredient(key).unwrap();
-        assert_eq!(ingredient, &thrust);
-        assert_eq!(placement.draw_resolved_start, key != &thrust);
+    elemental_placement_can_override_the_base_ingredient_and_timing {
+        let mut doc = document()?;
+        let library = admit(&files, &doc)?;
+        let base = Key::new("battle/artes/thrust")?;
+        let variant = Key::new("battle/artes/lightning")?;
+        let mut entry = library.entry(&variant)?.clone();
+        let execution = &library.entry(&entry.action)?.execution;
+        entry.menu.elemental_base = Some(base.clone());
+        entry.rules.capabilities.offensive = true;
+        entry.rules.capabilities.target = arte::TechniqueTarget::Enemy;
+        let eligible = |doc: &Unison, entry: &Entry, action: &action::Execution| {
+            doc.eligible_ingredient(&variant, entry, action)
+                .map(|(key, placement)| (key.clone(), placement.distance))
+        };
         assert_eq!(
-            (placement.altitude, placement.distance, placement.duration),
-            (0, 350, 65)
+            eligible(&doc, &entry, execution),
+            Some((variant.clone(), 400))
         );
-    }
-    let placement = &doc.placements[&lightning];
-    assert_eq!((placement.duration, placement.altitude), (0, 200));
-    let [duet, reverse] = doc.combinations.as_slice() else {
-        panic!("expected two combinations");
-    };
-    assert_eq!(duet.recipes, [[thrust.clone(), lightning.clone()]]);
-    assert_eq!(reverse.recipes, [[lightning, thrust]]);
-    assert!(duet.execution.voices[0].characters.is_none());
-    let [first, second] = &reverse.execution.roles;
-    assert!(matches!(first.source, RoleSource::Phases(_)));
-    assert_eq!(
-        second.source.action(),
-        Some(&action::Key::new("battle/artes/strike")?)
-    );
+        doc.placements.remove(&variant);
+        crate::observe!("fallback ingredient selection";
+            eligible(&doc, &entry, execution) => Some((base, 350));
+            eligible(&doc, &entry, &action::Execution::Unavailable) => None;
+        );
+        entry.rules.capabilities.requires_overlimit = true;
+        assert_eq!(eligible(&doc, &entry, execution), None);
+        entry.rules.capabilities.requires_overlimit = false;
+        entry.rules.capabilities.hp_below_percent = Some(25);
+    } => [eligible(&doc, &entry, execution) => None];
 
-    let first = &doc.members[&characters::Key::new("characters/first")?];
-    assert_eq!(first.contact_ticks, 30);
-    assert!(first.voice.is_none());
-    let third = &doc.members[&characters::Key::new("characters/third")?];
-    assert_eq!(third.opener, action::Key::new("battle/artes/late-strike")?);
-    assert_eq!(third.contact_ticks, 45);
-    assert_eq!(third.voice, Some(sound::Key::new("audio/sounds/voice")?));
-    let opener = library
-        .catalogue::<action::Definition>()?
-        .get(&third.opener)?;
-    let action::Execution::Opener { track } = &opener.execution else {
-        panic!("expected an opener timeline");
-    };
-    assert_eq!(track.duration, 35);
-    assert_eq!(track.events, [(4, Event::Forward(1.5))]);
-    Ok(())
-}
+    named_groups_preserve_shared_matching_and_order_without_native_table_sizes {
+        let library = admit(&files, &document()?)?;
+        let doc = library.document::<Unison>(PATH)?;
+        let thrust = Key::new("battle/artes/thrust")?;
+        let lightning = Key::new("battle/artes/lightning")?;
+        crate::observe!("group membership and optional placements";
+            doc.members.len() => 3;
+            doc.placements.len() => 3;
+            !doc.placements.contains_key(&Key::new("battle/artes/no-placement")?);
+        );
+        for key in [&thrust, &Key::new("battle/artes/other-thrust")?] {
+            let (ingredient, placement) = doc.ingredient(key).unwrap();
+            crate::observe!("shared thrust placement";
+                ingredient => &thrust;
+                placement.draw_resolved_start => key != &thrust;
+                (placement.altitude, placement.distance, placement.duration) => (0, 350, 65);
+            );
+        }
+        let placement = &doc.placements[&lightning];
+        assert_eq!((placement.duration, placement.altitude), (0, 200));
+        let [duet, reverse] = doc.combinations.as_slice() else {
+            panic!("expected two combinations");
+        };
+        assert_eq!(duet.recipes, [[thrust.clone(), lightning.clone()]]);
+        assert_eq!(reverse.recipes, [[lightning, thrust]]);
+        assert!(duet.execution.voices[0].characters.is_none());
+        let [first, second] = &reverse.execution.roles;
+        crate::observe!("duet role assignments";
+            matches!(first.source, RoleSource::Phases(_));
+            &second.source => &RoleSource::Action(action::Key::new("battle/artes/strike")?);
+        );
 
-#[test]
-fn shared_edits_and_renamed_bindings_keep_prepared_values_independent() -> Result<()> {
-    let files = fixture();
-    let mut doc = document()?;
-    let first = characters::Key::new("characters/first")?;
-    let thrust = Key::new("battle/artes/thrust")?;
-    let previous = admit(&files, &doc)?;
-    doc.members.get_mut(&first).unwrap().contact_ticks = 32;
-    doc.placements.get_mut(&thrust).unwrap().distance = 500;
-    let current = admit(&files, &doc)?;
-    let previous = previous.document::<Unison>(PATH)?;
-    let current = current.document::<Unison>(PATH)?;
-    assert_eq!(current.members[&first].contact_ticks, 32);
-    assert_eq!(previous.members[&first].contact_ticks, 30);
-    assert_eq!(current.placements[&thrust].distance, 500);
-    assert_eq!(previous.placements[&thrust].distance, 350);
-    let alias = &current.placements[&Key::new("battle/artes/other-thrust")?];
-    assert_eq!(alias.distance, 350);
-    assert_eq!(alias.matches, Some(thrust));
-    let third = characters::Key::new("characters/third")?;
-    assert_eq!(current.members[&third].contact_ticks, 45);
-
-    let renamed = characters::Key::new("characters/renamed")?;
-    files.publish("base", &renamed.entry_path(), json!({"name":"Renamed"}));
-    let member = doc.members.remove(&first).unwrap();
-    doc.members.insert(renamed.clone(), member);
-    let library = admit(&files, &doc)?;
-    let saved = library.document::<Unison>(PATH)?;
-    assert_eq!(saved.members[&renamed].contact_ticks, 32);
-    Ok(())
-}
-
-#[test]
-fn invalid_named_dependencies_and_recipe_shapes_fail_preparation() -> Result<()> {
-    let files = fixture();
-    let doc = document()?;
-    admit(&files, &doc)?;
-    let original = serde_json::to_value(doc)?;
-    let changes: [fn(&mut Value); 9] = [
-        |d| d["host"]["placement"][0] = json!([0, 0, 0]),
-        |d| {
-            d["combinations"][0]["execution"]["roles"][0]["placement"] =
-                json!({"direction":[0,1,0],"distance":1})
-        },
-        |d| d["members"]["characters/first"]["opener"] = json!("battle/artes/missing"),
-        |d| d["placements"]["battle/artes/thrust"]["matches"] = json!("battle/artes/missing"),
-        |d| d["combinations"][0]["recipes"][0][0] = json!("battle/artes/missing"),
-        |d| {
-            d["combinations"][0]["execution"]["roles"][0]["source"]["action"] =
-                json!("battle/artes/neutral")
-        },
-        |d| d["combinations"][0]["execution"]["roles"][0]["form_phase"] = json!(1),
-        |d| d["combinations"][0]["execution"]["voices"][0]["sound"] = json!("audio/sounds/missing"),
-        |d| d["combinations"][0]["scene"] = json!("battle/scenes/missing"),
+        let first = &doc.members[&characters::Key::new("characters/first")?];
+        assert_eq!(first.contact_ticks, 30);
+        assert!(first.voice.is_none());
+        let third = &doc.members[&characters::Key::new("characters/third")?];
+        assert_eq!(third.opener, action::Key::new("battle/artes/late-strike")?);
+        assert_eq!(third.contact_ticks, 45);
+        assert_eq!(third.voice, Some(sound::Key::new("audio/sounds/voice")?));
+        let opener = library.entry(&third.opener)?;
+        let action::Execution::Opener { track } = &opener.execution else {
+            panic!("expected an opener timeline");
+        };
+    } => [
+        track.duration => 35,
+        track.events => [(4, Event::Command(Op::forward(1.5)))],
     ];
-    for change in changes {
-        let mut edited = original.clone();
-        change(&mut edited);
-        let document = serde_json::from_value(edited)?;
-        assert!(admit(&files, &document).is_err(), "{document:?}");
+
+    shared_edits_and_renamed_bindings_keep_prepared_values_independent {
+        let mut doc = document()?;
+        let first = characters::Key::new("characters/first")?;
+        let thrust = Key::new("battle/artes/thrust")?;
+        let previous = admit(&files, &doc)?;
+        doc.members.get_mut(&first).unwrap().contact_ticks = 32;
+        doc.placements.get_mut(&thrust).unwrap().distance = 500;
+        let current = admit(&files, &doc)?;
+        let previous = previous.document::<Unison>(PATH)?;
+        let current = current.document::<Unison>(PATH)?;
+        assert_eq!(current.members[&first].contact_ticks, 32);
+        assert_eq!(previous.members[&first].contact_ticks, 30);
+        assert_eq!(current.placements[&thrust].distance, 500);
+        assert_eq!(previous.placements[&thrust].distance, 350);
+        let alias = &current.placements[&Key::new("battle/artes/other-thrust")?];
+        assert_eq!(alias.distance, 350);
+        assert_eq!(alias.matches, Some(thrust));
+        let third = characters::Key::new("characters/third")?;
+        assert_eq!(current.members[&third].contact_ticks, 45);
+
+        let renamed = characters::Key::new("characters/renamed")?;
+        files.base(&renamed.entry_path(), json!({"name":"Renamed"}));
+        let member = doc.members.remove(&first).unwrap();
+        doc.members.insert(renamed.clone(), member);
+        let library = admit(&files, &doc)?;
+        let saved = library.document::<Unison>(PATH)?;
+    } => [saved.members[&renamed].contact_ticks => 32];
+
+    invalid_named_dependencies_and_recipe_shapes_fail_preparation {
+        let doc = document()?;
+        admit(&files, &doc)?;
+        let original = serde_json::to_value(doc)?;
+        let missing = json!("battle/artes/missing");
+        let validate = |(path, edit)| {
+            let doc = serde_json::from_value(crate::check::changed(&original, path, edit))
+                .expect("decode Unison edit");
+            admit(&files, &doc)
+        };
+        crate::check::cases! { validate;
+            ("/host/placement/0",json!([0,0,0])) => [];
+            ("/combinations/0/execution/roles/0/placement",json!({"direction":[0,1,0],"distance":1})) => [];
+            ("/members/characters~1first/opener",missing.clone()) => [];
+            ("/placements/battle~1artes~1thrust/matches",missing.clone()) => [];
+            ("/combinations/0/recipes/0/0",missing) => [];
+            ("/combinations/0/execution/roles/0/source/action",json!("battle/artes/neutral")) => [];
+            ("/combinations/0/execution/roles/0/form_phase",json!(1)) => [];
+            ("/combinations/0/execution/voices/0/sound",json!("audio/sounds/missing")) => [];
+            ("/combinations/0/scene",json!("battle/scenes/missing")) => [];
+        }
     }
-    Ok(())
 }
 
 #[test]
 fn recipes_require_two_roles_and_two_ingredients() -> Result<()> {
     let row = serde_json::to_value(&document()?.combinations[0])?;
     for count in [1, 3, 4] {
-        let mut edited = row.clone();
-        edited["recipes"][0] = json!(vec!["battle/artes/thrust"; count]);
-        assert!(serde_json::from_value::<Combination>(edited).is_err());
-        let mut edited = row.clone();
-        edited["execution"]["roles"] = json!(vec![&row["execution"]["roles"][0]; count]);
-        assert!(serde_json::from_value::<Combination>(edited).is_err());
+        crate::check::reject_changes::<Combination>(
+            &row,
+            [
+                ("/recipes/0", json!(vec!["battle/artes/thrust"; count])),
+                (
+                    "/execution/roles",
+                    json!(vec![&row["execution"]["roles"][0]; count]),
+                ),
+            ],
+        );
     }
-    let mut edited = row;
-    edited["execution"]["roles"][0]["source"]["phases"] = json!({"characters/first":1});
-    assert!(serde_json::from_value::<Combination>(edited).is_err());
+    crate::check::reject_changes::<Combination>(
+        &row,
+        [(
+            "/execution/roles/0/source/phases",
+            json!({"characters/first":1}),
+        )],
+    );
     Ok(())
 }
 
@@ -277,8 +248,7 @@ fn participant_tracks_accept_new_owners_and_check_scene_links_without_native_bin
 {
     let files = fixture();
     let mut doc = document()?;
-    files.publish(
-        "base",
+    files.base(
         "battle/scenes/pair/scene.jsonc",
         json!({"duration":100,"actions":{
             "2":{"status":"prepared","duration":80,"recovery":0,"events":[]},
@@ -316,10 +286,9 @@ fn participant_tracks_accept_new_owners_and_check_scene_links_without_native_bin
         (5, "missing Unison"),
     ] {
         doc.combinations[0].execution.roles[0].form_phase = Some(phase);
-        let error = format!("{:#}", admit(&files, &doc).unwrap_err());
-        assert!(
-            error.contains(r#"["roles"][0]["form_phase"]"#) && error.contains(reason),
-            "{error}"
+        expect_failure(
+            admit(&files, &doc),
+            &[r#"["roles"][0]["form_phase"]"#, reason],
         );
     }
     let role = &mut doc.combinations[0].execution.roles[0];
@@ -327,14 +296,13 @@ fn participant_tracks_accept_new_owners_and_check_scene_links_without_native_bin
     role.events.push(serde_json::from_value(
         json!([9,{"ordinary":{"projectile":{"member":1}}}]),
     )?);
-    let error = format!("{:#}", admit(&files, &doc).unwrap_err());
-    assert!(
-        error.contains(PATH)
-            && error.contains(
-                r#"$["combinations"][0]["execution"]["roles"][0]["events"][1][1]["ordinary"]"#
-            )
-            && error.contains("projectile"),
-        "{error}"
+    expect_failure(
+        admit(&files, &doc),
+        &[
+            PATH,
+            r#"$["combinations"][0]["execution"]["roles"][0]["events"][1][1]["ordinary"]"#,
+            "projectile",
+        ],
     );
     Ok(())
 }

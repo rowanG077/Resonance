@@ -3,8 +3,12 @@
 use crate::sample::Sample;
 use anyhow::{Result, ensure};
 
-#[derive(Clone, serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema)]
-pub struct Coefficients(#[serde(with = "crate::package::coefficients")] pub [[[i16; 4]; 128]; 4]);
+#[symphonia_script::asset]
+pub struct Coefficients(
+    #[asset_schema(as = "[i16; 2048]")]
+    #[serde(with = "crate::package::coefficients")]
+    pub [[[i16; 4]; 128]; 4],
+);
 
 impl Coefficients {
     pub fn from_be_bytes(bytes: &[u8]) -> Result<Self> {
@@ -12,16 +16,26 @@ impl Coefficients {
             bytes.len() == 4096,
             "expected 4096 bytes of DSP coefficient data"
         );
-        let mut tables = [[[0; 4]; 128]; 4];
-        for (value, bytes) in tables
-            .iter_mut()
-            .flatten()
-            .flatten()
-            .zip(bytes.as_chunks::<2>().0)
-        {
-            *value = i16::from_be_bytes(*bytes);
-        }
-        Ok(Self(tables))
+        Self::table(
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(i16::from_be_bytes),
+        )
+    }
+
+    pub(crate) fn table(mut taps: impl ExactSizeIterator<Item = i16>) -> Result<Self> {
+        ensure!(
+            taps.len() == 2048,
+            "expected 2048 interpolation coefficients"
+        );
+        Ok(Self(std::array::from_fn(|_| {
+            std::array::from_fn(|_| {
+                std::array::from_fn(|_| taps.next().expect("checked coefficient count"))
+            })
+        })))
     }
 }
 
@@ -62,10 +76,7 @@ impl<'a> Resampler<'a> {
 
     pub fn next_sample(&mut self, input: &mut SampleCursor<'_>) -> i16 {
         if matches!(self.mode, Mode::Direct) {
-            let sample = input.next_sample();
-            self.history.rotate_left(1);
-            self.history[3] = sample;
-            return sample;
+            return input.next_sample();
         }
         // A zero playback rate can hold live input, but cannot hold an exhausted
         // one-shot forever. Flush its remaining filter history at one tap/frame.
@@ -79,10 +90,12 @@ impl<'a> Resampler<'a> {
         self.fraction = (position & 0xffff) as u32;
         // Earlier input cannot affect a four-tap filter. Skip it arithmetically,
         // including loop boundaries, before reading the remaining history.
-        input.skip(advance.saturating_sub(self.history.len()));
-        for _ in 0..advance.min(self.history.len()) {
-            self.history.rotate_left(1);
-            self.history[3] = input.next_sample();
+        let count = advance.min(self.history.len());
+        input.skip(advance - count);
+        self.history.rotate_left(count);
+        let start = self.history.len() - count;
+        for slot in &mut self.history[start..] {
+            *slot = input.next_sample();
         }
         let value = match self.mode {
             Mode::Polyphase(coefficients) => {
@@ -110,9 +123,8 @@ impl<'a> Resampler<'a> {
 /// predictor histories. Repeating a slice of the first pass loses that state.
 pub struct SampleCursor<'a> {
     sample: &'a Sample,
-    position: usize,
-    first_end: usize,
-    loop_at: usize,
+    /// Unconsumed tail of either the first pass or a restored loop.
+    remaining: &'a [i16],
     #[cfg(test)]
     reads: usize,
 }
@@ -131,9 +143,7 @@ impl<'a> SampleCursor<'a> {
         };
         Ok(Self {
             sample,
-            position: 0,
-            loop_at: 0,
-            first_end,
+            remaining: &sample.pcm[..first_end],
             #[cfg(test)]
             reads: 0,
         })
@@ -144,16 +154,16 @@ impl<'a> SampleCursor<'a> {
     }
 
     pub fn is_done(&self) -> bool {
-        self.position >= self.first_end && self.sample.loop_pcm.is_empty()
+        self.remaining.is_empty() && self.sample.loop_pcm.is_empty()
     }
 
     fn skip(&mut self, frames: usize) {
-        let first = frames.min(self.first_end - self.position);
-        self.position += first;
-        if !self.sample.loop_pcm.is_empty() {
-            self.loop_at = (self.loop_at + (frames - first) % self.sample.loop_pcm.len())
-                % self.sample.loop_pcm.len();
-        }
+        let repeat = &self.sample.loop_pcm;
+        self.remaining = match self.remaining.get(frames..) {
+            Some(rest) => rest,
+            None if repeat.is_empty() => &[],
+            None => &repeat[(frames - self.remaining.len()) % repeat.len()..],
+        };
     }
 
     pub fn next_sample(&mut self) -> i16 {
@@ -161,17 +171,14 @@ impl<'a> SampleCursor<'a> {
         {
             self.reads += 1;
         }
-        if self.position < self.first_end {
-            let sample = self.sample.pcm[self.position];
-            self.position += 1;
-            sample
-        } else if self.sample.loop_pcm.is_empty() {
-            0
-        } else {
-            let sample = self.sample.loop_pcm[self.loop_at];
-            self.loop_at = (self.loop_at + 1) % self.sample.loop_pcm.len();
-            sample
+        if self.remaining.is_empty() {
+            self.remaining = &self.sample.loop_pcm;
         }
+        let Some((&sample, rest)) = self.remaining.split_first() else {
+            return 0;
+        };
+        self.remaining = rest;
+        sample
     }
 }
 
@@ -190,12 +197,21 @@ mod tests {
         }
     }
 
+    fn restored_loop(loop_pcm: Vec<i16>) -> Sample {
+        Sample {
+            loop_start: 1,
+            loop_length: loop_pcm.len() as u32,
+            loop_pcm,
+            ..sample(vec![1, 2, 3, 99])
+        }
+    }
+
     #[test]
     fn source_modes_keep_history_and_fraction_across_calls() {
         let sample = sample((1..=20).map(|value| value * 100).collect());
         let mut input = SampleCursor::new(&sample).unwrap();
         let mut linear = Resampler::new(Mode::Linear, 32768);
-        let samples: Vec<_> = (0..10).map(|_| linear.next_sample(&mut input)).collect();
+        let samples = std::array::from_fn(|_| linear.next_sample(&mut input));
         assert_eq!(samples, [0, 0, 0, 0, 0, 0, 50, 100, 150, 200]);
         linear.set_ratio(65536);
         assert_eq!(linear.next_sample(&mut input), 300);
@@ -207,12 +223,7 @@ mod tests {
 
     #[test]
     fn maximum_pitch_reads_only_filter_history_and_preserves_loop_phase() {
-        let sample = Sample {
-            loop_start: 1,
-            loop_length: 2,
-            loop_pcm: vec![4, 5],
-            ..sample(vec![1, 2, 3, 99])
-        };
+        let sample = restored_loop(vec![4, 5]);
         let mut input = SampleCursor::new(&sample).unwrap();
         let mut source = Resampler::new(Mode::Linear, u32::MAX);
         for _ in 0..2 {
@@ -228,12 +239,7 @@ mod tests {
     #[test]
     fn skips_match_first_pass_restored_loops_and_exhausted_input() {
         for loop_pcm in [vec![], vec![4, 5]] {
-            let sample = Sample {
-                loop_start: 1,
-                loop_length: loop_pcm.len() as u32,
-                loop_pcm,
-                ..sample(vec![1, 2, 3, 99])
-            };
+            let sample = restored_loop(loop_pcm);
             let mut skipped = SampleCursor::new(&sample).unwrap();
             let mut read = SampleCursor::new(&sample).unwrap();
             for frames in [0, 1, 2, 3, 27, 65536, 1] {
@@ -257,10 +263,9 @@ mod tests {
         let sample = sample(vec![10000; 8]);
         let mut input = SampleCursor::new(&sample).unwrap();
         let mut source = Resampler::new(Mode::Polyphase(&coefficients), 98304);
-        assert_eq!(source.next_sample(&mut input), 5000);
-        assert_eq!(source.next_sample(&mut input), 29999);
-        assert_eq!(source.next_sample(&mut input), 5000);
-        assert_eq!(source.next_sample(&mut input), 32767);
+        for expected in [5000, 29999, 5000, 32767] {
+            assert_eq!(source.next_sample(&mut input), expected);
+        }
         assert!(Coefficients::from_be_bytes(&[0; 4095]).is_err());
     }
 
@@ -297,31 +302,25 @@ mod tests {
         assert_eq!(source.next_sample(&mut input), 0);
         assert!(input.is_done() && source.has_pending());
         source.set_ratio(0);
-        let tail: Vec<_> = (0..4).map(|_| source.next_sample(&mut input)).collect();
+        let tail = std::array::from_fn(|_| source.next_sample(&mut input));
         assert_eq!(tail, [0, 0, 12000, 0]);
         assert!(!source.has_pending());
     }
 
     #[test]
     fn repeats_restored_pcm_and_stops_at_loop_end_before_unused_tail() {
-        let mut sample = Sample {
-            key: 60,
-            rate: 32000,
-            loop_start: 1,
-            loop_length: 2,
-            pcm: vec![1, 2, 3, 99],
-            loop_pcm: vec![4, 5],
-        };
+        let mut sample = restored_loop(vec![4, 5]);
+        sample.rate = 32000;
         let mut cursor = SampleCursor::new(&sample).unwrap();
         assert_eq!(
-            (0..8).map(|_| cursor.next_sample()).collect::<Vec<_>>(),
+            std::array::from_fn(|_| cursor.next_sample()),
             [1, 2, 3, 4, 5, 4, 5, 4]
         );
         sample.loop_length = 0;
         sample.loop_pcm.clear();
         let mut cursor = SampleCursor::new(&sample).unwrap();
         assert_eq!(
-            (0..6).map(|_| cursor.next_sample()).collect::<Vec<_>>(),
+            std::array::from_fn(|_| cursor.next_sample()),
             [1, 2, 3, 99, 0, 0]
         );
     }

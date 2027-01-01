@@ -1,59 +1,34 @@
 //! A GLB's curves are loaded once. Each model selects joints independently;
 //! neither model node order nor a second instance can change the shared asset.
+use super::codec::{Boundary, Nodes};
 use super::*;
 use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::{Arc, Mutex, Weak},
+    collections::VecDeque,
+    sync::{Mutex, Weak},
 };
 
-type Binding = (Vec<String>, crate::JointMap);
+type Binding = (Weak<crate::Geometry>, crate::JointMap, Weak<Motion>);
 
 #[derive(Debug)]
 pub struct NamedMotion {
-    source: Source,
-    pub joints: Vec<String>,
-    bound: Mutex<VecDeque<(Binding, Weak<Motion>)>>,
-}
-
-#[derive(Debug)]
-enum Source {
-    Skin(Motion),
-    // Scene-only exports have no explicit joint boundary. Select their model
-    // joints before folding editor-added parent transforms into each track.
-    Scene(super::codec::Nodes),
+    nodes: Nodes,
+    bound: Mutex<VecDeque<Binding>>,
 }
 
 impl NamedMotion {
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
+    pub fn decode(bytes: &[u8]) -> Result<Arc<Self>> {
         Bank::parse(bytes)?.named(None)
     }
 
-    pub(super) fn from_nodes(glb: &gltf::Gltf, decoded: super::codec::Nodes) -> Result<Self> {
-        let skin = glb.skins().next();
-        let nodes: Vec<_> = match skin.as_ref() {
-            Some(skin) => skin.joints().collect(),
-            None => glb.nodes().collect(),
-        };
-        let joints: Vec<String> = nodes
-            .into_iter()
-            .map(|node| {
-                node.name()
-                    .map(str::to_owned)
-                    .context("animation has an unnamed joint")
-            })
-            .collect::<Result<_>>()?;
-        ensure!(
-            joints.len() <= usize::from(u16::MAX),
-            "too many animation joints"
-        );
-        let source = if skin.is_none() {
-            Source::Scene(decoded)
-        } else {
-            Source::Skin(decoded.select(None, false)?)
-        };
+    pub(super) fn from_nodes(glb: &gltf::Document, decoded: Nodes) -> Result<Self> {
+        let joints = &decoded.rig.default_selection;
+        joints
+            .iter()
+            .all(|&i| glb.as_json().nodes[i].name.is_some())
+            .require("animation has an unnamed joint")?;
+        (joints.len() <= usize::from(u16::MAX)).require("too many animation joints")?;
         Ok(Self {
-            source,
-            joints,
+            nodes: decoded,
             bound: Default::default(),
         })
     }
@@ -62,26 +37,36 @@ impl NamedMotion {
     /// only scene/asset owners retain curves, so visiting fields adds no history.
     pub fn bind_shared(
         &self,
-        bones: &[String],
+        geometry: &Arc<crate::Geometry>,
         selection: &crate::JointMap,
     ) -> Result<Arc<Motion>> {
+        // A bank can serve many parts with the same joint layout. Retain
+        // neither the meshes nor a separate list of joint names per clip.
         let mut bound = self.bound.lock().unwrap();
-        bound.retain(|(_, motion)| motion.strong_count() > 0);
-        if let Some(index) = bound
-            .iter()
-            .position(|((names, joints), _)| names == bones && joints == selection)
+        bound.retain(|(mesh, _, motion)| mesh.strong_count() > 0 && motion.strong_count() > 0);
+        if let Some(position) = bound.iter().position(|(mesh, joints, _)| {
+            joints == selection
+                && mesh.upgrade().is_some_and(|other| {
+                    Arc::ptr_eq(&other, geometry) || other.bone_names == geometry.bone_names
+                })
+        }) && let Some(motion) = bound.remove(position).unwrap().2.upgrade()
         {
-            let entry = bound.remove(index).unwrap();
-            if let Some(motion) = entry.1.upgrade() {
-                bound.push_back(entry);
-                return Ok(motion);
-            }
+            bound.push_back((
+                Arc::downgrade(geometry),
+                selection.clone(),
+                Arc::downgrade(&motion),
+            ));
+            return Ok(motion);
         }
-        let motion = Arc::new(self.bind(bones, selection)?);
+        let motion = Arc::new(self.bind(&geometry.bone_names, selection)?);
         if bound.len() == 128 {
             bound.pop_front();
         }
-        bound.push_back(((bones.to_vec(), selection.clone()), Arc::downgrade(&motion)));
+        bound.push_back((
+            Arc::downgrade(geometry),
+            selection.clone(),
+            Arc::downgrade(&motion),
+        ));
         Ok(motion)
     }
 
@@ -91,287 +76,171 @@ impl NamedMotion {
         bones: &[String],
         selection: &BTreeMap<String, Option<String>>,
     ) -> Result<Motion> {
-        ensure!(
-            bones.len() <= usize::from(u16::MAX),
-            "too many model joints"
-        );
-        ensure!(
-            bones
-                .iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                == bones.len(),
-            "duplicate model joint name"
-        );
-        let indices: BTreeMap<_, _> = self
-            .joints
-            .iter()
-            .enumerate()
-            .map(|(i, name)| (name.as_str(), i as u16))
-            .collect();
-        ensure!(
-            indices.len() == self.joints.len(),
-            "duplicate animation joint name"
-        );
+        (bones.len() <= usize::from(u16::MAX)).require("too many model joints")?;
+        let model: std::collections::BTreeSet<_> = bones.iter().collect();
+        (model.len() == bones.len()).require("duplicate model joint name")?;
+        let rig = &self.nodes.rig;
+        let boundary = if let Some(skin) = &rig.skin {
+            (skin.iter().filter(|&&set| set).count() == rig.default_selection.len())
+                .require("duplicate animation joint name")?;
+            Boundary::Skin
+        } else {
+            Boundary::Selected
+        };
         for (target, source) in selection {
-            ensure!(
-                bones.contains(target),
-                "animation targets missing model joint {target}"
-            );
+            model
+                .contains(target)
+                .require_with(|| format!("animation targets missing model joint {target}"))?;
             if let Some(source) = source {
-                ensure!(
-                    indices.contains_key(source.as_str()),
-                    "animation lacks joint {source}"
-                );
+                rig.joint(source)
+                    .is_some()
+                    .require_with(|| format!("animation lacks joint {source}"))?;
             }
         }
-        let mut tracks = Vec::new();
-        let scene_motion;
-        let (motion, scene_names) = match &self.source {
-            Source::Skin(motion) => (motion, None),
-            Source::Scene(nodes) => {
-                let names = bones
-                    .iter()
-                    .filter_map(|name| match selection.get(name) {
-                        Some(Some(source)) => Some(source.clone()),
-                        Some(None) => None,
-                        None => indices.contains_key(name.as_str()).then(|| name.clone()),
-                    })
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .into_iter()
-                    .collect::<Vec<_>>();
-                scene_motion = nodes.select(Some(&names), false)?;
-                (&scene_motion, Some(names))
-            }
-        };
-        for (bone, name) in bones.iter().enumerate() {
+        // A missing model channel or an explicit null leaves a joint at
+        // rest. Aliases select the same immutable nodes at multiple targets.
+        let selected = bones.iter().map(|name| {
             let source = match selection.get(name) {
-                Some(Some(source)) => source,
-                Some(None) => continue,
+                Some(override_name) => override_name.as_ref()?,
                 None => name,
             };
-            let Some(&index) = indices.get(source.as_str()) else {
-                continue;
-            };
-            let index = match &scene_names {
-                Some(names) => names.iter().position(|n| n == source).unwrap() as u16,
-                None => index,
-            };
-            if let Some(track) = motion.tracks.iter().find(|track| track.bone == index) {
-                let mut track = track.clone();
-                track.bone = u16::try_from(bone)?;
-                tracks.push(track);
-            }
-        }
-        let motion = Motion {
-            duration_frames: motion.duration_frames,
-            tracks,
-        };
-        // Each track keeps its validated immutable nodes. Binding changes only
-        // its unique target index, checked above, not the underlying curves.
-        Ok(motion)
+            rig.joint(source)
+        });
+        self.nodes.project(selected, boundary)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn fixture() -> Result<(Skeleton, Motion)> {
-        let skeleton = Skeleton::single("hips");
-        let mut node = NodeTrack::new(Transform::default());
-        node.rotation = Some(Channel {
-            interpolation: Interpolation::Linear,
-            times: vec![0., 1.],
-            values: vec![
-                [0., 0., 0., 1.],
-                glam::Quat::from_rotation_y(0.5).to_array(),
-            ],
-        });
-        Ok((
-            skeleton,
-            Motion {
-                duration_frames: 30.,
-                tracks: vec![Track {
-                    bone: 0,
-                    nodes: vec![node.into()],
-                }],
-            },
-        ))
+    use crate::{
+        animation::fixture::{clip, rotation},
+        check::edit_glb,
+    };
+    fn fixture() -> (Skeleton, Motion) {
+        let turn = rotation(glam::Quat::from_rotation_y(0.5));
+        let node = NodeTrack {
+            rotation: Some(turn),
+            ..Default::default()
+        };
+        (Skeleton::single("hips"), clip(30., [node]))
     }
-    #[test]
-    fn shared_curves_bind_to_each_joint_order_and_keep_model_rest_poses() -> Result<()> {
-        let (small, motion) = fixture()?;
-        let shared = NamedMotion::decode(&motion.encode(&small)?)?;
-        let mut large = Skeleton::single("hand");
-        large.bones.push(Bone {
-            name: "waist".into(),
-            parent: None,
-            parent_transform: None,
-            shadow_bounds: true,
-            bind: Transform {
-                translation: [0., 7., 0.],
-                ..Default::default()
-            },
-        });
-        let overrides = [("waist".into(), Some("hips".into()))].into();
-        let a = shared.bind(&["hips".into()], &BTreeMap::new())?;
-        let b = shared.bind(&["hand".into(), "waist".into()], &overrides)?;
-        assert_eq!((a.tracks[0].bone, b.tracks[0].bone), (0, 1));
-        for frame in [0., 7.5, 30.] {
-            assert_eq!(
-                small.sample(&a, frame)?.local[0].rotation,
-                large.sample(&b, frame)?.local[1].rotation
-            );
-            assert_eq!(large.sample(&b, frame)?.local[1].translation, [0., 7., 0.]);
+    crate::scenarios! {
+        setup { let (skeleton, motion) = fixture(); }
+
+        shared_curves_bind_to_each_joint_order_and_keep_model_rest_poses {
+            let shared = NamedMotion::decode(&motion.encode(&skeleton)?)?;
+            let mut large = Skeleton::roots(["hand", "waist"]);
+            large.bones_mut()[1].bind.translation = [0., 7., 0.];
+            let overrides = [("waist".into(), Some("hips".into()))].into();
+            let small_rig = |motion: &NamedMotion| motion.bind(&["hips".into()], &BTreeMap::new());
+            let large_rig =
+                |motion: &NamedMotion| motion.bind(&["hand".into(), "waist".into()], &overrides);
+            let a = small_rig(&shared)?;
+            let b = large_rig(&shared)?;
+            assert_eq!((a.tracks[0].bone, b.tracks[0].bone), (0, 1));
+            for frame in [0., 7.5, 30.] {
+                crate::observe!(format_args!("shared pose at frame {frame}");
+                    skeleton.sample_trs(&a, frame)?[0].rotation => large.sample_trs(&b, frame)?[1].rotation;
+                    large.sample_trs(&b, frame)?[1].translation => [0., 7., 0.];
+                );
+            }
+            // One edit reaches both targets, without mutating either prepared clip.
+            let mut edited = motion;
+            let node = Arc::make_mut(&mut edited.tracks[0].nodes[0]);
+            node.rotation.as_mut().unwrap().values[1] = glam::Quat::from_rotation_y(1.).to_array();
+            let edited = NamedMotion::decode(&edited.encode(&skeleton)?)?;
+            assert_ne!(a.tracks, small_rig(&edited)?.tracks);
+            assert_ne!(b.tracks, large_rig(&edited)?.tracks);
         }
-        // One edit reaches both targets, without mutating either prepared clip.
-        let mut edited = motion;
-        Arc::make_mut(&mut edited.tracks[0].nodes[0])
-            .rotation
-            .as_mut()
-            .unwrap()
-            .values[1] = glam::Quat::from_rotation_y(1.).to_array();
-        let edited = NamedMotion::decode(&edited.encode(&small)?)?;
-        assert_ne!(
-            a.tracks,
-            edited.bind(&["hips".into()], &BTreeMap::new())?.tracks
-        );
-        assert_ne!(
-            b.tracks,
-            edited
-                .bind(&["hand".into(), "waist".into()], &overrides)?
-                .tracks
-        );
-        Ok(())
-    }
-    #[test]
-    fn sparse_names_explicit_exclusions_aliases_and_invalid_overrides_are_distinct() -> Result<()> {
-        let (skeleton, motion) = fixture()?;
-        let shared = NamedMotion::decode(&motion.encode(&skeleton)?)?;
-        let bones = vec!["hips".into(), "accessory".into()];
-        assert_eq!(shared.bind(&bones, &BTreeMap::new())?.tracks.len(), 1);
-        assert!(
-            shared
-                .bind(&bones, &[("hips".into(), None)].into())?
-                .tracks
-                .is_empty()
-        );
-        let aliases = [("accessory".into(), Some("hips".into()))].into();
-        assert_eq!(shared.bind(&bones, &aliases)?.tracks.len(), 2);
-        assert!(
-            shared
-                .bind(&bones, &[("hips".into(), Some("missing".into()))].into())
-                .is_err()
-        );
-        assert!(
-            shared
-                .bind(&bones, &[("missing".into(), Some("hips".into()))].into())
-                .is_err()
-        );
-        Ok(())
-    }
-    #[test]
-    fn scene_export_group_transforms_are_kept_when_no_skin_declares_joint_boundaries() -> Result<()>
-    {
-        let (skeleton, motion) = fixture()?;
-        let bytes = motion.encode_nodes(&skeleton)?;
-        let glb = gltf::binary::Glb::from_slice(&bytes)?;
-        let mut json: serde_json::Value = serde_json::from_slice(&glb.json)?;
-        json["nodes"]
-            .as_array_mut()
-            .unwrap()
-            .push(serde_json::json!({"name":"editor-group","translation":[3,4,5],"children":[0]}));
-        json["scenes"][0]["nodes"] = serde_json::json!([1]);
-        let bytes = resonance_asset_writer::gltf::pack_glb(&json, glb.bin.as_deref().unwrap())?;
-        let named = NamedMotion::decode(&bytes)?;
-        let bound = named.bind(&["hips".into()], &BTreeMap::new())?;
-        let expected = Motion::decode_for_bones(&bytes, &["hips".into()])?;
-        assert_eq!(bound, expected);
-        assert_eq!(
-            bound.tracks[0].sample_matrix(15., Transform::default())?[3],
-            [3., 4., 5., 1.]
-        );
-        let alias = named.bind(
-            &["ankle".into()],
-            &[("ankle".into(), Some("hips".into()))].into(),
-        )?;
-        assert_eq!(bound, alias);
-        assert!(Arc::ptr_eq(
-            &bound.tracks[0].nodes[0],
-            &alias.tracks[0].nodes[0]
-        ));
-        Ok(())
+
+        sparse_names_explicit_exclusions_aliases_and_invalid_overrides_are_distinct {
+            let shared = NamedMotion::decode(&motion.encode(&skeleton)?)?;
+            let bones = vec!["hips".into(), "accessory".into()];
+            let tracks = |name: &str, source: Option<&str>| {
+                let joints = [(name.into(), source.map(String::from))].into();
+                shared.bind(&bones, &joints).map(|bound| bound.tracks.len())
+            };
+        } => [
+            shared.bind(&bones, &BTreeMap::new())?.tracks.len() => 1,
+            tracks("hips", None)? => 0,
+            tracks("accessory", Some("hips"))? => 2,
+            tracks("hips", Some("missing")).is_err(),
+            tracks("missing", Some("hips")).is_err(),
+        ];
+
+        scene_export_group_transforms_are_kept_when_no_skin_declares_joint_boundaries {
+            let bytes = motion.encode_nodes(&skeleton)?;
+            let bytes = edit_glb(&bytes, |doc| {
+                use serde_json::json;
+                let group = json!({"name":"editor-group","translation":[3,4,5],"children":[0]});
+                doc["nodes"].as_array_mut().unwrap().push(group);
+                doc["scenes"][0]["nodes"] = json!([1]);
+            })?;
+            let named = NamedMotion::decode(&bytes)?;
+            let bound = named.bind(&["hips".into()], &BTreeMap::new())?;
+            let expected = Motion::decode_for_bones(&bytes, &["hips".into()])?;
+            crate::observe!("bound motion against the reference pose";
+                bound => expected;
+                bound.tracks[0].sample_matrix(15., Transform::default())?[3] => [3., 4., 5., 1.];
+            );
+            let alias = named.bind(
+                &["ankle".into()],
+                &[("ankle".into(), Some("hips".into()))].into(),
+            )?;
+            crate::observe!("aliased motion channel sharing";
+                bound => alias;
+                Arc::ptr_eq(&bound.tracks[0].nodes[0], &alias.tracks[0].nodes[0]);
+            );
+        }
     }
 }
 
 #[cfg(test)]
 mod shared_nodes_tests {
     use super::*;
-    #[test]
-    fn overflowing_duration_is_rejected_before_binding() -> Result<()> {
-        let skeleton = Skeleton::single("root");
-        let mut node = NodeTrack::new(Transform::default());
-        node.scale = Some(Channel {
-            interpolation: Interpolation::Step,
-            times: vec![f32::MAX],
-            values: vec![[1.; 3]],
-        });
-        let source = Motion {
-            duration_frames: 1.,
-            tracks: vec![Track {
-                bone: 0,
-                nodes: vec![node.into()],
-            }],
-        };
-        let bytes = source.encode(&skeleton)?;
-        assert!(NamedMotion::decode(&bytes).is_err());
-        assert!(Motion::decode(&bytes).is_err());
-        Ok(())
-    }
+    use crate::animation::fixture::{clip, keys};
+    crate::scenarios! {
+        setup { let skeleton = Skeleton::single("root"); }
 
-    #[test]
-    fn distinct_rigs_share_validated_curves_and_node_edits_are_independent() -> Result<()> {
-        let skeleton = Skeleton::single("root");
-        let mut node = NodeTrack::new(Transform::default());
-        node.translation = Some(Channel {
-            interpolation: Interpolation::Linear,
-            times: vec![0., 1.],
-            values: vec![[0.; 3], [1.; 3]],
-        });
-        let source = Motion {
-            duration_frames: FRAME_HZ,
-            tracks: vec![Track {
-                bone: 0,
-                nodes: vec![node.into()],
-            }],
-        };
-        let named = NamedMotion::decode(&source.encode(&skeleton)?)?;
-        let first = named.bind(&["root".into()], &BTreeMap::new())?;
-        let mut second = named.bind(&["other".into(), "root".into()], &BTreeMap::new())?;
-        assert_eq!(first.tracks[0].bone, 0);
-        assert_eq!(second.tracks[0].bone, 1);
-        assert!(Arc::ptr_eq(
-            &first.tracks[0].nodes[0],
-            &second.tracks[0].nodes[0]
-        ));
-        Arc::make_mut(&mut second.tracks[0].nodes[0])
-            .translation
-            .as_mut()
-            .unwrap()
-            .values[1] = [2.; 3];
-        assert_eq!(
-            first.tracks[0].nodes[0]
-                .translation
-                .as_ref()
-                .unwrap()
-                .values[1],
-            [1.; 3]
-        );
-        assert_eq!(named.bind(&["root".into()], &BTreeMap::new())?, first);
-        first.validate_bones(1)?;
-        second.validate_bones(2)?;
-        let round_trip: Motion = serde_json::from_value(serde_json::to_value(&first)?)?;
-        assert_eq!(round_trip, first);
-        Ok(())
+        overflowing_duration_is_rejected_before_binding {
+            let scale = keys(Interpolation::Step, [f32::MAX], [[1.; 3]]);
+            let source = clip(
+                1.,
+                [NodeTrack {
+                    scale: Some(scale),
+                    ..Default::default()
+                }],
+            );
+            let bytes = source.encode(&skeleton)?;
+        } => [
+            NamedMotion::decode(&bytes).is_err(),
+            Motion::decode(&bytes).is_err(),
+        ];
+
+        distinct_rigs_share_validated_curves_and_node_edits_are_independent {
+            let movement = keys(Interpolation::Linear, [0., 1.], [[0.; 3], [1.; 3]]);
+            let source = clip(
+                FRAME_HZ,
+                [NodeTrack {
+                    translation: Some(movement),
+                    ..Default::default()
+                }],
+            );
+            let named = NamedMotion::decode(&source.encode(&skeleton)?)?;
+            let first = named.bind(&["root".into()], &BTreeMap::new())?;
+            let mut second = named.bind(&["other".into(), "root".into()], &BTreeMap::new())?;
+            assert_eq!(first.tracks[0].bone, 0);
+            assert_eq!(second.tracks[0].bone, 1);
+            let a = &first.tracks[0].nodes[0];
+            let b = &mut second.tracks[0].nodes[0];
+            assert!(Arc::ptr_eq(a, b));
+            Arc::make_mut(b).translation.as_mut().unwrap().values[1] = [2.; 3];
+            assert_eq!(a.translation.as_ref().unwrap().values[1], [1.; 3]);
+            assert_eq!(named.bind(&["root".into()], &BTreeMap::new())?, first);
+            first.validate_bones(1)?;
+            second.validate_bones(2)?;
+            let round_trip: Motion = serde_json::from_value(serde_json::to_value(&first)?)?;
+        } => [round_trip => first];
     }
 }

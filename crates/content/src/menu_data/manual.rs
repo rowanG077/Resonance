@@ -1,19 +1,20 @@
 use super::*;
+use crate::Required;
 
 pub const MANUAL_CHAPTERS: usize = 9;
 pub const MANUAL_TOPICS: usize = 5;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct TrainingManual {
     pub title: String,
     pub chapters: Vec<ManualChapter>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct ManualChapter {
     pub name: String,
     pub topics: Vec<ManualTopic>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct ManualTopic {
     pub name: String,
     pub learned_flag: u16,
@@ -21,29 +22,22 @@ pub struct ManualTopic {
 }
 impl TrainingManual {
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.chapters.len() == MANUAL_CHAPTERS && !self.title.is_empty(),
-            "incomplete training manual"
-        );
+        (self.chapters.len() == MANUAL_CHAPTERS && !self.title.is_empty())
+            .require("incomplete training manual")?;
         let mut flags = std::collections::BTreeSet::new();
         for chapter in &self.chapters {
-            ensure!(
-                !chapter.name.is_empty() && (1..=MANUAL_TOPICS).contains(&chapter.topics.len()),
-                "invalid manual chapter"
-            );
+            (!chapter.name.is_empty() && (1..=MANUAL_TOPICS).contains(&chapter.topics.len()))
+                .require("invalid manual chapter")?;
             for topic in &chapter.topics {
-                ensure!(
-                    !topic.name.is_empty()
-                        && topic.learned_flag > 0
-                        && flags.insert(topic.learned_flag)
-                        && (1..=32).contains(&topic.paragraphs.len()),
-                    "invalid manual topic"
-                );
+                (!topic.name.is_empty()
+                    && topic.learned_flag > 0
+                    && flags.insert(topic.learned_flag)
+                    && (1..=32).contains(&topic.paragraphs.len()))
+                .require("invalid manual topic")?;
                 for paragraph in &topic.paragraphs {
-                    ensure!(
-                        (1..=4).contains(&paragraph.lines.len()),
-                        "manual paragraph exceeds panel"
-                    );
+                    (1..=4)
+                        .contains(&paragraph.lines.len())
+                        .require("manual paragraph exceeds panel")?;
                     paragraph.validate()?;
                 }
             }

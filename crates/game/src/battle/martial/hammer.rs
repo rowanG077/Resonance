@@ -1,20 +1,16 @@
 //! Roll a separate projectile for each repeated hammer.
 use crate::battle::encounter::resources::Resources;
-use anyhow::Result;
+use crate::prelude::*;
 use resonance_battle::{AttackEvent, HammerProjectile, HammerRing};
-use resonance_content::battle_martial::{
-    Hammer, HammerPattern, HammerShot, Launch, ProjectileFeedback,
-};
-use std::sync::Arc;
+use resonance_content::battle_martial::{Hammer, HammerPattern, HammerShot, ProjectileFeedback};
 
 impl Resources<'_> {
     pub(super) fn hammer_events(
         &mut self,
-        launches: &[Launch],
         hammer: Hammer,
         events: &mut Vec<(u16, AttackEvent)>,
     ) -> Result<()> {
-        let mut row = self.projectiles.member(hammer.member)?.clone();
+        let mut row = self.rules.projectiles.member(hammer.member)?.clone();
         let feedback = Some(ProjectileFeedback {
             effect: hammer.impact_effect,
             sound: hammer.impact_sound,
@@ -45,7 +41,7 @@ impl Resources<'_> {
                 opening_hit,
             } => {
                 row.bindings.spawn_offset = *offset;
-                let opening = self.projectiles.member(*opening_member)?;
+                let opening = self.rules.projectiles.member(*opening_member)?;
                 let opening = self.martial_projectile(opening, opening_hit, None, None)?;
                 (
                     Some(HammerRing {
@@ -74,21 +70,14 @@ impl Resources<'_> {
                 .collect::<Result<_>>()?,
             ring,
         });
+        let mut times = hammer.times.into_iter();
         if let Some(opening) = opening {
-            let [start, rain] = launches else {
-                anyhow::bail!("missing opening or ring launch");
-            };
-            events.extend([
-                (start.at, AttackEvent::projectile(opening)),
-                (rain.at, AttackEvent::HammerProjectile(shots)),
-            ]);
-        } else {
-            events.extend(
-                launches
-                    .iter()
-                    .map(|launch| (launch.at, AttackEvent::HammerProjectile(Arc::clone(&shots)))),
-            );
+            events.push((
+                times.next().context("missing ring opening")?,
+                AttackEvent::projectile(opening),
+            ));
         }
+        events.extend(times.map(|at| (at, AttackEvent::HammerProjectile(Arc::clone(&shots)))));
         Ok(())
     }
 }

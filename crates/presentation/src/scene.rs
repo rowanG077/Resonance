@@ -1,5 +1,4 @@
 use super::{Events, draw_order::DrawOrder, materials::TitleSurface, model_asset::Part};
-use crate::native::MeshMaterial3d;
 use anyhow::Result;
 use bevy::prelude::*;
 use resonance_content::field::{
@@ -10,20 +9,52 @@ use std::sync::Arc;
 
 pub(crate) mod residency;
 
+/// Both observers render real scenes headlessly. Each chooses its own backend,
+/// frame pacing and pipeline synchronization before installing scene systems.
+pub(super) fn capture_app(
+    app: &mut App,
+    root: &std::path::Path,
+    files: &Arc<resonance_content::prepared::Files>,
+    resolution: crate::Resolution,
+    plugins: bevy::app::PluginGroupBuilder,
+    step: std::time::Duration,
+) {
+    crate::loading::install(app, files.library());
+    app.world()
+        .resource::<crate::loading::Resident>()
+        .files
+        .install(files.clone());
+    app.add_plugins(
+        plugins
+            .set(AssetPlugin {
+                file_path: root.to_string_lossy().into_owned(),
+                ..default()
+            })
+            .set(WindowPlugin {
+                primary_window: None,
+                exit_condition: bevy::window::ExitCondition::DontExit,
+                ..default()
+            })
+            .disable::<bevy::winit::WinitPlugin>()
+            .disable::<bevy::gilrs::GilrsPlugin>(),
+    )
+    .add_plugins(bevy::app::ScheduleRunnerPlugin::run_loop(step))
+    .add_plugins(crate::materials::install_surface_material)
+    .init_resource::<SampledImages>()
+    .insert_resource(crate::display::Display(resolution));
+}
+
 #[derive(Component)]
 pub(super) struct AnimatedPart {
     index: usize,
-    binding: super::sparse_animation::Binding,
-    pose_key: Option<(bevy::ecs::change_detection::Tick, Option<u64>)>,
-    poses: Vec<super::sparse_animation::affine::PoseEndpoint>,
+    clip: super::sparse_animation::Clip<(bevy::ecs::change_detection::Tick, Option<u64>)>,
 }
 
 /// Every title scene instance, including static parts sharing the same GLB.
 #[derive(Component)]
 pub(super) struct PartRoot;
 
-/// Keep the title scene for a return to the menu, but take its meshes and
-/// skins out of per-frame rendering and bounds queries during gameplay.
+/// Retain the title scene outside the renderer until the next return to the menu.
 #[derive(Resource)]
 struct SuspendedTitle(residency::Dormant<TitleSurface>);
 
@@ -52,8 +83,6 @@ struct TitlePart {
     resource: u32,
     texture_actor: i32,
     order: u32,
-    materials: Vec<Handle<TitleSurface>>,
-    spawned: bool,
     bound: bool,
 }
 
@@ -111,7 +140,7 @@ impl FieldAssets {
                     .filter(|part| part.resource == 2)
                     .map(scenery),
             );
-        let loads = super::loading::LoadTasks::default();
+        let loader = crate::model_asset::Loader::new(server, default());
         for (order, (resource, texture_actor, part)) in parts.enumerate() {
             let root = commands
                 .spawn((
@@ -120,13 +149,11 @@ impl FieldAssets {
                 ))
                 .id();
             self.parts.push(TitlePart {
-                art: Part::load(part.clone(), server, &loads),
+                art: loader.part(part.clone()),
                 root,
                 resource,
                 texture_actor,
                 order: order as u32 * MODEL_DRAW_SPAN,
-                materials: Vec::new(),
-                spawned: false,
                 bound: false,
             });
         }
@@ -137,18 +164,21 @@ pub(super) fn animate_field(
     events: Option<Res<Events>>,
     field: Res<FieldAssets>,
     prediction: Option<Res<crate::field_view::Prediction>>,
-    mut roots: Query<(Entity, &mut AnimatedPart)>,
+    mut roots: Query<(
+        Entity,
+        &mut AnimatedPart,
+        &mut super::sparse_animation::affine::Locals,
+    )>,
     mut transforms: Query<&mut Transform>,
-    mut affine: ResMut<super::sparse_animation::affine::Locals>,
     mut visibility: Query<&mut Visibility>,
 ) {
     let Some(events) = events else { return };
-    for (root, mut animation) in &mut roots {
+    for (root, mut animation, mut rig) in &mut roots {
         let part = &field.parts[animation.index];
         let spec = &part.art.spec;
         let mut visibility = visibility.get_mut(root).unwrap();
-        let (clip, elapsed, repeat) = if spec.autoplay {
-            (0, events.0.tick() as f32 / ANIMATION_HZ, true)
+        let (clip, elapsed) = if spec.autoplay {
+            (0, events.0.tick() as f32 / ANIMATION_HZ)
         } else {
             let Some(actor) = events.0.world.actor_for_resource(part.resource) else {
                 *visibility = Visibility::Hidden;
@@ -173,13 +203,21 @@ pub(super) fn animate_field(
                 1,
                 spec.clips[clip].duration_seconds * ANIMATION_HZ,
             ) / ANIMATION_HZ;
-            (clip, sampled, false)
+            (clip, sampled)
+        };
+        let duration = spec.clips[clip].duration_seconds;
+        let time_at = |elapsed: f32| {
+            if spec.autoplay && elapsed > duration {
+                let phase = elapsed % duration;
+                if phase == 0. { duration } else { phase }
+            } else {
+                elapsed.min(duration)
+            }
         };
         let future = prediction
             .as_ref()
             .and_then(|p| p.title().map(|(_, e)| (e, p.alpha)))
             .and_then(|(next, alpha)| {
-                let duration = spec.clips[clip].duration_seconds;
                 let elapsed = if spec.autoplay {
                     next.tick() as f32 / ANIMATION_HZ
                 } else {
@@ -200,47 +238,20 @@ pub(super) fn animate_field(
                     }
                     b.sample(next.tick(), 1, duration * ANIMATION_HZ) / ANIMATION_HZ
                 };
-                let time = if repeat && elapsed > duration {
-                    let phase = elapsed % duration;
-                    if phase == 0. { duration } else { phase }
-                } else {
-                    elapsed.min(duration)
-                };
-                Some((time, alpha))
+                Some((time_at(elapsed), alpha))
             });
-        let spec = &spec.clips[clip];
-        let time = if repeat && elapsed > spec.duration_seconds {
-            let phase = elapsed % spec.duration_seconds;
-            if phase == 0. {
-                spec.duration_seconds
-            } else {
-                phase
-            }
-        } else {
-            elapsed.min(spec.duration_seconds)
-        };
+        let time = time_at(elapsed);
         let key = (
             events.last_changed(),
             future.map(|_| prediction.as_ref().unwrap().counts()[0]),
         );
-        if animation.pose_key != Some(key) {
-            let AnimatedPart { binding, poses, .. } = &mut *animation;
-            binding
-                .sample_endpoints(
-                    (&part.art.motions[clip], time),
-                    (
-                        &part.art.motions[clip],
-                        future.map_or(time, |(time, _)| time),
-                    ),
-                    poses,
-                )
-                .expect("validated title animation must evaluate");
-            animation.pose_key = Some(key);
-        }
-        let alpha = future.map_or(0., |(_, alpha)| alpha);
-        for &endpoint in &animation.poses {
-            endpoint.apply(alpha, &mut transforms, &mut affine);
-        }
+        let motion = part.art.motion(clip);
+        let (target, alpha) = future.unwrap_or((time, 0.));
+        animation
+            .clip
+            .sample(key, || [(motion, time), (motion, target)])
+            .expect("validated title animation must evaluate");
+        animation.clip.apply(alpha, &mut rig);
     }
 }
 
@@ -248,8 +259,8 @@ mod sampled;
 #[cfg(test)]
 #[path = "scene/sampled_tests.rs"]
 mod sampled_tests;
+pub(super) use sampled::SampledImages;
 pub(super) use sampled::install as install_sampled_images;
-pub(super) use sampled::{SampledImages, sampled_image};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_field(
@@ -257,7 +268,6 @@ pub(super) fn prepare_field(
     mut commands: Commands,
     mut surfaces: ResMut<Assets<TitleSurface>>,
     mut assets: super::model_asset::ModelAssets,
-    instances: Query<&super::model_asset::Instance>,
     mut exit: crate::diagnostics::Fatal,
 ) {
     if field.ready {
@@ -273,45 +283,32 @@ pub(super) fn prepare_field(
                 ready = false;
                 continue;
             }
-            if !part.spawned {
-                for (material, spec) in part.art.materials.iter().zip(&part.art.spec.materials) {
-                    part.materials.push(surfaces.add(TitleSurface {
-                        multiply: material.sampled[1].clone(),
-                        vertex_color: spec.vertex_color,
-                        alpha_cutoff: spec.alpha_cutoff,
-                        blend: crate::materials::scene_blend(spec, false),
-                        depth_write: spec.depth_write,
-                        ..TitleSurface::textured(material.sampled[0].clone())
-                    }));
-                }
-                super::model_asset::instantiate(&mut commands, part.root, part.art.scene.clone());
-                part.spawned = true;
-            }
-            let Ok(instance) = instances.get(part.root) else {
-                ready = false;
-                continue;
-            };
+            // The title retains its own lighting, tint and culling defaults.
+            let slots = part.art.materials(|_, _, surface| {
+                surfaces.add(TitleSurface {
+                    color: surface.color,
+                    sampling: surface.sampling,
+                    multiply: surface.multiply,
+                    vertex_color: surface.vertex_color,
+                    alpha_cutoff: surface.alpha_cutoff,
+                    blend: surface.blend,
+                    depth_write: surface.depth_write,
+                    ..default()
+                })
+            });
+            let instance = part.art.instantiate(&mut commands, part.root, true);
             if !part.art.spec.clips.is_empty() {
                 commands.entity(part.root).insert(AnimatedPart {
                     index,
-                    binding: instance.binding(part.art.spec.bone_names.len())?,
-                    pose_key: None,
-                    poses: Vec::new(),
+                    clip: instance.clip(),
                 });
             }
-            for (entity, draw) in instance.draws() {
-                let slot = draw.slot.index(part.materials.len())?;
-                commands.entity(entity).insert((
-                    MeshMaterial3d(part.materials[slot].clone()),
-                    DrawOrder(
-                        crate::draw_order::Layer::Scene(
-                            part.order + part.art.spec.materials[slot].draw_order % MODEL_DRAW_SPAN,
-                        ),
-                        0,
-                        0,
-                    ),
-                ));
+            let mut batch = instance.batch(slots);
+            for (slot, material) in batch.slots.iter_mut().zip(&part.art.spec.materials) {
+                let order = part.order + material.draw_order % MODEL_DRAW_SPAN;
+                slot.order = DrawOrder(crate::draw_order::Layer::Scene(order), 0, 0);
             }
+            commands.entity(part.root).insert(batch);
             part.bound = true;
         }
         Ok(ready)
@@ -322,66 +319,82 @@ pub(super) fn prepare_field(
     }
 }
 
+/// Resolve each authored track once per part. Several texture stages and
+/// materials can share a track, and multiple tracks can add to one stage.
+#[derive(Default)]
+pub(super) struct TextureTracks(Vec<(i32, [f32; 2])>);
+
+impl TextureTracks {
+    pub fn sample(
+        &mut self,
+        animations: &[FieldTextureAnimation],
+        actor: i32,
+        world: &resonance_events::GameWorld,
+        future: Option<(&resonance_events::GameWorld, f32)>,
+    ) {
+        self.0.clear();
+        for (index, animation) in animations.iter().enumerate() {
+            if animation.actor.resolve(&world.texture_bindings) != actor {
+                continue;
+            }
+            let Some(current) = world.texture_animation_states.get(index) else {
+                continue;
+            };
+            let texture = animation.texture.resolve(&world.texture_bindings);
+            let next = future.and_then(|(world, alpha)| {
+                Some((world.texture_animation_states.get(index)?, alpha))
+            });
+            self.0
+                .push((texture, current.render_offset(&animation.motion, next)));
+        }
+    }
+
+    pub fn offset(&self, binding: &TextureBinding, mut uv: [f32; 2]) -> [f32; 2] {
+        for &(texture, offset) in &self.0 {
+            if binding.texture as i32 == texture {
+                uv[0] += offset[0];
+                uv[1] += offset[1];
+            }
+        }
+        binding.scaled(uv)
+    }
+}
+
 pub(super) fn update_materials(
     events: Option<Res<Events>>,
     prediction: Option<Res<crate::field_view::Prediction>>,
     field: Res<FieldAssets>,
     mut surfaces: ResMut<Assets<TitleSurface>>,
+    mut tracks: Local<TextureTracks>,
+    batches: Query<&crate::model_asset::Batch>,
 ) {
     let Some(events) = events else { return };
     let world = &events.0.world;
+    let future = prediction
+        .as_ref()
+        .and_then(|p| Some((&p.title()?.1.world, p.alpha)));
     for part in &field.parts {
-        for (handle, spec) in part.materials.iter().zip(&part.art.spec.materials) {
-            let depth_write = spec.depth_write
-                && world
-                    .actor_for_resource(part.resource)
-                    .is_none_or(|actor| actor.depth_write);
-            let [color, multiply] = [&spec.color, &spec.multiply].map(|binding| {
-                field
-                    .texture_animations
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, animation)| {
-                        animation.actor.resolve(&world.texture_bindings) == part.texture_actor
-                            && binding.as_ref().is_some_and(|binding| {
-                                animation.texture.resolve(&world.texture_bindings)
-                                    == binding.texture as i32
-                            })
-                    })
-                    .fold([0.; 2], |mut offset, (index, animation)| {
-                        let Some(current) = world.texture_animation_states.get(index) else {
-                            return offset;
-                        };
-                        let next = prediction.as_ref().and_then(|p| {
-                            Some((
-                                p.title()?.1.world.texture_animation_states.get(index)?,
-                                p.alpha,
-                            ))
-                        });
-                        let uv = current.render_offset(&animation.motion, next);
-                        offset[0] += uv[0];
-                        offset[1] += uv[1];
-                        offset
-                    })
+        tracks.sample(&field.texture_animations, part.texture_actor, world, future);
+        let depth_write = world
+            .actor_for_resource(part.resource)
+            .is_none_or(|actor| actor.depth_write);
+        let Ok(batch) = batches.get(part.root) else {
+            continue;
+        };
+        for (slot, spec) in batch.slots.iter().zip(&part.art.spec.materials) {
+            let Some(mut surface) = surfaces.get_mut(&slot.material) else {
+                continue;
+            };
+            let [a, b] = [&spec.color, &spec.multiply].map(|binding| {
+                binding
+                    .as_ref()
+                    .map_or([0.; 2], |b| tracks.offset(b, [0.; 2]))
             });
-            let [color, multiply] =
-                [(color, &spec.color), (multiply, &spec.multiply)].map(|(offset, binding)| {
-                    binding.as_ref().map_or(offset, |binding| {
-                        [0, 1].map(|axis| {
-                            offset[axis] * binding.scale[axis][0] as f32
-                                / binding.scale[axis][1] as f32
-                        })
-                    })
-                });
-            let uv_offsets = Vec4::new(color[0], color[1], multiply[0], multiply[1]);
-            if surfaces
-                .get(handle)
-                .is_some_and(|s| s.depth_write != depth_write || s.uv_offsets != uv_offsets)
-            {
-                let mut surface = surfaces.get_mut(handle).unwrap();
-                surface.depth_write = depth_write;
-                surface.uv_offsets = uv_offsets;
-            }
+            crate::materials::update_surface!(
+                surface,
+                depth_write: spec.depth_write && depth_write,
+                uv_offsets: Vec4::new(a[0], a[1], b[0], b[1]),
+            );
         }
     }
 }

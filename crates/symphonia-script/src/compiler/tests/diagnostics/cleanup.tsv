@@ -1,0 +1,6 @@
+cleanup cannot suspend	script field; use game; task main() { defer { await game::wait(1ticks); } }
+cleanup cannot spawn	script field; task main() { defer { spawn child(); } } task child() {}
+cleanup cannot return	script field; fn main() { defer { return; } }
+cleanup cannot exit	script field; fn main() { for i in 0..2 { defer { break; } } }
+cleanup cannot exit	script field; fn main() { while true { defer { continue; } break; } }
+unknown value	script field; use game; fn main() { defer { game::record(later); } let later = 3; }

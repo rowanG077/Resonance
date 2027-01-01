@@ -10,14 +10,14 @@ pub struct SavedStrategyPreset {
     pub members: BTreeMap<CharacterKey, [u8; 3]>,
 }
 
-impl Party {
+impl PartyData {
     /// Only player names need the font's fallback for unavailable glyphs.
     pub fn preset_name<'a>(
         &'a self,
-        data: &'a resonance_content::menu_data::MenuData,
+        data: &'a MenuData,
         index: usize,
-        font: Option<&resonance_content::font::BitmapFont>,
-    ) -> anyhow::Result<std::borrow::Cow<'a, str>> {
+        font: Option<&BitmapFont>,
+    ) -> anyhow::Result<Cow<'a, str>> {
         use anyhow::Context;
         if let Some(name) = self
             .strategy_presets
@@ -25,10 +25,7 @@ impl Party {
             .and_then(|presets| presets.get(index))
             .and_then(|preset| preset.name.as_deref())
         {
-            return Ok(match font {
-                Some(font) => font.player_text(name),
-                None => name.into(),
-            });
+            return Ok(player_name(name, font));
         }
         let names = data
             .strategy_text()?
@@ -78,7 +75,7 @@ impl Party {
         let owner = self
             .members
             .get(member)
-            .filter(|member| definition.characters.contains(&member.character))
+            .filter(|member| definition.contains(&member.character))
             .ok_or("strategy is unavailable for this character")?;
         let mut orders = if let Some(index) = preset {
             if index >= data.presets.len() {

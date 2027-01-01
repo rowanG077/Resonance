@@ -2,35 +2,51 @@
 //! remain explicit; the model's animation bindings still map requests to GLBs.
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 
-const ROLES: &[(u16, &str)] = &[
-    (0, "idle"),
-    (1, "walk"),
-    (2, "guard"),
-    (3, "hurt"),
-    (4, "guard-and-alternate-hurt"),
-    (5, "rising"),
-    (6, "falling"),
-    (7, "defeated"),
-    (8, "knocked-down"),
-    (9, "revival"),
-    (10, "get-up"),
-    (11, "chant"),
-    (12, "cast"),
-    (13, "cast-opening"),
-    (14, "jump"),
-    (15, "airborne"),
-    (16, "landing"),
-    (17, "breakfall"),
-    (18, "stop"),
-    (19, "run"),
-    (20, "item"),
-    (21, "stunned"),
-    (24, "entry"),
-    (26, "weak-idle"),
-    (27, "taunt"),
-    (28, "backstep"),
-    (29, "acquisition"),
-];
+// Slots appear both in editable clip labels and in native movement or reaction
+// requests. Define each role once so playback cannot diverge from its label.
+macro_rules! motion_roles {
+    ($($role:ident = $slot:literal => $label:literal),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum MotionRole { $($role = $slot),+ }
+
+        impl MotionRole {
+            pub const fn id(self) -> u16 { self as u16 }
+        }
+
+        const ROLES: &[(u16, &str)] = &[$(($slot, $label)),+];
+    };
+}
+
+motion_roles! {
+    Idle = 0 => "idle",
+    Walk = 1 => "walk",
+    Guard = 2 => "guard",
+    Hurt = 3 => "hurt",
+    AlternateHurt = 4 => "guard-and-alternate-hurt",
+    Rising = 5 => "rising",
+    Falling = 6 => "falling",
+    Defeated = 7 => "defeated",
+    Down = 8 => "knocked-down",
+    Revival = 9 => "revival",
+    GetUp = 10 => "get-up",
+    Chant = 11 => "chant",
+    Cast = 12 => "cast",
+    CastOpening = 13 => "cast-opening",
+    Jump = 14 => "jump",
+    Fall = 15 => "airborne",
+    Landing = 16 => "landing",
+    Breakfall = 17 => "breakfall",
+    Stop = 18 => "stop",
+    Run = 19 => "run",
+    Item = 20 => "item",
+    Stunned = 21 => "stunned",
+    EnemyVictory = 23 => "slot-23",
+    Entry = 24 => "entry",
+    WeakIdle = 26 => "weak-idle",
+    Taunt = 27 => "taunt",
+    Backstep = 28 => "backstep",
+    Acquisition = 29 => "acquisition",
+}
 
 pub fn name(slot: u16) -> String {
     ROLES
@@ -139,17 +155,22 @@ pub mod pairs {
     use super::*;
     pub(crate) type Wire = Vec<[String; 2]>;
 
-    pub fn serialize<S: Serializer>(slots: &[(u16, u16)], s: S) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer, C: Copy + Into<u16>>(
+        slots: &[(u16, C)],
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
         slots
             .iter()
-            .map(|&(a, b)| [Selector(a), Selector(b)])
+            .map(|&(a, b)| [Selector(a), Selector(b.into())])
             .collect::<Vec<_>>()
             .serialize(s)
     }
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(u16, u16)>, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>, C: From<u16>>(
+        d: D,
+    ) -> Result<Vec<(u16, C)>, D::Error> {
         Ok(Vec::<[Selector; 2]>::deserialize(d)?
             .into_iter()
-            .map(|[a, b]| (a.0, b.0))
+            .map(|[a, b]| (a.0, b.0.into()))
             .collect())
     }
 }

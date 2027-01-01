@@ -52,7 +52,8 @@ impl GameWorld {
     pub(crate) fn step_enemy_sources(&mut self) {
         // Creation order matches other actor controllers. New enemies start updating
         // on the following tick, without borrowing or cloning the whole actor pool.
-        for id in self.actor_order.clone() {
+        for slot in 0..self.actor_order.len() {
+            let id = self.actor_order[slot];
             let Some(source) = self.actors.get(&id).and_then(|a| a.enemy_source.as_ref()) else {
                 continue;
             };

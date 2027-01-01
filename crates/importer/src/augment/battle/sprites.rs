@@ -1,11 +1,10 @@
 //! Isolated Steam pages with missing RGB or coverage. These are native
 //! emitter indices paired with Steam template names. Page order differs
 //! across imports, so resolve each destination through its actual binding.
-use super::{Definition, NativeBank, ParticleTexture, read_json};
-use crate::{dol, native_archive, output, world_texture};
-use anyhow::{Context, Result, ensure};
+use super::{Definition, NativeBank, ParticleTexture};
+use crate::prelude::*;
+use crate::{native_archive, world_texture};
 use resonance_content::battle_effect::document::{COMMON, TECHNIQUES};
-use std::path::Path;
 use symphonia_constants::{BattleSequenceId, MonsterId};
 
 #[derive(Clone, Copy)]
@@ -32,7 +31,7 @@ pub(super) const ENEMIES: &[(MonsterId, Sprite)] = &[
     (MonsterId::Spearman, Sprite(4, "alpha-shell")),
 ];
 
-pub(super) fn resident(assets: &Path, output: &Path, usual: &[u8]) -> Result<usize> {
+pub(super) fn resident(assets: output::Inputs<'_>, output: &Path, usual: &[u8]) -> Result<usize> {
     let member = |index| {
         native_archive::member(usual, index, dol::u32(usual, 0)? as usize)?
             .context("missing resident effect member")
@@ -42,7 +41,7 @@ pub(super) fn resident(assets: &Path, output: &Path, usual: &[u8]) -> Result<usi
         (COMMON, 2, Sprite(4, "additive-billboard-quad-2")),
         (TECHNIQUES, 3, Sprite(137, "additive-billboard-quad-19")),
     ] {
-        let mut effects = read_json(assets, path)?;
+        let mut effects = assets.load(path)?;
         if sprite.restore(output, path, &mut effects, member(bank)?, tpl)? {
             super::write_effects(assets, output, path, &effects)?;
         }
@@ -61,7 +60,7 @@ impl Sprite {
         tpl: &[u8],
     ) -> Result<bool> {
         let Self(actor, name) = self;
-        let native = NativeBank::read(source)?;
+        let native = NativeBank::disc(source)?;
         let disc = native.simple_particle(actor)?;
         let state = &disc.template()?.state;
         let index = bank
@@ -69,15 +68,15 @@ impl Sprite {
             .iter()
             .position(|key| key == name)
             .with_context(|| format!("missing particle {name}"))?;
-        let declaration = &mut bank.templates[index];
+        let declaration = &mut bank.actors[index];
         let ParticleTexture::Atlas {
             slot, palette_set, ..
         } = declaration.particle_visual()?.texture
         else {
-            anyhow::bail!("missing atlas for {name}")
+            bail!("missing atlas for {name}")
         };
         let target = &mut declaration.template_mut()?.state;
-        let textures = &mut bank.artwork.as_mut().context("missing artwork")?.textures;
+        let textures = &mut bank.art.as_mut().context("missing artwork")?.textures;
         let atlas = textures
             .get(&slot)
             .and_then(|layers| layers.first())
@@ -100,22 +99,18 @@ impl Sprite {
         // independently from the second. Steam stores those in one image.
         let step = usize::from(native.actor(actor)?[6]);
         let layer = |index| -> Result<_> {
-            let capacity = world_texture::tpl_palette_capacity(tpl, index)?;
+            let texture = world_texture::Texture::read(tpl, index)?;
+            let capacity = texture.capacity();
             let stride = if step == 0 { capacity } else { step };
             let offset = stride * usize::from(state.palettes[index]);
-            let tail =
-                step != 0 && offset + capacity > world_texture::tpl_palette_entries(tpl, index)?;
-            Ok(world_texture::tpl_pixels(tpl, index, offset, tail, false)?.remove(0))
+            let tail = step != 0 && offset + capacity > texture.entries()?;
+            Ok(texture.pixels(offset, tail, false)?.remove(0))
         };
         let rgb = layer(0)?;
-        let alpha = layer(1)?;
-        ensure!(
-            rgb.width == alpha.width
-                && rgb.height == alpha.height
-                && left + cols <= rgb.width
+        native!(alpha = layer(1)? =>
+            rgb.width == alpha.width && rgb.height == alpha.height && left + cols <= rgb.width
                 && top + rows <= rgb.height,
-            "sprite {name} exceeds atlas"
-        );
+            "sprite {name} exceeds atlas");
         let mut pixels = Vec::new();
         for row in top..top + rows {
             for col in left..left + cols {
@@ -124,8 +119,8 @@ impl Sprite {
                 pixels.push(alpha.rgba[at + 3]);
             }
         }
-        let bytes = resonance_asset_writer::ktx2::encode_rgba8(cols, rows, &pixels)?;
-        output::write(&output.join(destination), &bytes)?;
+        let bytes = resonance_formats::ktx2::encode_rgba8(cols, rows, &pixels)?;
+        output.save_bytes(destination, &bytes)?;
         if image.size == [cols, rows] {
             return Ok(false);
         }

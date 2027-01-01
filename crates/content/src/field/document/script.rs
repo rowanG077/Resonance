@@ -1,35 +1,16 @@
 //! Named field resources use the same prepared clips, camera tracks and image
 //! banks as native scenes. Handles belong to a single captured catalogue.
 use super::*;
-use crate::{
-    library::{Library, Snapshot},
-    preparation::ASSET_LIMIT,
-    resources::{Key, Resource},
-};
+use crate::resources::Key;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse, strict)]
 pub struct Animation {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bindings: Vec<AnimationBinding>,
     /// Scenery tracks always use the idle slot on the selected scene section.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub scenery: BTreeMap<ScenerySection, SceneryMotion>,
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum ScenerySection {
     Main = ActorSelector::MainScenery.raw(),
@@ -38,7 +19,7 @@ pub enum ScenerySection {
     Fourth = ActorSelector::FourthScenery.raw(),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct SceneryMotion {
     #[asset_schema(as = "crate::media::links::Motion")]
     pub motion: String,
@@ -47,9 +28,7 @@ pub struct SceneryMotion {
 }
 
 impl Resource for Animation {
-    const FAMILY: &'static str = "animation";
-    const ROOT: &'static str = "animations";
-    const ENTRY: &'static str = "animation.jsonc";
+    resource_paths!("animation", "animations");
 
     fn validate(&self) -> Result<()> {
         for motion in self
@@ -64,16 +43,13 @@ impl Resource for Animation {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Camera {
     #[asset_schema(as = "crate::media::links::CameraFile")]
     pub motion: String,
 }
 impl Resource for Camera {
-    const FAMILY: &'static str = "camera";
-    const ROOT: &'static str = "cameras";
-    const ENTRY: &'static str = "camera.jsonc";
+    resource_paths!("camera", "cameras");
 
     fn validate(&self) -> Result<()> {
         validate_path(&self.motion)
@@ -82,17 +58,15 @@ impl Resource for Camera {
 
 pub type Overlay = crate::effect::OverlayArt;
 impl Resource for Overlay {
-    const FAMILY: &'static str = "overlay";
-    const ROOT: &'static str = "overlays";
-    const ENTRY: &'static str = "overlay.jsonc";
+    resource_paths!("overlay", "overlays");
 
     fn validate(&self) -> Result<()> {
         Overlay::validate(self)?;
-        ensure!(
-            self.textures.iter().flatten().all(|t| t.size.is_some()),
-            "overlay needs authored image coordinates"
-        );
-        Ok(())
+        self.textures
+            .iter()
+            .flatten()
+            .all(|t| t.size.is_some())
+            .require("overlay needs authored image coordinates")
     }
 }
 
@@ -113,7 +87,7 @@ impl SceneResource for Overlay {
 
 pub fn handle<T: SceneResource>(library: &Library, key: &Key<T>) -> Result<u32> {
     let index = u32::try_from(library.catalogue()?.resolve(key)?)?;
-    ensure!(index < 1 << 28, "field resource catalogue is too large");
+    (index < 1 << 28).require("field resource catalogue is too large")?;
     Ok(T::BASE | index)
 }
 
@@ -121,21 +95,14 @@ pub fn capture_model(
     snapshot: &mut Snapshot,
     assets: &mut FieldAssets,
     model: &ModelKey,
-    cancelled: &impl Fn() -> bool,
 ) -> Result<()> {
-    let handle = u32::try_from(snapshot.catalogue::<Model>()?.resolve(model)?)?;
-    if !assets.actors.iter().any(|actor| actor.resource == handle) {
-        let actors = Actors::capture_resource(
-            snapshot,
-            assets,
-            &ResourceSelection::Model {
-                model: model.clone(),
-                binding: None,
-            },
-            cancelled,
-        )?;
-        assets.actors.extend(actors);
-    }
+    assets.capture_resource(
+        snapshot,
+        &ResourceSelection::Model {
+            model: model.clone(),
+            binding: None,
+        },
+    )?;
     Ok(())
 }
 
@@ -145,21 +112,20 @@ pub fn capture<'a>(
     snapshot: &mut Snapshot,
     field: &mut FieldAssets,
     references: impl IntoIterator<Item = &'a symphonia_script::authored::AssetReference>,
-    cancelled: &impl Fn() -> bool,
 ) -> Result<()> {
     let library = snapshot.library().clone();
     let mut seen = BTreeSet::new();
-    let mut motions = Motions::new();
+    let mut animations = BTreeSet::new();
     let actor_count = field.actors.len();
     for asset in references {
         if !seen.insert((&asset.family, &asset.key)) {
             continue;
         }
-        ensure!(!cancelled(), "field resource preparation cancelled");
+        snapshot.check()?;
         let path = &asset.key;
         match asset.family.as_str() {
             Model::FAMILY => {
-                capture_model(snapshot, field, &ModelKey::new(path)?, cancelled)?;
+                capture_model(snapshot, field, &ModelKey::new(path)?)?;
             }
             crate::characters::Entry::FAMILY => {
                 // A script can spawn the base model before recruitment and
@@ -173,14 +139,14 @@ pub fn capture<'a>(
                     std::iter::once(&initial.costume).chain(&entry.title_carry_reset_costume)
                 {
                     if let Some(model) = costume.field_model(&library)? {
-                        capture_model(snapshot, field, &model, cancelled)?;
+                        capture_model(snapshot, field, &model)?;
                     }
                 }
             }
             crate::costumes::Entry::FAMILY => {
                 let key = crate::costumes::Key::new(path)?;
                 if let Some(model) = key.field_model(&library)? {
-                    capture_model(snapshot, field, &model, cancelled)?;
+                    capture_model(snapshot, field, &model)?;
                 }
             }
             Animation::FAMILY => {
@@ -188,7 +154,7 @@ pub fn capture<'a>(
                 let id = handle(&library, &key)?;
                 let bank = snapshot.capture_resource(&key)?;
                 for model in bank.bindings.iter().flat_map(|binding| &binding.actors) {
-                    capture_model(snapshot, field, model, cancelled)?;
+                    capture_model(snapshot, field, model)?;
                 }
                 for (section, binding) in bank.scenery {
                     let Some(part) = field
@@ -202,26 +168,17 @@ pub fn capture<'a>(
                         motion: binding.motion,
                         joints: binding.joints,
                         resource_slot: symphonia_constants::AnimationSlot::Idle.raw(),
-                        duration_seconds: 0.,
                         animation_resource: Some(id),
-                        pose_chains: Vec::new(),
+                        ..Default::default()
                     });
                 }
-                let mut read = snapshot.reader(cancelled);
                 Actors::bind_animations(
-                    BTreeSet::new(),
-                    BTreeMap::from([(id, bank.bindings)]),
+                    &BTreeSet::new(),
+                    &BTreeMap::from([(id, bank.bindings)]),
                     &mut field.actors,
-                    &library,
-                    &mut read,
+                    snapshot,
                 )?;
-                prepare_clips(
-                    field.all_parts_mut(),
-                    &mut read,
-                    Some(id),
-                    None,
-                    &mut motions,
-                )?;
+                animations.insert(id);
             }
             Camera::FAMILY => {
                 let key = Key::<Camera>::new(path)?;
@@ -230,10 +187,11 @@ pub fn capture<'a>(
                 let track = crate::camera_motion::CameraMotion::decode(
                     &snapshot.read(&camera.motion, ASSET_LIMIT)?,
                 )?;
-                ensure!(
-                    field.camera_tracks.insert(id, track).is_none(),
-                    "duplicate camera handle for {key}"
-                );
+                field
+                    .camera_tracks
+                    .insert(id, track)
+                    .is_none()
+                    .require_with(|| format!("duplicate camera handle for {key}"))?;
             }
             Overlay::FAMILY => {
                 let key = Key::<Overlay>::new(path)?;
@@ -242,10 +200,11 @@ pub fn capture<'a>(
                 for image in overlay.textures.iter().flatten().flat_map(|t| &t.images) {
                     snapshot.read(image, ASSET_LIMIT)?;
                 }
-                ensure!(
-                    field.overlays.insert(id as i32, key.entry_path()).is_none(),
-                    "duplicate overlay handle for {key}"
-                );
+                field
+                    .overlays
+                    .insert(id as i32, key.entry_path())
+                    .is_none()
+                    .require_with(|| format!("duplicate overlay handle for {key}"))?;
             }
             crate::effect::Particle::FAMILY => {
                 let key = Key::<crate::effect::Particle>::new(path)?;
@@ -254,6 +213,16 @@ pub fn capture<'a>(
             }
             _ => {}
         }
+    }
+    // Resolve every target before binding. Script animations can share GLBs
+    // and aliases, so one pass through the final actors suffices for all of them.
+    if !animations.is_empty() {
+        prepare_clips(
+            field.all_parts_mut(),
+            snapshot,
+            |id| id.is_some_and(|id| animations.contains(&id)),
+            None,
+        )?;
     }
     if actor_count != field.actors.len() {
         field

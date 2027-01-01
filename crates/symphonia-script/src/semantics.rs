@@ -12,53 +12,6 @@ pub enum OperatorForm {
     CompoundAssignment,
 }
 
-/// Scalar result before any reference write or postfix restoration.
-#[must_use]
-pub fn calculator_unary_value(op: u8, value: i32) -> Option<i32> {
-    Some(match op {
-        1 | 3 => value.wrapping_add(1),
-        2 | 4 => value.wrapping_sub(1),
-        5 => value.wrapping_neg(),
-        6 => value,
-        7 => !value,
-        8 => i32::from(value == 0),
-        _ => return None,
-    })
-}
-
-/// Value computation shared by the original VM and constant source encodings.
-/// Reference writes for assignment operations are performed by the VM caller.
-#[must_use]
-pub fn calculator_binary_value(op: u8, left: i32, right: i32) -> Option<i32> {
-    let divide = |a: i32, b: i32| a.checked_div(b).unwrap_or(if a < 0 { -1 } else { 0 });
-    Some(match op {
-        0x10 => right,
-        0x11 | 0x31 => left.wrapping_add(right),
-        0x12 | 0x32 => left.wrapping_sub(right),
-        0x13 | 0x33 => left.wrapping_mul(right),
-        0x14 | 0x34 => divide(left, right),
-        0x15 | 0x35 => left.wrapping_sub(divide(left, right).wrapping_mul(right)),
-        0x16 | 0x36 => left & right,
-        0x17 | 0x37 => left | right,
-        0x18 | 0x38 => left ^ right,
-        // PowerPC variable shifts use six count bits. Counts >=32 shift out
-        // the full word; Rust's wrapping shifts would mask these to five bits.
-        0x19 | 0x39 => left.checked_shl((right as u32) & 63).unwrap_or(0),
-        0x1a | 0x3a => left
-            .checked_shr((right as u32) & 63)
-            .unwrap_or(if left < 0 { -1 } else { 0 }),
-        0x20 => i32::from(left == right),
-        0x21 => i32::from(left != right),
-        0x22 => i32::from(left <= right),
-        0x23 => i32::from(left >= right),
-        0x24 => i32::from(left > right),
-        0x25 => i32::from(left < right),
-        0x26 => i32::from(left != 0 && right != 0),
-        0x27 => i32::from(left != 0 || right != 0),
-        _ => return None,
-    })
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CalculatorSpec {
     pub opcode: u8,
@@ -69,53 +22,156 @@ pub struct CalculatorSpec {
     pub writes_reference: bool,
 }
 
-type CalculatorEncoding = (&'static str, &'static str, OperatorForm, u8);
-// One source/wire definition: mnemonic, displayed symbol, form, infix precedence.
-// The sparse index keeps runtime VM lookups constant-time.
-const CALCULATORS: [Option<CalculatorEncoding>; 0x3b] = {
-    use OperatorForm::*;
-    let mut table = [None; 0x3b];
-    table[0x00] = Some(("expression_end", "drop", Drop, 0));
-    table[0x01] = Some(("post_increment", "post++", Postfix, 0));
-    table[0x02] = Some(("post_decrement", "post--", Postfix, 0));
-    table[0x03] = Some(("pre_increment", "pre++", Prefix, 0));
-    table[0x04] = Some(("pre_decrement", "pre--", Prefix, 0));
-    table[0x05] = Some(("negate", "-", Prefix, 0));
-    table[0x06] = Some(("positive", "+", Noop, 0));
-    table[0x07] = Some(("bitwise_not", "~", Prefix, 0));
-    table[0x08] = Some(("logical_not", "!", Prefix, 0));
-    table[0x0f] = Some(("indexed_reference", "[]", Index, 0));
-    table[0x10] = Some(("assign", "=", Assignment, 1));
-    table[0x11] = Some(("add_assign", "+=", CompoundAssignment, 1));
-    table[0x12] = Some(("subtract_assign", "-=", CompoundAssignment, 1));
-    table[0x13] = Some(("multiply_assign", "*=", CompoundAssignment, 1));
-    table[0x14] = Some(("divide_assign", "/=", CompoundAssignment, 1));
-    table[0x15] = Some(("remainder_assign", "%=", CompoundAssignment, 1));
-    table[0x16] = Some(("and_assign", "&=", CompoundAssignment, 1));
-    table[0x17] = Some(("or_assign", "|=", CompoundAssignment, 1));
-    table[0x18] = Some(("xor_assign", "^=", CompoundAssignment, 1));
-    table[0x19] = Some(("shift_left_assign", "<<=", CompoundAssignment, 1));
-    table[0x1a] = Some(("shift_right_assign", ">>=", CompoundAssignment, 1));
-    table[0x20] = Some(("equal", "==", Binary, 7));
-    table[0x21] = Some(("not_equal", "!=", Binary, 7));
-    table[0x22] = Some(("less_equal", "<=", Binary, 8));
-    table[0x23] = Some(("greater_equal", ">=", Binary, 8));
-    table[0x24] = Some(("greater", ">", Binary, 8));
-    table[0x25] = Some(("less", "<", Binary, 8));
-    table[0x26] = Some(("logical_and", "&&", Binary, 3));
-    table[0x27] = Some(("logical_or", "||", Binary, 2));
-    table[0x31] = Some(("add", "+", Binary, 10));
-    table[0x32] = Some(("subtract", "-", Binary, 10));
-    table[0x33] = Some(("multiply", "*", Binary, 11));
-    table[0x34] = Some(("divide", "/", Binary, 11));
-    table[0x35] = Some(("remainder", "%", Binary, 11));
-    table[0x36] = Some(("bitwise_and", "&", Binary, 6));
-    table[0x37] = Some(("bitwise_or", "|", Binary, 4));
-    table[0x38] = Some(("bitwise_xor", "^", Binary, 5));
-    table[0x39] = Some(("shift_left", "<<", Binary, 9));
-    table[0x3a] = Some(("shift_right", ">>", Binary, 9));
-    table
-};
+impl CalculatorSpec {
+    /// Fold only read-only scalar expressions. Never infer a constant from
+    /// a reference write, a memory read, or an unknown operand.
+    pub fn fold(self, left: Option<i32>, right: Option<i32>) -> Option<i32> {
+        match self.form {
+            OperatorForm::Prefix | OperatorForm::Noop if !self.writes_reference => {
+                calculator_unary_value(self.opcode, left?)
+            }
+            OperatorForm::Binary => calculator_binary_value(self.opcode, left?, right?),
+            _ => None,
+        }
+    }
+
+    pub fn infix(symbol: &str) -> Option<(u8, Self)> {
+        let (prec, op) = calculator_infix(symbol)?;
+        Some((prec, calculator(op)?))
+    }
+
+    const fn new(opcode: u8, symbol: &'static str, form: OperatorForm) -> Self {
+        use OperatorForm::*;
+        let inputs = match form {
+            Drop | Postfix | Prefix | Noop => 1,
+            Index | Assignment | Binary | CompoundAssignment => 2,
+        };
+        let stack_delta = if inputs == 2 || matches!(form, Drop) {
+            -1
+        } else {
+            0
+        };
+        let writes_reference =
+            matches!(form, Postfix | Assignment | CompoundAssignment) || matches!(opcode, 3 | 4);
+        Self {
+            opcode,
+            symbol,
+            form,
+            inputs,
+            stack_delta,
+            writes_reference,
+        }
+    }
+}
+
+// One source/wire definition: stack effects, mnemonic, spelling, precedence
+// and scalar arithmetic. Each compound assignment aliases its binary opcode.
+macro_rules! calculator_ops {
+    (unary($x:ident) {
+        $($u:literal $unary:ident $symbol:literal $form:ident $(($prefix:literal))? => $change:expr;)*
+     }
+     binary($a:ident, $b:ident) {
+        $($op:literal $name:ident $sign:literal $prec:literal
+            $(, $set:literal $assignment:ident)? => $value:expr;)*
+     }) => {
+        /// Scalar result before any reference write or postfix restoration.
+        #[must_use]
+        pub fn calculator_unary_value(op: u8, $x: i32) -> Option<i32> {
+            match op { $($u => Some($change),)* _ => None }
+        }
+        /// Value computation shared by the original VM and constant source encodings.
+        /// Reference writes for assignment operations are performed by the VM caller.
+        #[must_use]
+        pub fn calculator_binary_value(op: u8, $a: i32, $b: i32) -> Option<i32> {
+            match op { 0x10 => Some($b), $($op $(| $set)? => Some($value),)* _ => None }
+        }
+        impl CalculatorSpec {
+            /// Both positions use the same source token for increment/decrement.
+            pub fn spelling(self) -> &'static str {
+                match self.opcode { $($u => $symbol,)* _ => self.symbol }
+            }
+
+            pub fn unary(symbol: &str, postfix: bool) -> Option<Self> {
+                match symbol {
+                    $($symbol if (OperatorForm::$form == OperatorForm::Postfix) == postfix =>
+                        calculator($u),)*
+                    _ => None,
+                }
+            }
+        }
+
+        /// Precedence and native opcode for one infix source operator.
+        #[must_use]
+        pub fn calculator_infix(symbol: &str) -> Option<(u8, u8)> {
+            match symbol {
+                "=" => Some((1, 0x10)),
+                $($sign => Some(($prec, $op)),
+                  $(concat!($sign, "=") => Some((1, $set)),)?
+                )*
+                _ => None,
+            }
+        }
+
+        // The sparse index keeps runtime VM lookups constant-time.
+        const CALCULATORS: [Option<(&str, CalculatorSpec)>; 0x3b] = {
+            use OperatorForm::*;
+            let mut table = [None; 0x3b];
+            table[0] = Some(("expression_end", CalculatorSpec::new(0, "drop", Drop)));
+            table[15] = Some(("indexed_reference", CalculatorSpec::new(15, "[]", Index)));
+            table[16] = Some(("assign", CalculatorSpec::new(16, "=", Assignment)));
+            $(
+                let spelling = concat!($($prefix,)? $symbol);
+                table[$u] = Some((stringify!($unary), CalculatorSpec::new($u, spelling, $form)));
+            )*
+            $(
+                table[$op] = Some((stringify!($name), CalculatorSpec::new($op, $sign, Binary)));
+                $(table[$set] = Some((stringify!($assignment),
+                    CalculatorSpec::new($set, concat!($sign, "="), CompoundAssignment)));)?
+            )*
+            table
+        };
+    }
+}
+
+fn divide(a: i32, b: i32) -> i32 {
+    a.checked_div(b).unwrap_or(if a < 0 { -1 } else { 0 })
+}
+
+calculator_ops! {
+    unary(x) {
+        0x01 post_increment "++" Postfix("post") => x.wrapping_add(1);
+        0x02 post_decrement "--" Postfix("post") => x.wrapping_sub(1);
+        0x03 pre_increment "++" Prefix("pre") => x.wrapping_add(1);
+        0x04 pre_decrement "--" Prefix("pre") => x.wrapping_sub(1);
+        0x05 negate "-" Prefix => x.wrapping_neg();
+        0x06 positive "+" Noop => x;
+        0x07 bitwise_not "~" Prefix => !x;
+        0x08 logical_not "!" Prefix => i32::from(x == 0);
+    }
+    binary(a,b) {
+        0x20 equal "==" 7 => i32::from(a == b);
+        0x21 not_equal "!=" 7 => i32::from(a != b);
+        0x22 less_equal "<=" 8 => i32::from(a <= b);
+        0x23 greater_equal ">=" 8 => i32::from(a >= b);
+        0x24 greater ">" 8 => i32::from(a > b);
+        0x25 less "<" 8 => i32::from(a < b);
+        0x26 logical_and "&&" 3 => i32::from(a != 0 && b != 0);
+        0x27 logical_or "||" 2 => i32::from(a != 0 || b != 0);
+        0x31 add "+" 10, 0x11 add_assign => a.wrapping_add(b);
+        0x32 subtract "-" 10, 0x12 subtract_assign => a.wrapping_sub(b);
+        0x33 multiply "*" 11, 0x13 multiply_assign => a.wrapping_mul(b);
+        0x34 divide "/" 11, 0x14 divide_assign => divide(a, b);
+        0x35 remainder "%" 11, 0x15 remainder_assign => a.wrapping_sub(divide(a,b).wrapping_mul(b));
+        0x36 bitwise_and "&" 6, 0x16 and_assign => a & b;
+        0x37 bitwise_or "|" 4, 0x17 or_assign => a | b;
+        0x38 bitwise_xor "^" 5, 0x18 xor_assign => a ^ b;
+        // PowerPC variable shifts use six count bits. Counts >=32 shift out
+        // the full word; Rust's wrapping shifts would mask these to five bits.
+        0x39 shift_left "<<" 9, 0x19 shift_left_assign => a.checked_shl((b as u32) & 63).unwrap_or(0);
+        0x3a shift_right ">>" 9, 0x1a shift_right_assign =>
+            a.checked_shr((b as u32) & 63).unwrap_or(if a < 0 { -1 } else { 0 });
+    }
+}
 
 /// Decode the stack effects and argument layout of a calculator opcode.
 #[must_use]
@@ -123,62 +179,36 @@ pub const fn calculator(opcode: u8) -> Option<CalculatorSpec> {
     if opcode as usize >= CALCULATORS.len() {
         return None;
     }
-    let Some((_, symbol, form, _)) = CALCULATORS[opcode as usize] else {
-        return None;
-    };
-    let inputs = if matches!(
-        form,
-        OperatorForm::Index
-            | OperatorForm::Assignment
-            | OperatorForm::Binary
-            | OperatorForm::CompoundAssignment
-    ) {
-        2
-    } else {
-        1
-    };
-    Some(CalculatorSpec {
-        opcode,
-        symbol,
-        form,
-        inputs,
-        stack_delta: if inputs == 2 || matches!(form, OperatorForm::Drop) {
-            -1
-        } else {
-            0
-        },
-        writes_reference: matches!(
-            form,
-            OperatorForm::Postfix | OperatorForm::Assignment | OperatorForm::CompoundAssignment
-        ) || matches!(opcode, 3 | 4),
-    })
+    match CALCULATORS[opcode as usize] {
+        Some((_, spec)) => Some(spec),
+        None => None,
+    }
 }
 
 /// Resolve the stable source mnemonic for a recovered calculator operation.
 #[must_use]
 pub fn calculator_by_name(name: &str) -> Option<CalculatorSpec> {
-    let opcode = CALCULATORS
+    CALCULATORS
         .iter()
-        .position(|entry| entry.as_ref().is_some_and(|entry| entry.0 == name))?;
-    calculator(opcode as u8)
+        .flatten()
+        .find(|row| row.0 == name)
+        .map(|row| row.1)
 }
 
 /// Inverse of [`calculator_by_name`], from the same source/wire definition.
 #[must_use]
 pub fn calculator_name(opcode: u8) -> Option<&'static str> {
-    CALCULATORS
-        .get(opcode as usize)?
-        .as_ref()
-        .map(|entry| entry.0)
+    Some(CALCULATORS.get(opcode as usize)?.as_ref()?.0)
 }
 
-/// Precedence and native opcode for one infix source operator.
-#[must_use]
-pub fn calculator_infix(symbol: &str) -> Option<(u8, u8)> {
-    CALCULATORS.iter().enumerate().find_map(|(opcode, entry)| {
-        let (_, spelling, _, precedence) = entry.as_ref()?;
-        (*precedence != 0 && *spelling == symbol).then_some((*precedence, opcode as u8))
-    })
+/// One original VM word. An unknown type is distinct from an audited i32.
+#[derive(Debug, Clone, Copy)]
+pub struct NativeOperand {
+    pub name: &'static str,
+    pub ty: Option<&'static str>,
+    pub actor: bool,
+    /// The content schema disambiguates inline paths on multi-family slots.
+    pub families: &'static [&'static str],
 }
 
 /// The same static declaration describes decoding, authoring and host dispatch.
@@ -186,11 +216,7 @@ pub fn calculator_infix(symbol: &str) -> Option<(u8, u8)> {
 pub struct NativeProcedure {
     pub opcode: u8,
     pub name: &'static str,
-    pub arguments: &'static [&'static str],
-    pub argument_types: &'static [&'static str],
-    /// Allowed resource families per argument. The content schema disambiguates inline paths.
-    pub asset_families: &'static [&'static [&'static str]],
-    pub actors: &'static [usize],
+    pub arguments: &'static [NativeOperand],
     pub result_type: Option<&'static str>,
     pub authoring_available: bool,
     pub returns_value: Option<bool>,

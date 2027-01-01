@@ -1,8 +1,7 @@
 //! Named catalogue models. Menu records retain their canonical resource key;
 //! geometry, textures and motions are prepared only when the viewer needs them.
 use super::ModelPreview;
-use anyhow::{Context, Result};
-use std::sync::Arc;
+use crate::prelude::*;
 
 pub const TOON_RAMP: &str = "effects/field/textures/toon-ramp.ktx2";
 
@@ -11,13 +10,19 @@ pub fn read(path: &str, mut read: impl FnMut(&str) -> Result<Arc<[u8]>>) -> Resu
     crate::library::decode(&read(path)?).with_context(|| format!("decode model document {path}"))
 }
 
+impl super::PreviewPart {
+    pub(crate) fn prepare_mesh(&mut self, mut read: impl crate::media::Reader) -> Result<()> {
+        self.scene.validate_textures(&mut read)?;
+        self.scene
+            .prepare_bones(read.read(&self.scene.mesh)?)
+            .with_context(|| self.scene.mesh.clone())
+    }
+}
+
 /// Current motion data supplies duration; bone/cloth relationships remain explicit.
 pub fn prepare(model: &mut ModelPreview, mut read: impl crate::media::Reader) -> Result<()> {
     for part in &mut model.parts {
-        part.scene.validate_textures(&mut read)?;
-        part.scene
-            .prepare_bones(&read.read(&part.scene.mesh)?)
-            .with_context(|| part.scene.mesh.clone())?;
+        part.prepare_mesh(&mut read)?;
         for texture in &part.scene.textures {
             read.read(texture)?;
         }
@@ -30,36 +35,27 @@ pub fn prepare(model: &mut ModelPreview, mut read: impl crate::media::Reader) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::plain;
-    use anyhow::ensure;
+    use crate::{Required, library::tests::Fixture, media::plain};
     use serde_json::Value;
 
     #[test]
     fn joint_names_follow_current_glb_nodes_and_catalogues_stay_lazy() -> Result<()> {
-        let definition = serde_json::to_vec(&serde_json::json!({
+        let definition = serde_json::json!({
              "scale": 1, "elevation": 0,
             "hidden_geometry": ["root"], "behavior": null,
             "parts": [
                 {"mesh": "body.glb"},
                 {"mesh": "carried.glb", "attached_to": "hand"}
             ]
-        }))?;
-        let root = tempfile::tempdir()?;
+        });
+        let files = Fixture::new();
         let key = super::super::Key::new("models/previews/lazy")?;
-        std::fs::write(
-            root.path().join(crate::library::DESCRIPTOR),
-            serde_json::to_vec(&serde_json::json!({
-                "version": crate::library::VERSION, "game": crate::library::GAME
-            }))?,
-        )?;
-        std::fs::create_dir_all(root.path().join(key.as_str()))?;
-        std::fs::write(root.path().join(key.entry_path()), &definition)?;
-        let library = crate::library::Library::open(root.path(), &[])?;
-        let declaration = library
-            .snapshot()
+        files.base(&key.entry_path(), definition);
+        let declaration = files
+            .snapshot(&[])?
             .capture_resource(&key)
             .context("catalogue must not open media")?;
-        assert!(!root.path().join("body.glb").exists());
+        assert!(!files.path("base/body.glb").exists());
         declaration.validate_definition()?;
         assert!(declaration.parts[0].scene.bone_names.is_empty());
         assert!(declaration.validate().is_err());
@@ -77,42 +73,35 @@ mod tests {
             if skinned {
                 gltf["skins"] = serde_json::json!([{"joints": [1, 0]}]);
             }
+            let load = |model: &mut ModelPreview, gltf: &Value| {
+                let bytes: Arc<[u8]> = resonance_formats::gltf::pack_glb(gltf, &[])?.into();
+                prepare(
+                    model,
+                    plain(|path| {
+                        assert!(["body.glb", "carried.glb"].contains(&path));
+                        Ok(bytes.clone())
+                    }),
+                )
+            };
             let mut model = declaration.clone();
-            let bytes = resonance_asset_writer::gltf::pack_glb(&gltf, &[])?;
-            prepare(
-                &mut model,
-                plain(|path| {
-                    assert!(["body.glb", "carried.glb"].contains(&path));
-                    Ok(bytes.clone().into())
-                }),
-            )?;
+            load(&mut model, &gltf)?;
             assert_eq!(model.parts[0].scene.bone_names, ["root", "hand"]);
-            assert!(
-                serde_json::to_value(&model)?["parts"][0]
-                    .get("bone_names")
-                    .is_none()
-            );
-
-            for attachment in [false, true] {
-                let mut invalid = declaration.clone();
-                if attachment {
-                    invalid.parts[1].attached_to = Some("absent".into());
-                } else {
-                    invalid.hidden_geometry = vec!["absent".into()];
-                }
+            let wire = serde_json::to_value(&model)?;
+            assert!(wire["parts"][0].get("bone_names").is_none());
+            for path in ["/parts/1/attached_to", "/hidden_geometry/0"] {
+                let changed = crate::check::changed(&wire, path, "absent".into());
+                let mut invalid: ModelPreview = serde_json::from_value(changed)?;
                 invalid.validate_definition()?;
-                assert!(prepare(&mut invalid, plain(|_| Ok(bytes.clone().into()))).is_err());
+                assert!(load(&mut invalid, &gltf).is_err());
             }
 
             gltf["nodes"][0]["name"] = "finger".into();
             model.parts[1].attached_to = Some("finger".into());
-            let edited = resonance_asset_writer::gltf::pack_glb(&gltf, &[])?;
-            prepare(&mut model, plain(|_| Ok(edited.clone().into())))?;
+            load(&mut model, &gltf)?;
             assert_eq!(model.parts[0].scene.bone_names, ["root", "finger"]);
 
             gltf["nodes"][0]["extras"]["resonance_bone"] = 2.into();
-            let invalid = resonance_asset_writer::gltf::pack_glb(&gltf, &[])?;
-            assert!(prepare(&mut model, plain(|_| Ok(invalid.clone().into()))).is_err());
+            assert!(load(&mut model, &gltf).is_err());
         }
         Ok(())
     }
@@ -120,99 +109,54 @@ mod tests {
     #[test]
     #[ignore = "requires installed library; reads current model declarations and GLB metadata"]
     fn installed_model_documents_derive_joints_and_visibility_from_glb() -> Result<()> {
-        use std::{collections::BTreeSet, fs, path::Path};
-        let root =
-            std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?;
-        let root = Path::new(&root);
-        fn no_prepared_metadata(value: &Value) -> Result<()> {
-            ensure!(
-                value.get("bone_names").is_none() && value.get("material_nodes").is_none(),
-                "duplicated GLB joint or geometry metadata"
-            );
-            Ok(())
-        }
-        fn prepare(mut part: crate::ScenePart, root: &Path) -> Result<()> {
-            part.prepare_bones(&fs::read(root.join(&part.mesh))?)?;
-            part.validate(|_| true).with_context(|| part.mesh)
-        }
-        fn visit(
-            value: &Value,
-            root: &Path,
-            meshes: &mut BTreeSet<String>,
-            count: &mut usize,
-        ) -> Result<()> {
-            match value {
-                Value::Object(object) => {
-                    no_prepared_metadata(value)?;
-                    let grouped = ["parts", "layers"].into_iter().find(|key| {
-                        value[*key].as_array().is_some_and(|parts| {
-                            parts.iter().any(|part| part.get("mesh").is_some())
-                        })
-                    });
-                    if let Some(key) = grouped {
-                        let parts: Vec<crate::ScenePart> = if key == "parts" {
-                            crate::model_parts::deserialize(value.clone())?
-                        } else {
-                            crate::model_parts::layers::deserialize(value.clone())?
-                        };
-                        for (part, authored) in
-                            parts.into_iter().zip(value[key].as_array().unwrap())
-                        {
-                            no_prepared_metadata(authored)?;
-                            meshes.insert(part.mesh.clone());
-                            prepare(part, root)?;
-                            *count += 1;
-                        }
-                    } else if let Some(mesh) = object.get("mesh").and_then(Value::as_str) {
-                        if object.contains_key("draws") {
-                            let mut scene: crate::physical_scene::Scene =
-                                serde_json::from_value(value.clone())?;
-                            scene.prepare_bones(&fs::read(root.join(mesh))?)?;
-                            scene.validate().with_context(|| mesh.to_owned())?;
-                        } else {
-                            prepare(serde_json::from_value(value.clone())?, root)?;
-                        }
-                        meshes.insert(mesh.into());
-                        *count += 1;
-                    }
-                    for (key, value) in object {
-                        if grouped != Some(key.as_str()) {
-                            visit(value, root, meshes, count)?;
-                        }
-                    }
-                }
-                Value::Array(values) => {
-                    for value in values {
-                        visit(value, root, meshes, count)?;
-                    }
-                }
-                _ => {}
-            }
-            Ok(())
-        }
-        let mut pending = vec![root.to_path_buf()];
-        let mut meshes = BTreeSet::new();
+        let source = crate::library::Source::directory(&crate::library::tests::installed_root()?)?;
+        let mut meshes = std::collections::BTreeSet::new();
         let mut count = 0;
-        while let Some(directory) = pending.pop() {
-            for entry in fs::read_dir(directory)? {
-                let path = entry?.path();
-                if path.is_dir() {
-                    pending.push(path);
-                } else if path
-                    .extension()
-                    .is_some_and(|extension| extension == "jsonc")
-                {
-                    let value = crate::library::decode(&fs::read(&path)?)
-                        .with_context(|| path.display().to_string())?;
-                    visit(&value, root, &mut meshes, &mut count)
-                        .with_context(|| path.display().to_string())?;
-                }
+        // Parts and layers are ordinary records at any nesting depth. Inspect
+        // the raw documents as well as reading each model against its GLB.
+        source.visit_entries(|path, directory| {
+            if directory || !path.ends_with(".jsonc") {
+                return Ok(());
             }
-        }
-        ensure!(
-            count > 0 && !meshes.is_empty(),
-            "no installed model bindings were checked"
-        );
+            let document: Value = crate::library::decode(&source.read_media(path)?)
+                .with_context(|| path.to_owned())?;
+            let mut pending = vec![&document];
+            while let Some(node) = pending.pop() {
+                match node {
+                    Value::Array(values) => pending.extend(values),
+                    Value::Object(object) => {
+                        (!object.contains_key("bone_names")
+                            && !object.contains_key("material_nodes"))
+                        .require_with(|| {
+                            format!("duplicated GLB joint or geometry metadata in {path}")
+                        })?;
+                        pending.extend(object.values());
+                    }
+                    _ => continue,
+                }
+                let Some(mesh) = node.get("mesh").and_then(Value::as_str) else {
+                    continue;
+                };
+                let glb = source.read_media(mesh)?;
+                if node.get("draws").is_some() {
+                    let mut scene: crate::physical_scene::Scene =
+                        serde_json::from_value(node.clone())?;
+                    scene.prepare_bones(&glb)?;
+                    scene
+                        .validate()
+                        .with_context(|| format!("{path}: {mesh}"))?;
+                } else {
+                    let mut part: crate::ScenePart = serde_json::from_value(node.clone())?;
+                    part.prepare_bones(glb)?;
+                    part.validate(|_| true)
+                        .with_context(|| format!("{path}: {mesh}"))?;
+                }
+                meshes.insert(mesh.to_owned());
+                count += 1;
+            }
+            Ok(())
+        })?;
+        (count > 0 && !meshes.is_empty()).require("no installed model bindings were checked")?;
         println!(
             "All {count} current model/physical-scene bindings derive joints and visibility from {} GLB files.",
             meshes.len()

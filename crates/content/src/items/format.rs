@@ -1,49 +1,14 @@
 use super::*;
+use crate::Required;
 use symphonia_constants::PartyCharacterId;
 
 pub use symphonia_constants::ItemCategory as Category;
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
-#[repr(usize)]
-pub enum Statistic {
-    Slash,
-    Thrust,
-    Defense,
-    Intelligence,
-    Accuracy,
-    Evasion,
-    Luck,
-}
-impl Statistic {
-    pub const ALL: [Self; 7] = [
-        Self::Slash,
-        Self::Thrust,
-        Self::Defense,
-        Self::Intelligence,
-        Self::Accuracy,
-        Self::Evasion,
-        Self::Luck,
-    ];
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy)]
 pub enum CharacterGroup {
     All,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(untagged)]
 pub enum Characters {
     Group(CharacterGroup),
@@ -69,7 +34,7 @@ impl Characters {
         bindings: &crate::resources::NativeBindings<crate::characters::Entry>,
     ) -> Result<Self> {
         const ALL: u16 = (1 << PartyCharacterId::ALL.len()) - 1;
-        ensure!(mask <= ALL, "unknown native item character mask");
+        (mask <= ALL).require("unknown native item character mask")?;
         if mask == ALL {
             return Ok(Self::Group(CharacterGroup::All));
         }
@@ -83,52 +48,41 @@ impl Characters {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
-#[repr(usize)]
-pub enum GrowthStat {
-    MaxHp,
-    MaxTp,
-    Strength,
-    Defense,
-    Intelligence,
-    Evasion,
-    Accuracy,
+asset_choices! {
+    #[serde(rename_all = "snake_case")]
+    #[repr(usize)]
+    pub enum GrowthStat {
+        MaxHp,
+        MaxTp,
+        Strength,
+        Defense,
+        Intelligence,
+        Evasion,
+        Accuracy,
+    }
 }
 impl GrowthStat {
-    const ALL: [Self; 7] = [
-        Self::MaxHp,
-        Self::MaxTp,
-        Self::Strength,
-        Self::Defense,
-        Self::Intelligence,
-        Self::Evasion,
-        Self::Accuracy,
-    ];
-
-    fn herb_scale(self, percent: bool) -> f64 {
-        if percent || matches!(self, Self::MaxHp | Self::MaxTp) {
+    /// Flat non-vital attributes use tenths internally. Vitals and percentages use whole units.
+    pub fn units(self, amount: f64, percent: bool) -> u16 {
+        let scale = if percent || matches!(self, Self::MaxHp | Self::MaxTp) {
             1.0
         } else {
             10.0
-        }
+        };
+        (amount * scale).round() as u16
     }
 }
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy)]
+#[repr(u8)]
 pub enum EncounterAura {
-    Holy,
-    Dark,
+    Holy = 1,
+    Dark = 2,
 }
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(sparse(hp, tp, party, percent), kind, strict, Copy)]
 pub enum Action {
     Recover {
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         hp: u8,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         tp: u8,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         party: bool,
     },
     Revive,
@@ -138,67 +92,9 @@ pub enum Action {
     Herb {
         stat: GrowthStat,
         amount: f64,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         percent: bool,
     },
     EncounterRate {
         aura: EncounterAura,
     },
-}
-impl TryFrom<ItemUse> for Action {
-    type Error = anyhow::Error;
-    fn try_from(action: ItemUse) -> Result<Self> {
-        Ok(match action {
-            ItemUse::Recover { hp, tp, party } => Self::Recover { hp, tp, party },
-            ItemUse::Revive => Self::Revive,
-            ItemUse::Cure => Self::Cure,
-            ItemUse::Transform => Self::Transform,
-            ItemUse::Herb {
-                stat,
-                amount,
-                percent,
-            } => {
-                let stat = *GrowthStat::ALL
-                    .get(stat)
-                    .context("unknown herb statistic")?;
-                Self::Herb {
-                    stat,
-                    amount: f64::from(amount) / stat.herb_scale(percent),
-                    percent,
-                }
-            }
-            ItemUse::EncounterRate { rate } => Self::EncounterRate {
-                aura: match rate {
-                    1 => EncounterAura::Holy,
-                    2 => EncounterAura::Dark,
-                    _ => anyhow::bail!("unknown encounter aura"),
-                },
-            },
-        })
-    }
-}
-impl From<Action> for ItemUse {
-    fn from(action: Action) -> Self {
-        match action {
-            Action::Recover { hp, tp, party } => Self::Recover { hp, tp, party },
-            Action::Revive => Self::Revive,
-            Action::Cure => Self::Cure,
-            Action::Transform => Self::Transform,
-            Action::Herb {
-                stat,
-                amount,
-                percent,
-            } => Self::Herb {
-                stat: stat as usize,
-                amount: (amount * stat.herb_scale(percent)).round() as u16,
-                percent,
-            },
-            Action::EncounterRate { aura } => Self::EncounterRate {
-                rate: match aura {
-                    EncounterAura::Holy => 1,
-                    EncounterAura::Dark => 2,
-                },
-            },
-        }
-    }
 }

@@ -7,7 +7,7 @@ use crate::menu::{
     script::{Catalog, Frame},
     techniques,
 };
-use resonance_content::{menu_screen::Access as Service, prepared::Files};
+use resonance_content::{Required, menu_screen::Access as Service};
 
 /// Result of a validated cast. Only enemy casts still need a target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,8 +43,8 @@ impl Setup {
         actors: &'a [(ActorId, CharacterKey)],
         battle: &'a Battle,
         connected: &'a [bool; 4],
-    ) -> techniques::Context<'a> {
-        techniques::Context::Battle {
+    ) -> techniques::Combat<'a> {
+        techniques::Combat {
             battle,
             actors,
             connected,
@@ -59,17 +59,15 @@ impl Candidate {
         &'a self,
         connected: &'a [bool; 4],
         battle: &'a Battle,
-    ) -> Result<techniques::Page<'a>> {
+    ) -> Result<crate::menu::Roster<'a>> {
         let menu = self.editor().context("missing battle editor")?;
-        Ok(techniques::Page {
-            party: self.menu_party(),
-            session: &self.session,
-            data: &self.menus,
-            binding: &menu.drafts().arte_binding,
-            context: self
-                .setup
-                .menu_context(&self.party, &self.menu_actors, battle, connected),
-        })
+        let combat = self
+            .setup
+            .menu_context(&self.party, &self.menu_actors, battle, connected);
+        Ok(
+            crate::menu::Roster::formation(self.menu_party(), &self.session, false)
+                .editor(menu, Some(combat)),
+        )
     }
 
     pub fn command_script(&self) -> Option<&Frame> {
@@ -94,17 +92,12 @@ impl Candidate {
     }
 
     pub fn editor(&self) -> Option<&Menu> {
-        let menu = &self.script.screen.as_ref()?.0;
+        let menu = self.script.screen.as_deref()?;
         menu.battle_child_active().then_some(menu)
     }
 
-    pub(in crate::battle) fn menu_resources(&self) -> Arc<Resources> {
-        Arc::new(Resources {
-            scripts: self.script.catalog.clone(),
-            session: self.session.clone(),
-            data: self.menus.clone(),
-            files: Arc::new(Files::default()),
-        })
+    pub(in crate::battle) fn menu_resources(&self) -> Resources {
+        Resources::editor(self.session.clone(), self.script.catalog.clone())
     }
 
     pub fn set_menu_scripts(&mut self, catalog: Arc<Catalog>) {
@@ -120,7 +113,7 @@ impl Candidate {
         page: Page,
         battle: &Battle,
         connected: [bool; 4],
-    ) -> Result<EditorVisit> {
+    ) -> Result<Visit> {
         let combat = battle.phase() == BattlePhase::Combat;
         let allowed = match page {
             Page::Tech => combat,
@@ -129,45 +122,28 @@ impl Candidate {
             _ => anyhow::bail!("unsupported battle editor {}", page.screen()),
         };
         let requested = self.awaiting_editor();
-        ensure!(
-            allowed || requested,
-            "unavailable battle editor {}",
-            page.screen()
-        );
-        self.begin_menu(battle)?;
-        let party = self.menu_party.as_mut().context("missing battle roster")?;
-        match page {
-            Page::Equip | Page::Main => {
-                party.formation = self
-                    .menu_actors
-                    .iter()
-                    .map(|(_, member)| member.clone())
-                    .collect();
-            }
-            Page::Unison => crate::menu::unison::validate_formation(party)?,
-            Page::Tech => techniques::validate_formation(party)?,
-            _ => {}
-        }
+        (allowed || requested)
+            .require_with(|| format!("unavailable battle editor {}", page.screen()))?;
+        let members = self.begin_menu(battle, page)?;
         let script = &mut self.script;
-        let menu = &mut script.screen.as_mut().context("missing battle screen")?.0;
-        // Tech and Unison retain reserves in the draft, but an explicit
-        // member request must select an actor in this battle.
-        let members = if matches!(page, Page::Tech | Page::Unison) {
-            self.menu_actors.len()
-        } else {
-            party.formation.len()
-        };
+        let menu = script
+            .screen
+            .as_deref_mut()
+            .context("missing battle screen")?;
         if requested && (!allowed || menu.character >= members) {
             menu.reject_battle_editor().context(EditorFault)?;
-            return Ok(EditorVisit {
+            return Ok(Visit {
                 closed: true,
                 ..Default::default()
             });
         }
-        script.equipment_pending = page == Page::Equip;
+        // Only a successful Equip edit requests a reload. Merely visiting the
+        // page must not change combat's HP/TP limits before Grade is calculated.
+        script.equipment_pending = false;
         script.strategy_pending = page == Page::Strategy;
         if page == Page::Main {
-            ensure!(menu.battle_child_active(), "missing battle strip child");
+            menu.battle_child_active()
+                .require("missing battle strip child")?;
         } else {
             menu.enter_battle_page(page).context(EditorFault)?;
         }
@@ -183,7 +159,7 @@ impl Candidate {
         self.script.equipment_pending = false;
         self.script.strategy_pending = false;
         if let Some(screen) = &mut self.script.screen {
-            screen.0.leave_battle_page();
+            screen.leave_battle_page();
         }
     }
 
@@ -196,7 +172,7 @@ impl Candidate {
         connected: &[bool; 4],
         issuer: ActorId,
         input: (crate::field::FieldInput, Input),
-    ) -> Result<(EditorVisit, Option<Cast>)> {
+    ) -> Result<(Visit, Option<Cast>)> {
         let mut visit = self.editor_tick(page, battle, connected, Some(input))?;
         let cast = match visit.edit.take() {
             Some(techniques::Edit::BattleCast {
@@ -240,7 +216,7 @@ impl Candidate {
         battle: &Battle,
         connected: &[bool; 4],
         input: Option<(crate::field::FieldInput, Input)>,
-    ) -> Result<EditorVisit> {
+    ) -> Result<Visit> {
         let screen = self
             .script
             .screen
@@ -249,12 +225,9 @@ impl Candidate {
         if self.setup.story < crate::menu::unison::UNLOCK_STORY as u32 {
             screen.restrict_unison();
         }
-        let menu = &mut screen.0;
-        ensure!(
-            menu.page() == page,
-            "wrong battle editor for {}",
-            page.screen()
-        );
+        let menu = screen.as_mut();
+        (menu.page() == page)
+            .require_with(|| format!("wrong battle editor for {}", page.screen()))?;
         let combat = self
             .setup
             .menu_context(&self.party, &self.menu_actors, battle, connected);

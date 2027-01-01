@@ -1,18 +1,18 @@
 //! Apply gameplay profile traits to a prepared party or enemy actor.
 //! Model bindings, equipment and active conditions are prepared separately.
-use super::recoil::Parameters;
 use anyhow::Result;
 use resonance_battle::{Actor, Side};
 use resonance_content::battle_profile;
+use resonance_content::battle_recoil::Table;
 
 /// Shared template traits; statistics, equipment and resource bindings stay with
 /// their owning preparation step.
 pub fn apply(
-    recoil: &Parameters,
+    recoil: &Table,
     profile: &battle_profile::ProfileBody,
     actor: &mut Actor,
 ) -> Result<()> {
-    super::conditions::apply_profile(profile, &mut actor.conditions)?;
+    super::conditions::apply_profile(profile, actor)?;
     actor.species = profile.species;
     if let Some(value) = profile.traits.one_damage_per_hit {
         actor.one_damage_per_hit = value;
@@ -32,7 +32,8 @@ pub fn apply(
     actor.movement.steering.unrestricted_arena = profile.traits.unrestricted_arena;
     actor.movement.steering.push_obstacle_disabled = profile.traits.push_obstacle_disabled;
     actor.movement.steering.push_immovable = profile.traits.push_immovable;
-    actor.reaction.profile = recoil.profile(profile.recoil_weight, &profile.traits);
+    actor.reaction.profile =
+        resonance_battle::RecoilProfile::resolve(recoil, profile.recoil_weight, &profile.traits);
     actor.reaction.recover_in_air = profile.traits.recover_in_air;
     actor.reaction.hit_shake_disabled = profile.traits.hit_shake_disabled;
     actor.reaction.armor.base = profile.armor;
@@ -40,7 +41,7 @@ pub fn apply(
     actor.reaction.stagger.threshold = profile.stagger_threshold;
     actor.reaction.stagger.duration = profile.stagger_ticks;
     actor.reaction.stun.resistance = profile.stun_resistance;
-    actor.guard.recovery_rule = recoil.guard_recovery();
+    actor.guard.recovery_rule = recoil.guard_recovery;
     actor.guard.reduction = profile.guard_reduction;
     actor.guard.auto_disabled = profile.traits.auto_guard_disabled;
     actor.guard.allow_airborne = profile.traits.flying;

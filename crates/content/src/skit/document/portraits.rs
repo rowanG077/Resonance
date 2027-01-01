@@ -1,24 +1,22 @@
 //! A pose is an ordered set of textures. The first is the base canvas.
 use super::*;
+use crate::Required;
 
 mod copy;
-pub use copy::{PixelRun, copy_named_tiles, copy_tiles, initial_tiles, pixel_runs};
+pub use copy::{PixelRun, initial_tiles, pixel_runs};
 
 pub const PATH: &str = "bindings/portraits.jsonc";
 pub const TRACKS: &str = "bindings/portrait-tracks.jsonc";
 pub type Key = crate::resources::Key<Document>;
 
-#[derive(symphonia_script::AssetSchema, Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse(tracks), strict)]
 pub struct Document {
     /// Native timelines index these directly. Authored tracks use their names.
     pub images: Vec<Cutout>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tracks: BTreeMap<String, NamedTrack>,
 }
 
-#[derive(symphonia_script::AssetSchema, Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Cutout {
     pub name: String,
     #[asset_schema(as = "crate::media::links::ImageFile")]
@@ -26,58 +24,48 @@ pub struct Cutout {
     pub size: [u32; 2],
 }
 
-#[derive(symphonia_script::AssetSchema, Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct NamedTrack {
     #[serde(default)]
     pub repeat: bool,
     pub frames: Vec<NamedFrame>,
 }
 
-#[derive(symphonia_script::AssetSchema, Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct NamedFrame {
     pub duration_ticks: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer: Option<Layer>,
 }
 
-#[derive(symphonia_script::AssetSchema, Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Layer {
     pub image: String,
     pub position: [i16; 2],
 }
 
 impl Resource for Document {
-    const FAMILY: &'static str = "portrait";
-    const ROOT: &'static str = "portraits";
-    const ENTRY: &'static str = "portrait.jsonc";
+    resource_paths!("portrait", "portraits");
     fn validate(&self) -> Result<()> {
         let base = self.images.first().context("portrait needs a base image")?;
         let mut images = BTreeMap::new();
         for cutout in &self.images {
-            ensure!(
-                !cutout.name.is_empty() && images.insert(&cutout.name, cutout.size).is_none(),
-                "empty or duplicate portrait layer name {:?}",
-                cutout.name
-            );
-            ensure!(
-                cutout
-                    .size
-                    .iter()
-                    .all(|&v| (1..=1024).contains(&v) && v % TILE_SIZE == 0),
-                "invalid portrait tile dimensions for {}",
-                cutout.image
-            );
+            (!cutout.name.is_empty() && images.insert(&cutout.name, cutout.size).is_none())
+                .require_with(|| {
+                    format!("empty or duplicate portrait layer name {:?}", cutout.name)
+                })?;
+            cutout
+                .size
+                .iter()
+                .all(|&v| (1..=1024).contains(&v) && v % TILE_SIZE == 0)
+                .require_with(|| {
+                    format!("invalid portrait tile dimensions for {}", cutout.image)
+                })?;
         }
         for (name, track) in &self.tracks {
-            ensure!(
-                !name.is_empty() && !track.frames.is_empty(),
-                "empty portrait track {name}"
-            );
+            (!name.is_empty() && !track.frames.is_empty())
+                .require_with(|| format!("empty portrait track {name}"))?;
             for frame in &track.frames {
-                ensure!(frame.duration_ticks > 0, "invalid portrait frame duration");
+                (frame.duration_ticks > 0).require("invalid portrait frame duration")?;
                 if let Some(layer) = &frame.layer {
                     let shape = images
                         .get(&layer.image)
@@ -91,34 +79,43 @@ impl Resource for Document {
 }
 
 impl Document {
-    pub(super) fn prepare(
-        self,
-        snapshot: &mut Snapshot,
-        cancelled: &impl Fn() -> bool,
-    ) -> Result<PortraitAsset> {
-        // Tile copies on the GPU require the same format and pixel density.
+    /// The admitted base cutout fixes the logical canvas.
+    pub fn size(&self) -> [u32; 2] {
+        self.images[0].size
+    }
+
+    /// The preparation reader and the GPU both verify the physical images
+    /// against the same whole-number scale and shared texture format.
+    pub fn layout<F: Copy + Eq>(
+        &self,
+        mut inspect: impl FnMut(&Cutout) -> Result<([u32; 2], F)>,
+    ) -> Result<([u32; 2], F)> {
         let mut layout = None;
         for cutout in &self.images {
-            ensure!(!cancelled(), "skit preparation cancelled");
-            let bytes = snapshot.read(&cutout.image, 64 << 20)?;
-            let physical = resonance_asset_writer::texture::dimensions(&bytes)?;
-            let format = resonance_asset_writer::gpu::upload_format(&bytes, true)?;
+            let (physical, format) = inspect(cutout)?;
             let scale = [physical[0] / cutout.size[0], physical[1] / cutout.size[1]];
-            ensure!(
-                !scale.contains(&0)
-                    && [cutout.size[0] * scale[0], cutout.size[1] * scale[1]] == physical
-                    && *layout.get_or_insert((scale, format)) == (scale, format),
-                "{} must match the portrait's texture format and whole-number scale",
-                cutout.image
-            );
+            (!scale.contains(&0)
+                && [cutout.size[0] * scale[0], cutout.size[1] * scale[1]] == physical
+                && *layout.get_or_insert((scale, format)) == (scale, format))
+                .require_with(|| {
+                    format!(
+                        "{} must match the portrait's texture format and whole-number scale",
+                        cutout.image
+                    )
+                })?;
         }
-        let (scale, _) = layout.context("portrait needs a base image")?;
-        Ok(PortraitAsset {
-            size: self.images[0].size,
-            scale,
-            images: self.images,
-            tracks: self.tracks,
+        layout.context("portrait needs a base image")
+    }
+
+    pub(super) fn prepare(&self, snapshot: &mut Snapshot) -> Result<[u32; 2]> {
+        self.layout(|cutout| {
+            let bytes = snapshot.read(&cutout.image, 64 << 20)?;
+            Ok((
+                resonance_formats::texture::dimensions(&bytes)?,
+                resonance_formats::gpu::upload_format(&bytes, true)?,
+            ))
         })
+        .map(|(scale, _)| scale)
     }
 }
 
@@ -139,16 +136,10 @@ impl Bindings {
         self.recipes.contains_key(&timeline).then_some(timeline)
     }
 
-    pub fn capture(snapshot: &mut Snapshot) -> Result<Self> {
+    pub(super) fn load(source: &mut Metadata<'_, '_>) -> Result<Self> {
         Ok(Self {
-            portraits: captured_document(snapshot, PATH)?,
-            recipes: captured_document(snapshot, TRACKS)?,
-        })
-    }
-    pub fn read(files: &Files) -> Result<Self> {
-        Ok(Self {
-            portraits: resident_document(files, PATH)?,
-            recipes: resident_document(files, TRACKS)?,
+            portraits: source.optional(PATH)?,
+            recipes: source.optional(TRACKS)?,
         })
     }
 }
@@ -168,21 +159,20 @@ pub(crate) fn check_selected(
         return Ok(());
     }
     let mut snapshot = library.snapshot();
-    let bindings = Bindings::capture(&mut snapshot)?;
+    let bindings = Bindings::load(&mut Metadata::Capture(&mut snapshot))?;
     for (key, doc) in library.catalogue::<Document>()?.iter() {
         let path = key.entry_path();
         if target == path || consumers.contains(&path) {
-            doc.clone()
-                .prepare(&mut snapshot, &|| false)
+            doc.prepare(&mut snapshot)
                 .with_context(|| key.to_string())?;
         } else if !matches!(target, PATH | TRACKS) {
             continue;
         }
         if let Some(id) = bindings.default_timeline(key) {
-            let size = doc.images[0].size;
+            let size = doc.size();
             let mut tiles = initial_tiles(size);
             for frame in bindings.recipes[&id].tracks.iter().flatten() {
-                copy_tiles(size, &doc.images, &mut tiles, frame).with_context(|| {
+                doc.copy_frame(&mut tiles, frame).with_context(|| {
                     format!(
                         "{key} timeline {id}, image {:?} at {:?}",
                         frame.image, frame.position

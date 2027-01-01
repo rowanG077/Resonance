@@ -1,7 +1,6 @@
 //! Authored battle scenes and the model poses they own while combat is suspended.
+use crate::prelude::*;
 use crate::{ScenePart, animation::Skeleton};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 pub mod document;
 
@@ -15,7 +14,7 @@ pub struct Scene {
     pub script: String,
     #[serde(skip)]
     pub program: std::sync::Arc<symphonia_script::Program>,
-    pub audio: crate::battle_audio::Selection,
+    pub audio: crate::field_audio::Selection,
     pub actors: BTreeMap<u32, Model>,
     pub party_actors: BTreeMap<i32, crate::characters::Key>,
 }

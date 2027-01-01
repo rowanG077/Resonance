@@ -1,46 +1,95 @@
 //! Named monster records; previews remain metadata until the viewer selects one.
+use crate::prelude::*;
 use crate::{items, menu_data::Element, model_preview::Key as PreviewKey};
-use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    ops::{Deref, DerefMut},
-};
+use std::ops::{Deref, DerefMut};
 pub const MONSTER_COUNT: usize = 251;
 pub const BINDINGS: &str = "bindings/monsters.jsonc";
 pub type Key = crate::resources::Key<Monster>;
 
+#[symphonia_script::asset(strict, PartialEq, Eq)]
+pub struct ItemDrop {
+    pub item: items::Key,
+    pub chance: u8,
+}
+
+/// Rover can steal Gald even when there is no item to take.
+#[symphonia_script::asset(strict, omit_none, Default, PartialEq, Eq)]
+pub struct Steal {
+    pub item: Option<items::Key>,
+    pub chance: u8,
+}
+
 /// Additional awards have no fixed Monster Book discovery slot.
 pub type BonusDrops = BTreeMap<items::Key, BonusDrop>;
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(strict, Copy, PartialEq, Eq)]
 pub struct BonusDrop {
     pub chance: u8,
     pub count: u8,
     pub modifiers: bool,
 }
 
+pub(crate) fn validate_bonus_drops(drops: &BonusDrops) -> Result<()> {
+    for (item, drop) in drops {
+        (drop.chance <= 100 && drop.count > 0).require_with(|| {
+            format!(
+                "bonus_drops[{item}] needs chance 0–100 and count 1–255, got {} and {}",
+                drop.chance, drop.count
+            )
+        })?;
+    }
+    Ok(())
+}
+
+#[symphonia_script::asset(snake_case, Copy, Default, PartialEq, Eq)]
+pub enum Affinity {
+    #[default]
+    Normal,
+    Weak,
+    Resistant,
+    Absorb,
+    Immune,
+}
+
+/// The combat table starts with non-elemental damage, followed by Element::ALL.
+#[symphonia_script::asset(strict, sparse, array, Copy, Default, PartialEq, Eq)]
+pub struct Affinities {
+    pub neutral: Affinity,
+    pub water: Affinity,
+    pub wind: Affinity,
+    pub fire: Affinity,
+    pub earth: Affinity,
+    pub lightning: Affinity,
+    pub ice: Affinity,
+    pub light: Affinity,
+    pub darkness: Affinity,
+}
+
+impl Affinities {
+    /// The Monster Book only displays elemental icons, in catalogue order.
+    pub fn book_elements(self, weakness: bool) -> impl Iterator<Item = Element> {
+        let slots: [Affinity; 9] = self.into();
+        Element::ALL
+            .into_iter()
+            .filter(move |&element| match slots[1 + element as usize] {
+                Affinity::Normal => false,
+                Affinity::Weak => weakness,
+                Affinity::Resistant | Affinity::Absorb | Affinity::Immune => !weakness,
+            })
+    }
+}
+
 impl crate::resources::Resource for Monster {
-    const FAMILY: &'static str = "monster";
-    const ROOT: &'static str = "monsters";
-    const ENTRY: &'static str = "monster.jsonc";
+    resource_paths!("monster", "monsters");
     fn validate(&self) -> Result<()> {
         self.data.validate()
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Labels {
     pub labels: BTreeMap<String, String>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MonsterBook {
-    pub records: BTreeMap<Key, Monster>,
-    pub labels: BTreeMap<String, String>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+pub type Records = crate::resources::Catalogue<Monster>;
+#[symphonia_script::asset(strict)]
 pub struct Monster<P = PreviewKey> {
     #[serde(flatten)]
     pub data: Data,
@@ -57,8 +106,7 @@ impl<P> DerefMut for Monster<P> {
         &mut self.data
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, sparse(drops, bonus_drops, steal, affinities))]
 pub struct Data {
     /// Display ordinal; native selectors are resolved only through bindings.
     pub number: u16,
@@ -67,22 +115,15 @@ pub struct Data {
     pub category: String,
     pub unseen_count_group: u8,
     pub statistics: Vec<MonsterStats>,
-    pub drops: [Option<items::Key>; 2],
-    pub drop_chances: [u8; 2],
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// Each slot has a persistent discovery flag in the Monster Book.
+    pub drops: [Option<ItemDrop>; 2],
     pub bonus_drops: BonusDrops,
     pub grade: i16,
-    pub steal: Option<items::Key>,
-    pub steal_chance: u8,
+    pub steal: Steal,
     pub attack_element: Option<Element>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
-    pub affinities: [i8; 9],
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub weaknesses: Vec<Element>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub resistances: Vec<Element>,
+    pub affinities: Affinities,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq, Eq)]
 pub struct MonsterStats {
     pub hp: u32,
     pub tp: u16,
@@ -103,32 +144,17 @@ pub struct MonsterStats {
 
 impl Data {
     fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.name.is_empty()
-                && (1..=16).contains(&self.statistics.len())
-                && self.statistics[0].hp > 0
-                && self.drop_chances.iter().all(|chance| *chance <= 100)
-                && self.steal_chance <= 100,
-            "invalid monster record"
-        );
-        Ok(())
+        validate_bonus_drops(&self.bonus_drops)?;
+        (!self.name.is_empty()
+            && (1..=16).contains(&self.statistics.len())
+            && self.statistics[0].hp > 0
+            && self.drops.iter().flatten().all(|drop| drop.chance <= 100)
+            && self.steal.chance <= 100)
+            .require("invalid monster record")
     }
 }
-impl MonsterBook {
-    pub(crate) fn from_labels(labels: &Labels, files: &crate::prepared::Files) -> Result<Self> {
-        Ok(Self {
-            records: files
-                .catalogue::<Monster>()?
-                .iter()
-                .map(|(key, entry)| (key.clone(), entry.clone()))
-                .collect(),
-            labels: labels.labels.clone(),
-        })
-    }
-    pub fn validate(&self, _item_count: usize) -> Result<()> {
-        for record in self.records.values() {
-            record.data.validate()?;
-        }
+impl Labels {
+    pub fn validate(&self) -> Result<()> {
         for key in [
             "title",
             "number",
@@ -151,34 +177,20 @@ impl MonsterBook {
             "unknown_stat",
             "unknown_item",
         ] {
-            ensure!(self.labels.contains_key(key), "missing monster label {key}");
+            self.labels
+                .contains_key(key)
+                .require_with(|| format!("missing monster label {key}"))?;
         }
         Ok(())
     }
-    pub fn texts(&self) -> impl Iterator<Item = &str> {
+    pub fn texts<'a>(&'a self, records: &'a Records) -> impl Iterator<Item = &'a str> {
         self.labels
             .values()
             .chain(
-                self.records
+                records
                     .values()
                     .flat_map(|record| [&record.name, &record.location, &record.category]),
             )
             .map(String::as_str)
     }
-}
-pub fn capture(
-    snapshot: &mut crate::library::Snapshot,
-    cancelled: &impl Fn() -> bool,
-) -> Result<()> {
-    snapshot.read(
-        crate::menu_data::MONSTER_BOOK_PATH,
-        crate::preparation::JSON_LIMIT,
-    )?;
-    let entries = snapshot.catalogue::<Monster>()?.clone();
-    for (key, entry) in entries.iter() {
-        ensure!(!cancelled(), "monster catalogue capture cancelled");
-        snapshot.capture_resource(key)?;
-        snapshot.capture_resource(&entry.preview)?;
-    }
-    Ok(())
 }

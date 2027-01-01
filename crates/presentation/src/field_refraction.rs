@@ -4,11 +4,9 @@ use super::{
     field_effects::{Artwork, effect_rotation},
     field_view::State,
 };
+use crate::prelude::*;
 use bevy::{prelude::*, render::RenderApp};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Resource, Clone, Default)]
 pub(crate) struct Ready(Arc<AtomicBool>);
@@ -34,7 +32,7 @@ pub(crate) struct Pulse {
     tint: Vec4,
 }
 #[repr(C)]
-#[derive(Component, Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct Settings {
     uv: [Vec4; 2],
     parameters: Vec4,
@@ -42,13 +40,8 @@ pub(crate) struct Settings {
     heat_transform: Vec4,
     heat_uv: Vec4,
 }
-#[derive(Component, Clone)]
-pub(crate) struct Pulses(Vec<Pulse>);
-#[derive(Component, Clone)]
-pub(crate) struct Atlas([Handle<Image>; 3]);
 
 pub(super) fn install(app: &mut App) {
-    super::field_capture::install(app);
     super::field_dissolve::install(app);
     let ready = Ready::default();
     app.insert_resource(ready.clone()).add_systems(
@@ -64,22 +57,22 @@ pub(super) fn install(app: &mut App) {
 fn sync(
     prediction: Option<Res<crate::field_view::Prediction>>,
     mut commands: Commands,
-    state: State,
+    state: Option<State>,
     art: Option<Res<Artwork>>,
     images: Res<Assets<Image>>,
     ready: Res<Ready>,
     mut applied: ResMut<Applied>,
-    views: Query<(Entity, &Projection), With<super::FieldCamera>>,
+    views: Query<(Entity, &Projection, Has<NativeRefraction>), With<super::FieldCamera>>,
 ) {
-    let Some(art) = art else {
-        for (entity, _) in &views {
-            commands
-                .entity(entity)
-                .remove::<(Settings, Atlas, Pulses)>();
+    let (Some(art), Some(state)) = (art, state.filter(|s| s.is_field())) else {
+        for (entity, _, present) in &views {
+            if present {
+                commands.entity(entity).remove::<NativeRefraction>();
+            }
         }
         return;
     };
-    let world = &state.get().events.world;
+    let world = &state.events.world;
     let (recipe, air, textures) = art.refraction();
     // At zero displacement a scene copy would still tint and quantize its quad.
     let enabled = recipe.displacement != [0.; 2];
@@ -112,12 +105,12 @@ fn sync(
             )
         });
     let textures = [
-        textures[0].clone(),
-        textures[1].clone(),
-        heat.map_or_else(|| textures[1].clone(), |(_, image)| image.clone()),
+        textures[0].id(),
+        textures[1].id(),
+        heat.map_or_else(|| textures[1].id(), |(_, image)| image.id()),
     ];
     let mut effects: Vec<_> = if enabled {
-        world.refractions.iter().collect()
+        world.effects.refractions.iter().collect()
     } else {
         Vec::new()
     };
@@ -140,17 +133,15 @@ fn sync(
         heat_transform,
         heat_uv: heat.map_or(Vec4::ZERO, |(recipe, _)| Vec4::from_array(recipe.sprite.uv)),
     };
-    let camera = world
-        .field_camera
-        .as_ref()
-        .map_or(Transform::IDENTITY, |c| {
-            prediction.as_ref().map_or_else(
-                || super::field_view::camera_transform(c),
-                |p| p.camera_transform(c),
-            )
-        });
+    let camera = crate::field_view::prediction::view(world, prediction.as_deref());
     let view_from_world = camera.to_matrix().inverse();
-    for (entity, projection) in &views {
+    for (entity, projection, present) in &views {
+        if settings.idle() {
+            if present {
+                commands.entity(entity).remove::<NativeRefraction>();
+            }
+            continue;
+        }
         let clip_from_world = projection.get_clip_from_view() * view_from_world;
         let pulses = effects
             .iter()
@@ -160,7 +151,7 @@ fn sync(
                 let mut alpha = effect.alpha(world.tick) / 255.;
                 let future = prediction.as_ref().and_then(|p| {
                     let w = &p.field()?.events.world;
-                    let n = w.refractions.get(id)?;
+                    let n = w.effects.refractions.get(id)?;
                     (n.born == effect.born).then_some((n, w, p.alpha))
                 });
                 if let Some((n, w, a)) = future {
@@ -171,23 +162,12 @@ fn sync(
                 if size <= 0. {
                     return Pulse::default();
                 }
-                let mut rotation = effect_rotation(
-                    effect.orientation,
-                    effect.rotation,
-                    effect.rotation_order,
-                    camera.rotation,
-                );
-                if let Some((n, _, a)) = future {
-                    rotation = rotation.slerp(
-                        effect_rotation(
-                            n.orientation,
-                            n.rotation,
-                            n.rotation_order,
-                            camera.rotation,
-                        ),
-                        a,
-                    );
-                }
+                let orientation = |p: &resonance_events::effect::RefractionPulse| {
+                    effect_rotation(p.orientation, p.rotation, p.rotation_order, camera.rotation)
+                };
+                let rotation = orientation(effect);
+                let rotation =
+                    future.map_or(rotation, |(n, _, a)| rotation.slerp(orientation(n), a));
                 let mut tint = art.palette(effect.palette);
                 for (channel, value) in tint.iter_mut().zip(effect.tint) {
                     *channel = value.unwrap_or(*channel);
@@ -201,19 +181,24 @@ fn sync(
                 }
             })
             .collect();
-        commands
-            .entity(entity)
-            .insert((settings, Atlas(textures.clone()), Pulses(pulses)));
+        commands.entity(entity).insert(NativeRefraction {
+            settings,
+            pulses,
+            atlas: textures,
+            material: 0,
+        });
     }
     let loaded =
-        ready.get() && textures.iter().all(|texture| images.contains(texture)) && !views.is_empty();
-    for &id in world.refractions.keys() {
-        if loaded {
-            applied.ack(Request::Refraction(id));
-        } else {
-            applied.loading(Request::Refraction(id));
-        }
-    }
+        ready.get() && textures.into_iter().all(|id| images.contains(id)) && !views.is_empty();
+    applied.record(
+        world
+            .effects
+            .refractions
+            .keys()
+            .copied()
+            .map(Request::Refraction),
+        loaded,
+    );
 }
 
 impl Settings {
@@ -226,23 +211,12 @@ impl Settings {
     }
 }
 
-/// One frame's refraction for the native frame renderer: the field camera's
-/// settings, pulses, atlases and captured meshes, copied when the pass has
-/// something to draw.
+/// Only active cameras carry a refraction pass. Extraction retains the pulse
+/// buffer while resolving the atlas material in the native frame.
+#[derive(Component, Clone)]
 pub(crate) struct NativeRefraction {
     pub settings: Settings,
-    pub pulses: Vec<Pulse>,
+    pub pulses: Arc<[Pulse]>,
     pub atlas: [AssetId<Image>; 3],
     pub material: u32,
-}
-pub(crate) type NativeQuery = (&'static Settings, &'static Atlas, &'static Pulses);
-impl NativeRefraction {
-    pub(crate) fn new((settings, atlas, pulses): (&Settings, &Atlas, &Pulses)) -> Option<Self> {
-        (!settings.idle()).then(|| Self {
-            settings: *settings,
-            pulses: pulses.0.clone(),
-            atlas: atlas.0.each_ref().map(Handle::id),
-            material: 0,
-        })
-    }
 }

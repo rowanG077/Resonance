@@ -16,29 +16,21 @@ use std::{
 const MAX_BYTES: u64 = 5 * 1024 * 1024;
 const ARCHIVES: usize = 4;
 const TAIL_BYTES: u64 = 64 * 1024;
-const TEXT_REPORTS: usize = 5;
+const RETAINED: usize = 5;
 
 /// A stable identity shared by text reports, native dumps and the session log.
-#[derive(Clone)]
-pub struct Reports(Arc<ReportState>);
-
-struct ReportState {
+#[derive(Default)]
+pub struct Reports {
     pub prefix: PathBuf,
-    header: String,
+    pub header: String,
     log: Option<FileLog>,
     sequence: AtomicUsize,
     _session: Option<File>,
 }
 
 impl Reports {
-    pub fn prefix(&self) -> &Path {
-        &self.0.prefix
-    }
     pub fn directory(&self) -> &Path {
-        self.0.prefix.parent().unwrap()
-    }
-    pub fn header(&self) -> &str {
-        &self.0.header
+        self.prefix.parent().unwrap()
     }
 
     pub fn error(&self, error: &anyhow::Error) {
@@ -49,11 +41,12 @@ impl Reports {
     }
 
     fn write(&self, reason: &str) {
-        let sequence = self.0.sequence.fetch_add(1, Ordering::Relaxed);
-        let path = self.0.prefix.with_extension(format!("{sequence}.txt"));
+        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
+        let extension = format!("{sequence}.txt");
+        let path = self.prefix.with_extension(&extension);
         // No logging framework or blocking logger lock in a panic hook. A panic
         // inside a formatter must not deadlock trying to acquire its own lock.
-        if let Some(log) = &self.0.log
+        if let Some(log) = &self.log
             && let Ok(mut state) = log.0.try_lock()
             && let Some(file) = state.as_mut()
             && file
@@ -66,9 +59,9 @@ impl Reports {
             *state = None;
         }
         match write_report(
-            self.prefix(),
-            &format!("{sequence}.txt"),
-            self.header(),
+            &self.prefix,
+            &extension,
+            &self.header,
             reason,
             &resonance_presentation::crash_context(),
         ) {
@@ -113,12 +106,16 @@ pub fn private_file(path: &Path) -> io::Result<File> {
 /// Keep an active session alive across both the game and its crash monitor.
 /// Cleanup uses an exclusive lock, so it cannot remove either process's files.
 pub fn hold_session(directory: &Path) -> io::Result<File> {
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(directory.join(".lock"))?;
+    let lock = open_lock(directory)?;
     lock.try_lock_shared().map_err(io::Error::other)?;
     Ok(lock)
+}
+
+fn open_lock(directory: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(directory.join(".lock"))
 }
 
 fn create_session(root: &Path, directory: &Path) -> io::Result<File> {
@@ -140,14 +137,25 @@ fn create_session(root: &Path, directory: &Path) -> io::Result<File> {
 }
 
 fn is_session(name: &std::ffi::OsStr) -> bool {
-    name.to_str()
-        .and_then(|name| name.strip_prefix("session-"))
-        .is_some_and(|identity| {
-            identity.split('-').count() == 2
-                && identity
-                    .split('-')
-                    .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-        })
+    let Some((stamp, pid)) = name
+        .to_str()
+        .and_then(|n| n.strip_prefix("session-")?.split_once('-'))
+    else {
+        return false;
+    };
+    [stamp, pid]
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn prune_older<K: Ord, T>(mut files: Vec<(K, T)>, remove: impl FnMut(T)) {
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let excess = files.len().saturating_sub(RETAINED);
+    files
+        .into_iter()
+        .take(excess)
+        .map(|(_, file)| file)
+        .for_each(remove);
 }
 
 /// Keep five completed crash sessions and five completed healthy sessions.
@@ -169,11 +177,7 @@ fn prune_sessions(current: &Path) {
             continue;
         }
         let path = entry.path();
-        let Ok(lock) = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path.join(".lock"))
-        else {
+        let Ok(lock) = open_lock(&path) else {
             continue;
         };
         if lock.try_lock().is_err() {
@@ -186,17 +190,15 @@ fn prune_sessions(current: &Path) {
                     .is_some_and(|name| name.starts_with("crash."))
             })
         });
-        sessions[usize::from(crashed)].push((entry.file_name(), path, lock));
+        sessions[usize::from(crashed)].push((entry.file_name(), (path, lock)));
     }
-    for group in &mut sessions {
-        group.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        let excess = group.len().saturating_sub(5);
-        for (_, path, lock) in group.drain(..excess) {
+    for group in sessions {
+        prune_older(group, |(path, lock)| {
             // Windows must release our handle before removing the directory.
             // Completed session directories are never reopened by a new game.
             drop(lock);
             let _ = fs::remove_dir_all(path);
-        }
+        });
     }
 }
 
@@ -206,7 +208,7 @@ pub fn prune_reports(prefix: &Path) {
         return;
     };
     if let Ok(entries) = fs::read_dir(directory) {
-        let mut reports: Vec<_> = entries
+        let reports = entries
             .flatten()
             .filter_map(|entry| {
                 let name = entry.file_name();
@@ -219,13 +221,9 @@ pub fn prune_reports(prefix: &Path) {
                 Some((sequence, entry.path()))
             })
             .collect();
-        reports.sort_unstable_by_key(|(sequence, _)| *sequence);
-        for (_, path) in reports
-            .iter()
-            .take(reports.len().saturating_sub(TEXT_REPORTS))
-        {
+        prune_older(reports, |path| {
             let _ = fs::remove_file(path);
-        }
+        });
     }
     prune_sessions(directory);
 }
@@ -243,8 +241,8 @@ pub fn log_tail(directory: &Path) -> String {
     String::from_utf8_lossy(&tail[tail.len().saturating_sub(TAIL_BYTES as usize)..]).into_owned()
 }
 
-pub fn init() -> Reports {
-    let fallback = resonance_persistence::default_directory()
+pub fn init() -> Arc<Reports> {
+    let fallback = resonance_formats::save::default_directory()
         .ok()
         .map(|root| root.join("logs"));
     init_with_fallback(Path::new("logs"), fallback.as_deref())
@@ -296,7 +294,7 @@ fn executable_image_base() -> usize {
     base
 }
 
-pub(super) fn init_at(root: &Path) -> Reports {
+pub(super) fn init_at(root: &Path) -> Arc<Reports> {
     init_with_fallback(root, None)
 }
 
@@ -314,38 +312,33 @@ fn open_session(root: &Path, name: &str) -> io::Result<(PathBuf, File, FileLog)>
     Ok((directory, lock, FileLog(Arc::new(Mutex::new(Some(log))))))
 }
 
-fn init_with_fallback(root: &Path, fallback: Option<&Path>) -> Reports {
+fn init_with_fallback(root: &Path, fallback: Option<&Path>) -> Arc<Reports> {
     let now = time::OffsetDateTime::now_utc();
     let name = format!(
         "session-{:020}-{}",
         now.unix_timestamp_nanos(),
         std::process::id()
     );
-    let mut opened = None;
-    for candidate in std::iter::once(root).chain(fallback.filter(|path| *path != root)) {
-        match open_session(candidate, &name) {
-            Ok(session) => {
-                if candidate != root {
-                    eprintln!(
-                        "Using fallback crash-report directory: {}",
-                        session.0.display()
-                    );
-                }
-                opened = Some(session);
-                break;
+    let mut candidates = std::iter::once(root).chain(fallback.filter(|path| *path != root));
+    let (directory, session, log) = candidates
+        .find_map(|candidate| {
+            let (directory, lock, log) = open_session(candidate, &name)
+                .inspect_err(|error| {
+                    eprintln!("Could not open session in {}: {error}", candidate.display())
+                })
+                .ok()?;
+            if candidate != root {
+                eprintln!(
+                    "Using fallback crash-report directory: {}",
+                    directory.display()
+                );
             }
-            Err(error) => {
-                eprintln!("Could not open session in {}: {error}", candidate.display());
-            }
-        }
-    }
-    let (directory, session, log) = match opened {
-        Some((directory, lock, log)) => (directory, Some(lock), Some(log)),
-        None => {
+            Some((directory, Some(lock), Some(log)))
+        })
+        .unwrap_or_else(|| {
             eprintln!("No writable crash-report directory; continuing with terminal logging");
             (root.join(name), None, None)
-        }
-    };
+        });
     prune_sessions(&directory);
     let mut app = App::new();
     if let Some(log) = &log {
@@ -387,13 +380,13 @@ fn init_with_fallback(root: &Path, fallback: Option<&Path>) -> Reports {
         "{header}Executable image base: {:#x}\n",
         executable_image_base()
     );
-    let reports = Reports(Arc::new(ReportState {
+    let reports = Arc::new(Reports {
         prefix,
         header,
         log,
         sequence: AtomicUsize::new(0),
         _session: session,
-    }));
+    });
     let previous = std::panic::take_hook();
     let panic_reports = reports.clone();
     std::panic::set_hook(Box::new(move |info| {
@@ -409,7 +402,7 @@ fn init_with_fallback(root: &Path, fallback: Option<&Path>) -> Reports {
     bevy::log::info!(
         "Starting session in {}\n{}",
         reports.directory().display(),
-        reports.header()
+        reports.header
     );
     reports
 }
@@ -461,10 +454,7 @@ impl RollingFile {
     fn open(directory: &Path, max_bytes: u64, archives: usize) -> io::Result<Self> {
         assert!(max_bytes > 0 && archives > 0);
         fs::create_dir_all(directory)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(directory.join("resonance.log"))?;
+        let file = Self::active(directory)?;
         let bytes = file.metadata()?.len();
         Ok(Self {
             directory: directory.to_owned(),
@@ -473,6 +463,13 @@ impl RollingFile {
             max_bytes,
             archives,
         })
+    }
+
+    fn active(directory: &Path) -> io::Result<File> {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(directory.join("resonance.log"))
     }
 
     fn path(&self, archive: usize) -> PathBuf {
@@ -490,12 +487,7 @@ impl RollingFile {
         for archive in (0..self.archives).rev() {
             ignore_missing(fs::rename(self.path(archive), self.path(archive + 1)))?;
         }
-        self.file = Some(
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.path(0))?,
-        );
+        self.file = Some(Self::active(&self.directory)?);
         self.bytes = 0;
         Ok(())
     }

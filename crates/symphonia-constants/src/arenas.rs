@@ -1,91 +1,31 @@
 //! Known physical battle arenas. The mapping remains editable after cooking.
-ids! {
-    pub enum ArenaId: u16 {
-        SharedOpenGround = 0 => "shared-open-ground",
-        SylvarantGrassland = 1 => "sylvarant-grassland",
-        SylvarantForest = 2 => "sylvarant-forest",
-        SylvarantBeach = 3 => "sylvarant-beach",
-        SylvarantDesert = 5 => "sylvarant-desert",
-        TetheallaRoadAndBridge = 6 => "tethealla-road-and-bridge",
-        TetheallaGrassland = 7 => "tethealla-grassland",
-        TetheallaForest = 8 => "tethealla-forest",
-        TetheallaBeach = 9 => "tethealla-beach",
-        TetheallaMountains = 10 => "tethealla-mountains",
-        TetheallaWasteland = 11 => "tethealla-wasteland",
-        TetheallaSnowfield = 12 => "tethealla-snowfield",
-        IseliaClassroom = 13 => "iselia-classroom",
-        Iselia = 14 => "iselia",
-        Triet = 15 => "triet",
-        Palmacosta1 = 16 => "palmacosta-1",
-        Palmacosta2 = 17 => "palmacosta-2",
-        Asgard = 18 => "asgard",
-        Unidentified019 = 19 => "unidentified-019",
-        Meltokio1 = 20 => "meltokio-1",
-        AltessasHouse = 21 => "altessas-house",
-        HumanRanch = 24 => "human-ranch",
-        IseliaHumanRanch = 25 => "iselia-human-ranch",
-        MartelTemple1 = 26 => "martel-temple-1",
-        MartelTemple2 = 27 => "martel-temple-2",
-        SylvarantBase1 = 28 => "sylvarant-base-1",
-        SylvarantBase2 = 29 => "sylvarant-base-2",
-        TrietRuins1 = 30 => "triet-ruins-1",
-        TrietRuins2 = 31 => "triet-ruins-2",
-        OssaTrail1 = 32 => "ossa-trail-1",
-        OssaTrail2 = 33 => "ossa-trail-2",
-        ThodaGeyser1 = 34 => "thoda-geyser-1",
-        ThodaGeyser2 = 35 => "thoda-geyser-2",
-        BalacrufMausoleum1 = 36 => "balacruf-mausoleum-1",
-        BalacrufMausoleum2 = 37 => "balacruf-mausoleum-2",
-        AsgardRanch = 38 => "asgard-ranch",
-        Unidentified039 = 39 => "unidentified-039",
-        TowerOfMana1 = 40 => "tower-of-mana-1",
-        TowerOfMana2 = 41 => "tower-of-mana-2",
-        TowerOfSalvation5 = 43 => "tower-of-salvation-5",
-        FoojiMountains = 44 => "fooji-mountains",
-        TetheallaBridge = 45 => "tethealla-bridge",
-        GaoracchiaForest = 46 => "gaoracchia-forest",
-        TetheallaBase1 = 47 => "tethealla-base-1",
-        TetheallaBase2 = 48 => "tethealla-base-2",
-        FlyingDragon = 49 => "flying-dragon",
-        Unidentified050 = 50 => "unidentified-050",
-        ToizeValleyMine1 = 51 => "toize-valley-mine-1",
-        ToizeValleyMine2 = 52 => "toize-valley-mine-2",
-        YmirForest = 53 => "ymir-forest",
-        TowerOfSalvation1 = 54 => "tower-of-salvation-1",
-        TowerOfSalvation2 = 55 => "tower-of-salvation-2",
-        Heimdall1 = 56 => "heimdall-1",
-        Unidentified058 = 58 => "unidentified-058",
-        Unidentified059 = 59 => "unidentified-059",
-        MithosFinalBattle1 = 60 => "mithos-final-battle-1",
-        MithosFinalBattle2 = 61 => "mithos-final-battle-2",
-        TempleOfIce1 = 62 => "temple-of-ice-1",
-        TempleOfIce2 = 63 => "temple-of-ice-2",
-        TempleOfLightning1 = 64 => "temple-of-lightning-1",
-        TempleOfLightning2 = 65 => "temple-of-lightning-2",
-        TempleOfEarth1 = 66 => "temple-of-earth-1",
-        TempleOfEarth2 = 67 => "temple-of-earth-2",
-        TempleOfDarkness1 = 68 => "temple-of-darkness-1",
-        TempleOfDarkness2 = 69 => "temple-of-darkness-2",
-        Unidentified070 = 70 => "unidentified-070",
-        TowerOfSalvation3 = 71 => "tower-of-salvation-3",
-        HumanRanches = 72 => "human-ranches",
-        Niflheim = 73 => "niflheim",
-        IseliaForest = 76 => "iselia-forest",
-        Heimdall2 = 77 => "heimdall-2",
-        PalmacostaRanchAndSylvarantBase = 79 => "palmacosta-ranch-and-sylvarant-base",
-        Meltokio2 = 83 => "meltokio-2",
-        Meltokio3 = 84 => "meltokio-3",
-        OtherworldlyGate = 85 => "otherworldly-gate",
-        ThodaGeyser3 = 86 => "thoda-geyser-3",
-        Mizuho = 87 => "mizuho",
-        TowerOfSalvation4 = 88 => "tower-of-salvation-4",
-        IslandRanch1 = 89 => "island-ranch-1",
-        IslandRanch2 = 90 => "island-ranch-2",
-        IslandRanch3 = 91 => "island-ranch-3",
-        Unidentified092 = 92 => "unidentified-092",
-        LatheonGorge1 = 93 => "latheon-gorge-1",
-        LatheonGorge2 = 94 => "latheon-gorge-2",
-        Ozette = 95 => "ozette",
-        TowerOfSalvation6 = 96 => "tower-of-salvation-6",
+asset_schema_derive::catalogue! {
+    pub enum ArenaId: u16 named {
+        0..=3: SharedOpenGround, SylvarantGrassland, SylvarantForest, SylvarantBeach;
+        5..=8: SylvarantDesert, TetheallaRoadAndBridge, TetheallaGrassland, TetheallaForest;
+        9: TetheallaBeach;
+        10..=13: TetheallaMountains, TetheallaWasteland, TetheallaSnowfield, IseliaClassroom;
+        14..=19: Iselia, Triet, Palmacosta1, Palmacosta2, Asgard, Unidentified019;
+        20..=21: Meltokio1, AltessasHouse;
+        24..=28: HumanRanch, IseliaHumanRanch, MartelTemple1, MartelTemple2, SylvarantBase1;
+        29: SylvarantBase2;
+        30..=35: TrietRuins1, TrietRuins2, OssaTrail1, OssaTrail2, ThodaGeyser1, ThodaGeyser2;
+        36..=39: BalacrufMausoleum1, BalacrufMausoleum2, AsgardRanch, Unidentified039;
+        40..=41: TowerOfMana1, TowerOfMana2;
+        43..=46: TowerOfSalvation5, FoojiMountains, TetheallaBridge, GaoracchiaForest;
+        47..=49: TetheallaBase1, TetheallaBase2, FlyingDragon;
+        50..=53: Unidentified050, ToizeValleyMine1, ToizeValleyMine2, YmirForest;
+        54..=56: TowerOfSalvation1, TowerOfSalvation2, Heimdall1;
+        58..=59: Unidentified058, Unidentified059;
+        60..=63: MithosFinalBattle1, MithosFinalBattle2, TempleOfIce1, TempleOfIce2;
+        64..=67: TempleOfLightning1, TempleOfLightning2, TempleOfEarth1, TempleOfEarth2;
+        68..=69: TempleOfDarkness1, TempleOfDarkness2;
+        70..=73: Unidentified070, TowerOfSalvation3, HumanRanches, Niflheim;
+        76..=77: IseliaForest, Heimdall2;
+        79: PalmacostaRanchAndSylvarantBase;
+        83..=88: Meltokio2, Meltokio3, OtherworldlyGate, ThodaGeyser3, Mizuho, TowerOfSalvation4;
+        89: IslandRanch1;
+        90..=94: IslandRanch2, IslandRanch3, Unidentified092, LatheonGorge1, LatheonGorge2;
+        95..=96: Ozette, TowerOfSalvation6;
     }
 }

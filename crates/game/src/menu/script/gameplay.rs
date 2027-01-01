@@ -7,10 +7,7 @@ use resonance_content::{
     overworld::PartyCharacter,
     resources::{Key as ResourceKey, Resource},
 };
-use resonance_events::{
-    ResourceLibrary, SavedProgress,
-    party::{Member, Party, Stats},
-};
+use resonance_events::{SavedProgress, party::Stats};
 use symphonia_script::authored::{
     TextReferenceKind,
     Type::{Bool, I32},
@@ -27,148 +24,122 @@ const ITEM_TEXT: Type = Type::TextReference {
 const CHARACTER: Type = Type::Asset("game::characters::Character");
 pub(super) const ITEM: Type = Type::Asset("game::items::Item");
 
-const SUMMARY: Type =
-    record!("game::party::Summary", members, inventory, locked: Bool, gald, battles, combo, active);
 pub(super) const ACTOR: Type = variants!(
     "game::party::Actor",
     Formation(I32) = 0,
     Member(I32) = 1,
     BattleActor(I32) = 2
 );
-pub(super) const MEMBER: Type = record! {
-    "game::party::Member", position, level, leader: Bool, hp, max_hp, tp, max_tp,
-    name: TEXT, balance, experience, to_next, role, dual: Bool, battle_form: Bool, index, can_lead: Bool,
-};
-const EQUIPMENT: Type = record! {
-    "game::party::Equipment", offers_thrust: Bool, doll: Bool, stats: STATS, slots, equipped: Type::Array { element: &I32, len: 7 }
-};
-pub(super) const ELEMENTS: Type = record! {
-    "game::party::ElementTraits", attack, water, wind, fire, earth, lightning, ice, light, darkness,
-};
-
-pub(super) fn elements(attack: Option<Element>, resistance: [i32; 8]) -> [i32; 9] {
-    let mut result = [attack.map_or(-1, |e| e as i32); 9];
-    result[1..].copy_from_slice(&resistance);
-    result
+menu_record! {
+    pub(super) ELEMENTS = party::ElementTraits;
+    fn elements(attack: Option<Element>, resistance: [i32; 8]) {
+        let [water, wind, fire, earth, lightning, ice, light, darkness] = resistance;
+    } -> {
+        attack = attack.map_or(-1, |e| e as i32),
+        water, wind, fire, earth, lightning, ice, light, darkness,
+    }
 }
 
 // A shortcut can name an off-roster member. Battle actor order is independent
 // of field formation and its stats use the encounter's equipment snapshot.
-pub(super) fn actor<'a>(h: &'a impl read::Read, a: &[i32]) -> Result<&'a Member, String> {
+pub(super) fn resolve_actor<'a>(h: &'a impl read::Read, a: &[i32]) -> Reply<&'a Member> {
     let slot = a[1] as usize;
     let party = h.party()?;
     match a[0] {
         0 => party.formation.get(slot).and_then(|key| party.member(key)),
         1 => party.members.get(slot),
         2 => {
-            let page = h.roster()?;
-            if !page.battle() {
-                return Err("not a battle roster".into());
-            }
-            return page.target_member(slot).map_err(|e| e.to_string());
+            let page = h.roster(Service::Tech)?;
+            reject!(!page.battle(), "not a battle roster");
+            return page.target_member(slot).script();
         }
         _ => None,
     }
     .ok_or_else(|| "invalid party actor".into())
 }
 
-fn actor_stats(h: &impl read::Read, a: &[i32], member: &Member) -> Result<Stats, String> {
+fn actor_stats(h: &impl read::Read, a: &[i32], member: &Member) -> Reply<Stats> {
     if a[0] == 2 {
         return h
-            .roster()?
-            .target_stats(a[1] as usize, h.projection())
-            .map_err(|e| e.to_string());
+            .roster(Service::Tech)?
+            .target_stats(a[1] as usize)
+            .script();
     }
     Ok(h.projection().member(h.data()?, member))
 }
 
 fn next(h: &impl read::Read, m: &Member) -> u32 {
-    h.experience()
-        .get(usize::from(m.level) + 1)
+    h.session()
+        .ok()
+        .and_then(|s| s.experience.get(usize::from(m.level) + 1))
         .copied()
         .unwrap_or(m.experience)
 }
 
-pub(super) fn member(
-    h: &impl read::Read,
-    t: &mut symphonia_script::stdlib::TextStore,
-    party: &Party,
-    m: &Member,
-) -> Reply {
-    let [max_hp, max_tp] = m.maximum_vitals();
-    let library = h.library();
-    let characters = library.and_then(|l| l.catalogue::<characters::Entry>().ok());
-    let role = characters.and_then(|entries| entries.get(&m.character).ok()?.native_role);
-    // The title browser has artwork but no live party. Data-only hosts can
-    // still provide the localized name from the character catalogue.
-    let name = if let Some(name) = m.saved_name(h.font()) {
-        name.into_owned()
-    } else {
-        characters
-            .and_then(|entries| {
-                let i = entries.resolve(&m.character).ok()?;
-                h.art()?.sprites.names.get(i)
-            })
-            .or_else(|| h.text_data().ok()?.initial_names.get(&m.character))
-            .cloned()
-            .unwrap_or_else(|| m.character.to_string())
-    };
-    let position = party.formation.iter().position(|key| key == &m.character);
-    Ok(NativeResult::Values(vec![
-        position.map_or(-1, |i| i as i32),
-        m.level.into(),
-        (party.field_leader.as_ref() == Some(&m.character)).into(),
-        m.hp.into(),
-        max_hp.into(),
-        m.tp.into(),
-        max_tp.into(),
-        t.insert(name)?,
-        m.active_balance().into(),
-        m.experience as i32,
-        next(h, m).saturating_sub(m.experience) as i32,
-        role.map_or(-1, |r| r.index() as i32),
-        (role == Some(PartyCharacter::Lloyd)).into(),
-        m.battle_form().is_some().into(),
-        party.member_index(&m.character)? as i32,
-        (position.is_some() && m.can_lead_field()).into(),
-    ]))
+menu_record! {
+    pub(super) MEMBER = party::Member;
+    fn member(
+        h: &impl read::Read, t: &mut symphonia_script::stdlib::TextStore,
+        party: &Party, m: &Member,
+    ) {
+        let [max_hp, max_tp] = m.maximum_vitals();
+        let library = h.library();
+        let characters = library.and_then(|l| l.catalogue::<characters::Entry>().ok());
+        let role = characters.and_then(|entries| entries.get(&m.character).ok()?.native_role);
+        // The title browser has artwork but no live party. Data-only hosts can
+        // still provide the localized name from the character catalogue.
+        let name = if let Some(name) = m.saved_name(h.font()) {
+            name.into_owned()
+        } else {
+            characters
+                .and_then(|entries| {
+                    let i = entries.resolve(&m.character).ok()?;
+                    h.art()?.sprites.names.get(i)
+                })
+                .or_else(|| h.text_data().ok()?.initial_names.get(&m.character))
+                .cloned()
+                .unwrap_or_else(|| m.character.to_string())
+        };
+        let position = party.formation.iter().position(|key| key == &m.character);
+    } -> {
+        position = position.map_or(-1, |i| i as i32),
+        level = m.level, leader: Bool = party.field_leader.as_ref() == Some(&m.character),
+        hp = m.hp, max_hp, tp = m.tp, max_tp,
+        name: TEXT = t.insert(name)?, balance = m.active_balance(),
+        experience = m.experience as i32,
+        to_next = next(h, m).saturating_sub(m.experience) as i32,
+        role = role.map_or(-1, |r| r.index() as i32),
+        dual: Bool = role == Some(PartyCharacter::Lloyd),
+        battle_form: Bool = m.battle_form().is_some(),
+        index = party.member_index(&m.character)? as i32,
+        can_lead: Bool = position.is_some() && m.can_lead_field(),
+    }
 }
 
-pub(super) const STATS: Type = record! {
-    "game::party::Stats",
-    max_hp, max_tp, strength, slash, thrust, defense, intelligence, accuracy, evasion, luck,
-};
-
-pub(super) fn stats(value: Stats) -> NativeResult {
-    NativeResult::Values(stat_fields(value).into())
+menu_record! {
+    pub(super) STATS = party::Stats;
+    fn stat_fields(s: Stats) {} -> {
+        max_hp = s.hp, max_tp = s.tp, strength = s.strength,
+        slash = s.slash, thrust = s.thrust, defense = s.defense,
+        intelligence = s.intelligence, accuracy = s.accuracy, evasion = s.evasion, luck = s.luck,
+    }
 }
 
-pub fn stat_fields(value: Stats) -> [i32; 10] {
-    [
-        value.hp.into(),
-        value.tp.into(),
-        value.strength.into(),
-        value.slash.into(),
-        value.thrust.into(),
-        value.defense.into(),
-        value.intelligence.into(),
-        value.accuracy.into(),
-        value.evasion.into(),
-        value.luck.into(),
-    ]
+pub(super) fn stats(value: Stats) -> Reply {
+    values(stat_fields(value)?)
 }
 
-fn asset<T: Resource>(key: &ResourceKey<T>) -> Result<NativeResult, String> {
-    Ok(NativeResult::Resource(ResourceLibrary::asset(key)))
+fn asset<T: Resource>(key: &ResourceKey<T>) -> Reply {
+    Ok(NativeResult::value(key.script_value()))
 }
 
 /// The saved words include the VM's temporary prefix. Reading any portion of
 /// a resource cell as an integer must fail just as it would in the field VM.
-fn story_global(progress: &SavedProgress, index: i32) -> Result<i32, String> {
+fn story_global(progress: &SavedProgress, index: i32) -> Reply<i32> {
     let address = symphonia_script::scenario::global_address(i64::from(index))
         .ok_or("invalid story global index")?;
     if progress.script_assets.iter().any(|cell| {
-        cell.offset < address + 4 && cell.offset.saturating_add(u16::from(cell.width)) > address
+        cell.offset < address + 4 && cell.end() > usize::from(address)
     }) {
         return Err(format!("story global {index} contains a resource"));
     }
@@ -179,176 +150,130 @@ fn story_global(progress: &SavedProgress, index: i32) -> Result<i32, String> {
         .ok_or_else(|| "missing story global".into())
 }
 
-pub(super) trait PartyRead: read::Read {
-    fn game_key<T: Resource>(&self, value: &NativeValue) -> Result<ResourceKey<T>, String> {
-        let asset = value
-            .asset_ref()
-            .ok_or("menu resource requires a full key")?;
-        if asset.family != T::FAMILY {
-            return Err(format!("expected {}", T::FAMILY));
-        }
-        ResourceKey::new(asset.key.clone()).map_err(|error| error.to_string())
-    }
+pub(super) fn game_key<T: Resource>(value: &NativeValue) -> Reply<ResourceKey<T>> {
+    let asset = value
+        .asset_ref()
+        .ok_or("menu resource requires a full key")?;
+    reject!(asset.family != T::FAMILY, format!("expected {}", T::FAMILY));
+    ResourceKey::new(asset.key.clone()).script()
+}
 
-    fn formation_member(&self, value: &NativeValue) -> Result<(usize, &Member), String> {
-        let key = self.game_key::<characters::Entry>(value)?;
-        let party = self.party()?;
-        let position = party
-            .formation
-            .iter()
-            .position(|k| k == &key)
-            .ok_or_else(|| format!("{key} is not in the formation"))?;
-        Ok((position, &party.members[party.member_index(&key)?]))
-    }
-
-    fn game_character(&self, value: &NativeValue) -> Result<&Member, String> {
-        Ok(self.formation_member(value)?.1)
+impl Host<'_> {
+    pub(super) fn game_character(&self, value: &NativeValue) -> Reply<characters::Key> {
+        let key = game_key::<characters::Entry>(value)?;
+        let party = read::Read::party(self)?;
+        reject!(
+            !party.formation.contains(&key),
+            format!("{key} is not in the formation")
+        );
+        party.member_index(&key)?;
+        Ok(key)
     }
 }
 
-impl<T: read::Read> PartyRead for T {}
-
 menu_reads! {
-    text::character(character: CHARACTER) -> CHARACTER_TEXT => values |_, a| {
-        Ok(NativeResult::Resource(a[0].clone()))
+    text::character(character: CHARACTER) -> CHARACTER_TEXT => values |_| {
+        Ok(NativeResult::value(character.clone()))
     };
-    text::item(item: ITEM) -> ITEM_TEXT => values |_, a| Ok(NativeResult::Resource(a[0].clone()));
-    party::formation_at(position) -> CHARACTER => |h, a| {
-        asset(h.party()?.formation.get(a[0] as usize).ok_or("invalid formation index")?)
+    text::item(item: ITEM) -> ITEM_TEXT => values |_| { Ok(NativeResult::value(item.clone())) };
+    party::formation_at(position: usize) -> CHARACTER => |party = party()| {
+        asset(party.formation.get(position).ok_or("invalid formation index")?)
     };
-    party::position(character: CHARACTER) -> I32 => values |h, a| {
-        let key = h.game_key::<characters::Entry>(&a[0])?;
-        scalar(h.party()?.formation.iter().position(|k| k == &key).map_or(-1, |i|i as i32))
+    party::position(character: CHARACTER) -> I32 => values |h| {
+        let key = game_key::<characters::Entry>(character)?;
+        index_of(&h.party()?.formation, &key)
     };
-    party::member(actor: ACTOR) -> MEMBER => |h, a, t| {
-        let who = actor(h,a)?;
+    party::member(actor: [ACTOR]) -> MEMBER => |h, t| {
+        let who = resolve_actor(h, actor)?;
         let party = h.party()?;
-        member(h,t,party,who)
+        member(h, t, party, who)?
     };
-    party::stats(actor: ACTOR) -> STATS => |h, a| {
-        Ok(stats(actor_stats(h, a, actor(h, a)?)?))
+    party::stats(actor: [ACTOR]) -> STATS => |h| {
+        stats(actor_stats(h, actor, resolve_actor(h, actor)?)?)
     };
-    party::equipment(actor: ACTOR) -> EQUIPMENT => |h, a| {
+    party::equipment(actor: [ACTOR]) => |h| {
         use crate::menu::equipment::{offers_thrust, slot_count};
-        let m = actor(h,a)?;
+        let m = resolve_actor(h, actor)?;
         let data = h.data()?;
         let session = h.session()?;
-        let mut fields = vec![
-            offers_thrust(session,m).map_err(|e| e.to_string())?.into(),m.narikiri_doll.is_some().into()
-        ];
-        fields.extend(stat_fields(actor_stats(h, a, m)?));
-        fields.push(slot_count(session,false) as i32);
-        for slot in 0..7 {
-            fields.push(items::optional_id(data, m.equipped(slot))?);
-        }
-        Ok(NativeResult::Values(fields))
+        let thrust = offers_thrust(session, m).script()?;
+        let stats = actor_stats(h, actor, m)?;
+        let equipped = indexed::<7, _>(|slot| items::optional_id(data, m.equipped(slot)))?;
+    } -> Equipment {
+        offers_thrust: Bool = thrust,
+        doll: Bool = m.doll.is_some(),
+        stats: STATS = stat_fields(stats)?,
+        slots = slot_count(session, false) as i32, equipped: [I32; 7],
     };
-    party::summary() -> SUMMARY => |h, _| {
-        let party = h.party()?;
-        Ok(NativeResult::Values(vec![
-            i32::try_from(party.formation.len()).map_err(|_| "formation too large")?,
-            i32::try_from(party.items.len()).map_err(|_| "inventory too large")?,
-            party.leader_locked.into(),
-            i32::try_from(party.gald).map_err(|_| "invalid gald value")?,
-            party.battles.total.into(),
-            party.battles.maximum_combo.into(),
-            party.formation.len().min(crate::menu::VISIBLE_PARTY) as i32,
-        ]))
+    party::summary() => |party = party()| {
+    } -> Summary {
+        members = i32::try_from(party.formation.len()).map_err(|_| "formation too large")?,
+        inventory = i32::try_from(party.items.len()).map_err(|_| "inventory too large")?,
+        locked: Bool = party.leader_locked,
+        gald = i32::try_from(party.gald).map_err(|_| "invalid gald value")?,
+        battles = party.battles.total,
+        combo = party.battles.maximum_combo,
+        active = party.formation.len().min(crate::menu::VISIBLE_PARTY) as i32,
     };
-    party::inventory_at(index) -> ITEM => |h, a| {
-        asset(
-            h.party()?
-                .items
-                .keys()
-                .nth(a[0] as usize)
-                .ok_or("invalid inventory index")?,
-        )
+    party::inventory_at(index: usize) -> ITEM => |party = party()| {
+        asset(party.items.keys().nth(index).ok_or("invalid inventory index")?)
     };
 }
 
 impl Host<'_> {
-    pub(super) fn live_party(&self) -> Result<&Party, String> {
+    pub(super) fn live_party(&self) -> Reply<&Party> {
         self.menu
             .has_party()
             .then(|| self.menu.party())
             .ok_or_else(|| "no menu party".into())
     }
 
-    pub(super) fn saved(&self) -> Result<&SavedProgress, String> {
-        Ok(self
-            .menu
-            .checkpoint
-            .as_ref()
-            .ok_or("menu has no active checkpoint")?
-            .progress())
+    pub(super) fn saved(&self) -> Reply<&SavedProgress> {
+        self.menu
+            .progress()
+            .ok_or_else(|| "menu has no active checkpoint".into())
     }
 
-    fn staged_party(&mut self) -> Result<&mut Party, String> {
-        self.stage_party()?;
-        Ok(&mut self
-            .menu
-            .checkpoint
-            .as_mut()
-            .ok_or("missing party checkpoint")?
-            .progress_mut()
-            .party)
+    fn staged_party(&mut self) -> Reply<&mut Party> {
+        let menu = self.stage_party()?;
+        let cp = menu.checkpoint.as_mut().ok_or("missing party checkpoint")?;
+        menu.party_changed = true;
+        Ok(&mut cp.progress_mut().party)
     }
 }
 
 menu_api! {
-    story::flag(id) -> Bool => values |h, a| {
-        let id = u16::try_from(a[0].as_scalar()?).map_err(|_| "invalid event flag")?;
-        scalar(h.saved()?.event_flags.contains(&id))
+    story::flag(id) -> Bool => |h| {
+        let id = u16::try_from(id).map_err(|_| "invalid event flag")?;
+        h.saved()?.event_flags.contains(&id)
     };
-    story::named_flag(name: Type::String) -> Bool => values |h, a| {
-        scalar(
-            h.live_party()?
-                .travel
-                .named_flags
-                .contains(h.string(&a[0])?),
-        )
+    story::named_flag(name: Type::String) -> Bool => values |h| {
+        h.live_party()?.travel.named_flags.contains(h.string(name)?)
     };
-    story::global(index) -> I32 => values |h, a| {
-        scalar(story_global(h.saved()?, a[0].as_scalar()?)?)
-    };
-    story::synopsis(id) -> I32 => values |h, a| {
-        let id = u8::try_from(a[0].as_scalar()?)
+    story::global(index) -> I32 => |h| { story_global(h.saved()?, index)? };
+    story::synopsis(id) -> I32 => |h| {
+        let id = u8::try_from(id)
             .ok()
             .filter(|id| *id <= 200)
             .ok_or("invalid synopsis record")?;
-        scalar(
-            h.saved()?
-                .event_records
-                .get(&id)
-                .map_or(0, |record| record.value),
-        )
+        h.saved()?.event_records.get(&id).map_or(0, |record| record.value)
     };
-    party::exchange(first, second) -> Bool => |h, a| {
-        let (first, second) = (a[0] as usize, a[1] as usize);
+    party::exchange(first: usize, second: usize) -> Bool => |h| {
         let count = h.saved()?.party.formation.len();
-        if first == second || first >= count || second >= count {
-            return scalar(false);
-        }
+        reject!(first == second || first >= count || second >= count);
         h.staged_party()?.formation.swap(first, second);
-        h.menu.party_changed = true;
-        scalar(true)
+        true
     };
-    party::set_leader(position) -> Bool => |h, a| {
+    party::set_leader(position: usize) -> Bool => |h| {
         let party = &h.saved()?.party;
-        let Some(who) = party.formation.get(a[0] as usize) else {
+        let Some(who) = party.formation.get(position) else {
             return scalar(false);
         };
-        if party.leader_locked || !party.member(who).is_some_and(Member::can_lead_field)
-        {
-            return scalar(false);
-        }
+        reject!(party.leader_locked || !party.member(who).is_some_and(Member::can_lead_field));
         h.staged_party()?.field_leader = Some(who.clone());
-        h.menu.party_changed = true;
-        scalar(true)
+        true
     };
-    party::selecting() -> Bool => |h, _| {
-        scalar(matches!(h.menu.page(), Page::Character | Page::Party))
-    };
+    party::selecting() -> Bool => |h| { matches!(h.menu.page(), Page::Character | Page::Party) };
 }
 
 #[cfg(test)]
@@ -364,24 +289,17 @@ mod tests {
     fn global_reads_exclude_temporaries_and_overlapping_resource_cells() {
         let mut progress = FieldCheckpoint::fixture().progress;
         progress.script_globals[16] = -42;
-        assert_eq!(story_global(&progress, 0), Ok(-42));
-        assert!(story_global(&progress, -1).is_err());
-        assert!(
-            story_global(
-                &progress,
-                symphonia_script::scenario::STORY_GLOBAL_COUNT.into()
-            )
-            .is_err()
+        observe!("story globals";
+            story_global(&progress, 0) => Ok(-42);
+            story_global(&progress, -1).is_err();
+            story_global(&progress, symphonia_script::scenario::STORY_GLOBAL_COUNT.into()).is_err();
         );
         progress
             .script_assets
-            .push(resonance_events::SavedAssetCell {
+            .push(resonance_events::AssetCell {
                 offset: 0x47,
-                width: 2,
-                asset: ResourceLibrary::asset(&item(1))
-                    .asset_ref()
-                    .unwrap()
-                    .clone(),
+                width: symphonia_script::Width::S16,
+                asset: item(1).reference().into(),
             });
         assert!(story_global(&progress, 1).is_err());
         assert!(story_global(&progress, 2).is_err());
@@ -389,13 +307,13 @@ mod tests {
     }
 
     fn task(source: &str) -> Menu {
-        let sources = BTreeMap::from([("screen".into(), source.into())]);
-        let program = Arc::new(
-            symphonia_script_compiler::compile("screen", &sources, &native_declarations())
-                .unwrap()
-                .program,
-        );
-        let (session, mut data, mut party) = fixture();
+        let mut catalog = Catalog::fixture(&menu_pack! {
+            screen "test" => "screen";
+            script "screen" => source;
+        })
+        .unwrap();
+        let (mut session, mut party) = fixture();
+        let data = crate::menu_fixture::rules_mut(&mut session);
         let gel = data.items.get_mut(&item(3)).unwrap();
         gel.field_usable = true;
         gel.field_use = Some(resonance_content::menu_data::ItemUse::Recover {
@@ -406,15 +324,11 @@ mod tests {
         // Formation order is intentionally different from roster order.
         party.formation.swap(0, 1);
         party.members[1].hp = 12;
-        party.items = BTreeMap::from([(item(2), 1), (item(3), 1)]);
+        party.items = [(item(2), 1), (item(3), 1)].into();
         party.travel.named_flags.insert("test/won".into());
         let key = Key::new("menus/test").unwrap();
-        let catalog = Catalog {
-            programs: BTreeMap::from([(key.clone(), program)]),
-            library: session.namespace.clone(),
-            ..Default::default()
-        };
-        let mut menu = field_menu(Page::Main, (session, data, party), Some(Arc::new(catalog)));
+        catalog.library = Some(session.namespace.clone());
+        let mut menu = field_menu(Page::Main, (session, party), Some(Arc::new(catalog)));
         let progress = menu.checkpoint.as_mut().unwrap().progress_mut();
         progress.event_flags.insert(99);
         progress.script_globals[20] = 75;
@@ -422,10 +336,7 @@ mod tests {
             17,
             resonance_events::EventRecord {
                 value: 2,
-                extra: 0,
-                tick: 0,
-                level: None,
-                recorded_at: None,
+                ..crate::menu_fixture::record(0)
             },
         );
         menu.open_root(key, crate::menu::script::catalog::Caller::Engine, None)
@@ -494,7 +405,7 @@ mod tests {
         assert_eq!(party.formation[0], character(1));
         assert_eq!(party.field_leader, Some(character(2)));
         assert_eq!(party.members[1].equipped(0), Some(&item(2)));
-        assert_eq!(party.items, BTreeMap::from([(item(1), 1)]));
+        assert_eq!(*party.items, BTreeMap::from([(item(1), 1)]));
         menu.step(Default::default());
         assert_eq!(menu.script_result(), 42);
     }
@@ -517,12 +428,11 @@ mod tests {
         );
         menu.party_mut().items.insert(item(1), 20);
         let original = serde_json::to_value(menu.party()).unwrap();
-        assert_eq!(
-            menu.step(Default::default()),
-            Some(ServiceCue::Confirm.raw())
+        observe!("combined party services";
+            menu.step(Default::default()) => Some(ServiceCue::Confirm.raw());
+            serde_json::to_value(menu.party()).unwrap() => original;
+            !menu.party_changed;
         );
-        assert_eq!(serde_json::to_value(menu.party()).unwrap(), original);
-        assert!(!menu.party_changed);
     }
 
     #[test]
@@ -585,13 +495,7 @@ mod tests {
             }
         "#,
         );
-        let handle = menu
-            .resources
-            .as_ref()
-            .unwrap()
-            .data
-            .item_ui_handle(&item(2))
-            .unwrap();
+        let handle = menu.data().item_ui_handle(&item(2)).unwrap();
         menu.ui.set("screen::item", handle.into());
         menu.prime().unwrap();
         assert_eq!(
@@ -626,16 +530,12 @@ mod tests {
         "#,
         );
         assert_eq!(menu.step(Default::default()), Some(ServiceCue::Error.raw()));
-        let error = menu.take_failure().unwrap();
-        assert!(
-            format!("{error:#}").contains("unavailable equipment slot"),
-            "{error:#}"
-        );
+        menu.expect_fault("unavailable equipment slot");
         assert!(!menu.party_changed);
         let party = menu.party();
         assert_eq!(party.formation[0], character(2));
         assert_eq!(party.members[1].hp, 12);
         assert_eq!(party.members[1].equipped(0), Some(&item(1)));
-        assert_eq!(party.items, BTreeMap::from([(item(2), 1), (item(3), 1)]));
+        assert_eq!(*party.items, BTreeMap::from([(item(2), 1), (item(3), 1)]));
     }
 }

@@ -93,15 +93,11 @@ mod tests {
         field.progress.party.items.insert(item.clone(), 1);
         field.progress.party.found_items.insert(item.clone());
         field.progress.party.recent_items = vec![item];
-        let state = resonance_content::overworld::TravelState {
-            world: resonance_content::overworld::World::Sylvarant,
-            position: resonance_content::overworld::Position::from_map([9770., 23500., 0.])?,
-            heading: 0.,
-            camera_yaw: 0.,
-            alternate_perspective: false,
-            map_display: Default::default(),
-            mount: resonance_content::overworld::Mount::Rheairds,
+        use resonance_content::overworld::{Mount, Position, TravelState, World};
+        let state = TravelState {
+            mount: Mount::Rheairds,
             altitude: 600.,
+            ..TravelState::standing(World::Sylvarant, Position::from_map([9770., 23500., 0.])?)
         };
         let mut progress = field.progress.clone();
         progress.party.travel.overworld = Some(state.clone());

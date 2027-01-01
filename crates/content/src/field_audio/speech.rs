@@ -1,35 +1,14 @@
 //! Voices use named takes, standalone FLAC files or exact silence clocks.
-use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
+use crate::prelude::*;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq, Eq)]
 #[serde(untagged)]
 pub enum Source {
     Wave(#[asset_schema(as = "crate::media::links::Voice")] String),
     Silence { silence: Clock },
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
-pub struct Clock {
-    pub frames: u32,
-    pub sample_rate: u32,
-    pub channels: u16,
-}
-
-impl Clock {
-    pub fn validate(self) -> Result<()> {
-        ensure!(
-            (1..=super::MAX_VOICE_FRAMES).contains(&self.frames)
-                && crate::field_audio::VOICE_RATES.contains(&self.sample_rate)
-                && (1..=2).contains(&self.channels),
-            "invalid speech silence clock"
-        );
-        Ok(())
-    }
-}
+pub use resonance_audio::flac::Format as Clock;
 
 impl Source {
     pub fn path(&self) -> Option<&str> {
@@ -41,7 +20,7 @@ impl Source {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Wave(path) => crate::media::validate_reference(path),
-            Self::Silence { silence } => silence.validate(),
+            Self::Silence { silence } => silence.validate_speech(),
         }
     }
 
@@ -52,10 +31,8 @@ impl Source {
             && name.contains('#')
         {
             let binding = reader.resolve(name)?;
-            ensure!(
-                binding.extension() == "flac",
-                "expected a voice recording at {name}"
-            );
+            (binding.extension() == "flac")
+                .require_with(|| format!("expected a voice recording at {name}"))?;
             if let Some(silence) = binding.silence() {
                 return Ok(Self::Silence { silence });
             }

@@ -3,6 +3,8 @@ use super::*;
 impl Canvas<'_, '_> {
     pub(super) fn illustration(&mut self, i: i32, [x, y, w, h]: [f32; 4]) -> Result<()> {
         let member = self
+            .text
+            .owner
             .party()?
             .members
             .get(i as usize)
@@ -10,13 +12,9 @@ impl Canvas<'_, '_> {
         if let Some((texture, [width, height])) = self.draw.status_art(&member.character)? {
             let w = if w == 0. { width } else { w };
             let h = if h == 0. { height } else { h };
-            self.draw.quad_role(
-                DrawRole::Content,
-                texture,
-                [x, y, x + w, y + h],
-                [0., 0., width, height],
-                [1.; 4],
-            );
+            let uv = [0., 0., width, height];
+            self.draw
+                .quad_role(Content, texture, bounds([x, y, w, h]), uv, [1.; 4]);
         }
         Ok(())
     }
@@ -39,64 +37,19 @@ impl Drawing<'_> {
         let portrait = self.spec.texture(slot)?;
         Ok(Some((
             MaterialKey::Texture(slot),
-            [portrait.width as f32, portrait.height as f32],
+            portrait.size.map(|n| n as f32),
         )))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use anyhow::Result;
-    use resonance_content::menu_screen::Key;
-    use resonance_game::menu::script::{Catalog, paint};
-
-    // Exercise the shipped painter without requiring a cooked font or atlas.
-    struct Growth {
-        menu: resonance_game::menu::Menu,
-        strings: symphonia_script::stdlib::TextStore,
-        bonuses: Vec<(String, i32)>,
-    }
-    impl paint::query::View for Growth {
-        fn frame(&mut self) -> Result<paint::query::Frame> {
-            Ok(Default::default())
-        }
-        fn sprite_size(&mut self, _: i32, _: i32) -> Result<paint::query::SpriteSize> {
-            Ok(Default::default())
-        }
-    }
-    impl paint::Canvas for Growth {
-        fn text_store(&mut self) -> Option<&mut symphonia_script::stdlib::TextStore> {
-            Some(&mut self.strings)
-        }
-        fn caption_override(&self, key: &str) -> Option<String> {
-            Some(key.to_owned())
-        }
-        fn draw(&mut self, cmd: resonance_game::menu::script::Draw) -> Result<()> {
-            if let resonance_game::menu::script::Draw::Text { text, color, .. } = cmd
-                && text.starts_with('+')
-            {
-                self.bonuses.push((text, color as i32));
-            }
-            Ok(())
-        }
-
-        fn menu(&self) -> Result<&resonance_game::menu::Menu> {
-            Ok(&self.menu)
-        }
-        fn party(&self) -> Result<&resonance_events::party::Party> {
-            Ok(self.menu.party())
-        }
-        fn data(&self) -> Result<&resonance_content::menu_data::MenuData> {
-            Ok(&self.menu.resources.as_ref().unwrap().data)
-        }
-        fn call(&mut self, _: paint::Operation) -> Result<i32> {
-            Ok(0)
-        }
-    }
+    use super::{test_support::Probe, *};
 
     #[test]
     fn title_growth_uses_points_and_colors_changed_bonuses() -> Result<()> {
-        let (session, mut data, mut party) = crate::menu_fixture::fixture();
+        let (mut session, mut party) = crate::menu_fixture::fixture();
+        let data = crate::menu_fixture::rules_mut(&mut session);
         // The painter selects the first title by default. Equip the second.
         let member = &mut party.members[0];
         let first = &member.title;
@@ -106,22 +59,10 @@ mod tests {
         equipped.order += 1;
         equipped.growth = [25, 3, 0, 4, 10, 255, 1];
         data.titles.insert(second.clone(), equipped);
-        let captions = data.presentation.titles.as_mut().unwrap();
-        captions.insert(second.clone(), captions[first].clone());
         member.titles.insert(second.clone());
         member.title = second;
-        let mut trace = Growth {
-            menu: crate::menu_fixture::field_menu(
-                resonance_game::menu::Page::Titles,
-                session,
-                data,
-                party,
-            ),
-            strings: Default::default(),
-            bonuses: vec![],
-        };
-        Catalog::stock()?.paints[&Key::new("menus/titles")?]
-            .run(&Default::default(), &mut trace)?;
+        let menu = crate::menu_fixture::field_menu(Page::Titles, session, party);
+        let trace = Probe::field(&menu).run(&Default::default(), Page::Titles)?;
         let rows: Vec<_> = trace
             .bonuses
             .iter()

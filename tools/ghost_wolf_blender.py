@@ -17,7 +17,7 @@ def sources(assets):
     # Use the same rig as the reference idle. Steam's field rig has extra
     # finger and hair bones and a different body root.
     body, equipment = json.loads(subprocess.check_output([
-        'cargo', 'run', '--quiet', '-p', 'resonance-media-tools', '--',
+        'cargo', 'run', '--quiet', '--bin', 'resonance-texture', '--',
         'documents', '--library', str(assets), 'battle/party/lloyd/default/party.jsonc',
         'meshes/equipment/wooden-blade/equipment.jsonc']))
     weapon = equipment['parts']['0']
@@ -30,7 +30,7 @@ def sources(assets):
 
 def decode_texture(source, target):
     # Use the same decoder as the game for BC7, RGBA8 and mip selection.
-    subprocess.run(['cargo', 'run', '--quiet', '-p', 'resonance-media-tools', '--',
+    subprocess.run(['cargo', 'run', '--quiet', '--bin', 'resonance-texture', '--',
                     'decode', str(source), '--output', str(target)], check=True)
 
 

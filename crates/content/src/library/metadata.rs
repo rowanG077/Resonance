@@ -1,31 +1,41 @@
 //! Compose real entry documents in layer order using their one Rust descriptor.
 use super::*;
+use crate::Required;
 use crate::action::{Effect, EffectRef};
 use crate::media::links::Role;
-use crate::resources::{Admitted, Catalogue, Descriptor, Erased, Pattern, Registry, Resource};
-use serde_json::{Map, Value};
-use std::any::TypeId;
+use crate::resources::{Descriptor, Pattern, property};
+use serde_json::Value;
 use std::cell::OnceCell;
 use symphonia_script::{
-    schema::{Graph, ResourceReference},
+    schema::{Graph, ResourceReference, TypeId as Schema},
     value::Value as Managed,
 };
 
-type Modules = BTreeMap<String, OnceCell<std::result::Result<String, String>>>;
+type Modules<'a> = BTreeMap<&'a str, OnceCell<std::result::Result<String, String>>>;
 
 /// The compiler borrows module text for the duration of a layer. A later
 /// layer can change the text by editing just the message table.
 struct Sources<'a> {
     index: &'a Index,
-    layers: &'a [Layer],
+    ordinal: usize,
     tables: MessageTables,
-    modules: &'a Modules,
+    modules: OnceCell<Modules<'a>>,
 }
 
-impl symphonia_script_compiler::SourceResolver for Sources<'_> {
+impl symphonia_script::compiler::SourceResolver for Sources<'_> {
     fn source(&self, module: &str) -> Option<&str> {
         let path = format!("{}.sym", module.replace("::", "/"));
+        // Most layers contain no patches. Only index executable names when
+        // the compiler actually requests a source, borrowing the active paths.
         self.modules
+            .get_or_init(|| {
+                self.index
+                    .files
+                    .keys()
+                    .filter(|path| path.ends_with(".sym"))
+                    .map(|path| (path.as_ref(), OnceCell::new()))
+                    .collect()
+            })
             .get(path.as_str())?
             .get_or_init(|| self.read(&path).map_err(|error| format!("{error:#}")))
             .as_deref()
@@ -33,18 +43,20 @@ impl symphonia_script_compiler::SourceResolver for Sources<'_> {
     }
 }
 
-impl<'a> Sources<'a> {
+impl Sources<'_> {
+    fn layer(&self) -> &Layer {
+        &self.index.layers[self.ordinal]
+    }
+
     fn read(&self, path: &str) -> Result<String> {
-        let limit = crate::preparation::JSON_LIMIT;
-        let (file, _) = self
-            .index
-            .open_selected(self.layers, &self.tables, path, limit)?;
-        String::from_utf8(file.read(limit)?.to_vec())
+        let (file, _) = self.index.open_selected(&self.tables, path, JSON_LIMIT)?;
+        String::from_utf8(file.read(JSON_LIMIT)?.to_vec())
             .with_context(|| format!("script is not UTF-8: {path}"))
     }
 
     fn error(&self) -> Option<&str> {
         self.modules
+            .get()?
             .values()
             .filter_map(|source| source.get()?.as_ref().err())
             .map(String::as_str)
@@ -52,48 +64,224 @@ impl<'a> Sources<'a> {
     }
 }
 
-#[derive(Default)]
-struct Writes {
-    admitted: Option<Admitted>,
-    references: Vec<ResourceReference>,
-    physical: Option<usize>,
-    layers: Vec<usize>,
-    properties: BTreeMap<String, Arc<Contribution>>,
+/// Only collection members are immutable across repeated language checks.
+/// Loose files are read again and edits run in the selected namespace.
+#[derive(Clone, Default)]
+pub(super) struct Documents {
+    rows: HashMap<Arc<str>, Arc<Packed>>,
+    pub patches: BTreeMap<String, Arc<str>>,
+    pub translations: BTreeMap<String, Arc<str>>,
+    pub overlay: bool,
 }
 
-impl Writes {
-    /// Normalize just the entry that changed. Link targets can be supplied by
-    /// a later layer, so keep the reference paths until composition finishes.
-    fn admit(
-        &mut self,
-        graph: &Graph,
-        descriptor: &Descriptor,
-        layer: usize,
-        input: Option<Value>,
-        edit: Option<(Option<&Managed>, &Arc<Contribution>)>,
-    ) -> Result<Managed> {
-        let value = if let Some(input) = input {
-            let (value, references) = graph
-                .normalize_with_references(descriptor.schema, input, 2)
-                .map_err(anyhow::Error::msg)?;
-            self.references = references;
-            self.admitted = Some((descriptor.admit)(&value)?);
-            Some(Managed::from(value))
-        } else {
-            self.admitted = None;
-            self.references.clear();
-            None
+struct Packed {
+    source: Value,
+    unedited: OnceLock<Selected>,
+}
+
+impl Documents {
+    pub fn insert(&mut self, name: Arc<str>, source: Value) {
+        self.rows.insert(
+            name,
+            Arc::new(Packed {
+                source,
+                unedited: OnceLock::new(),
+            }),
+        );
+    }
+}
+
+impl Packed {
+    fn source(self: Arc<Self>) -> Value {
+        Arc::try_unwrap(self).map_or_else(|packed| packed.source.clone(), |packed| packed.source)
+    }
+}
+
+/// A fixed row can release its tree on the worker that checked it. An
+/// editable row stays in the VM until the last writer has run.
+#[derive(Clone)]
+enum Normalized {
+    Fixed(Arc<[u8]>),
+    Editable(Managed),
+}
+
+#[derive(Clone)]
+struct Selected {
+    typed: Erased,
+    references: Vec<ResourceReference>,
+    value: Normalized,
+}
+
+impl Selected {
+    fn shared(&self) -> Managed {
+        let Normalized::Editable(value) = &self.value else {
+            unreachable!("all patch and translation targets are declared before composition")
         };
-        if let Some((before, source)) = edit {
-            changed(&mut self.properties, before, value.as_ref(), "$", source);
+        value.clone()
+    }
+
+    fn new(graph: &Graph, descriptor: &Descriptor, input: Value, editing: bool) -> Result<Self> {
+        let (value, references) = graph
+            .normalize_with_references(descriptor.schema, input, 2)
+            .map_err(anyhow::Error::msg)?;
+        Ok(Self {
+            typed: (descriptor.admit)(&value)?,
+            value: if editing {
+                Normalized::Editable(value.into())
+            } else {
+                Normalized::Fixed(serde_json::to_vec(&value)?.into())
+            },
+            references,
+        })
+    }
+}
+
+pub(super) type Writers = BTreeMap<String, Arc<Contribution>>;
+
+/// A deletion keeps its authorship for diagnostics and a later replacement.
+#[derive(Default)]
+struct Row {
+    selected: Option<Selected>,
+    file: IndexedFile,
+    last: Option<usize>,
+    writers: Writers,
+}
+
+impl Row {
+    fn value(&self) -> Option<Managed> {
+        self.selected.as_ref().map(Selected::shared)
+    }
+
+    fn live(&self) -> Option<Managed> {
+        self.value().filter(|v| !matches!(v, Managed::Null))
+    }
+
+    fn write(
+        &mut self,
+        pass: &Sources<'_>,
+        path: &str,
+        selected: Option<Selected>,
+        edit: Option<&Arc<Contribution>>,
+    ) {
+        if let Some(author) = edit {
+            let previous = self.value();
+            let current = selected.as_ref().map(Selected::shared);
+            changed(
+                &mut self.writers,
+                previous.as_ref(),
+                current.as_ref(),
+                "$",
+                author,
+            );
         } else {
-            self.properties.clear();
-            self.physical = Some(layer);
+            self.writers.clear();
+            self.file.layer = Some(pass.ordinal);
         }
-        if self.layers.last() != Some(&layer) {
-            self.layers.push(layer);
+        self.selected = selected;
+        if let Some(previous) = self.last.replace(pass.ordinal)
+            && previous != pass.ordinal
+        {
+            self.file
+                .record_override(path, &pass.index.layers[previous], pass.layer());
         }
-        Ok(value.unwrap_or(Managed::Null))
+    }
+
+    fn edit(
+        &mut self,
+        pass: &Sources<'_>,
+        owner: &Descriptor,
+        path: &str,
+        value: Option<Value>,
+        source: &Arc<Contribution>,
+    ) -> Result<()> {
+        let selected = value
+            .map(|v| Selected::new(&pass.index.registry.graph, owner, v, true))
+            .transpose()?;
+        self.write(pass, path, selected, Some(source));
+        Ok(())
+    }
+}
+
+/// Objects merge by key, arrays and scalars replace. Remove a key before
+/// admission so the ordinary schema supplies its default or reports it missing.
+fn patch_json(inherited: Managed, patch: Value, source: &str) -> Result<Value> {
+    type Object = serde_json::Map<String, Value>;
+    fn merge(fields: &mut Object, changes: Object) -> Result<()> {
+        for (key, change) in changes {
+            match change {
+                Value::Null => {
+                    fields
+                        .remove(&key)
+                        .with_context(|| format!("cannot remove missing field {key:?}"))?;
+                }
+                Value::Object(nested) => {
+                    let mut children = match fields.remove(&key) {
+                        Some(Value::Object(object)) => object,
+                        _ => Object::new(),
+                    };
+                    merge(&mut children, nested).with_context(|| format!("[{key:?}]"))?;
+                    fields.insert(key, Value::Object(children));
+                }
+                value => {
+                    fields.insert(key, value);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let Value::Object(changes) = patch else {
+        anyhow::bail!("expected a JSON object of properties to change")
+    };
+    let mut value = Value::from(inherited);
+    if source.ends_with(".patch.jsonc") {
+        let fields = value.as_object_mut().context(
+            "only object documents accept .patch.jsonc. Use .jsonc for replacements or translated array entries",
+        )?;
+        merge(fields, changes)?;
+    } else {
+        // Localized .jsonc files target exact properties, including array entries.
+        // Process a parent pointer before any of its nested overrides.
+        for (pointer, replacement) in changes {
+            let slot = value
+                .pointer_mut(&pointer)
+                .with_context(|| format!("unknown property {pointer:?}"))?;
+            *slot = replacement;
+        }
+    }
+    Ok(value)
+}
+
+/// Keep only the real rows between layers. Materialize a VM collection on
+/// demand for whole-library overlays and reuse every unchanged collection.
+#[derive(Default)]
+struct Column {
+    rows: BTreeMap<String, Row>,
+    projection: Option<Managed>,
+}
+
+impl Column {
+    fn row(&mut self, key: &str) -> &mut Row {
+        self.projection.take();
+        self.rows.entry(key.into()).or_default()
+    }
+
+    fn view(&mut self, pattern: &Pattern) -> Managed {
+        self.projection
+            .get_or_insert_with(|| match pattern {
+                Pattern::Single(path) => self
+                    .rows
+                    .get(path)
+                    .and_then(Row::value)
+                    .unwrap_or(Managed::Null),
+                _ => Managed::Map(Arc::new(
+                    self.rows
+                        .iter()
+                        .filter_map(|(key, row)| Some((key.clone(), row.value()?)))
+                        .collect(),
+                )),
+            })
+            .clone()
     }
 }
 
@@ -113,7 +301,7 @@ fn edited_members<'a>(
 }
 
 fn changed(
-    writers: &mut BTreeMap<String, Arc<Contribution>>,
+    writers: &mut Writers,
     before: Option<&Managed>,
     after: Option<&Managed>,
     property: &str,
@@ -146,109 +334,117 @@ fn changed(
     }
 }
 
-#[derive(Debug)]
-struct AssetLink {
-    name: String,
-    role: Role,
-    // Direct files still need their diagnostic location for deferred checks.
-    property: Option<String>,
+// Resource slots belong to the final catalogue of this namespace. A named
+// program is also editable media, so it keeps its full selector.
+enum Target {
+    Resource(&'static str, usize),
+    Program(usize, String),
+    Media(Role, String),
 }
 
-#[derive(Debug)]
 pub(super) struct Document {
     pub bytes: Arc<[u8]>,
-    pub(super) typed: Option<Erased>,
-    pub references: BTreeMap<&'static str, BTreeMap<String, Vec<String>>>,
-    assets: Vec<AssetLink>,
+    pub(super) typed: Erased,
+    links: Vec<(Target, String)>,
 }
 
-pub(super) struct Metadata {
-    registry: &'static Registry,
-    catalogues: BTreeMap<TypeId, Erased>,
-    writers: BTreeMap<String, Writes>,
-}
+impl Document {
+    pub(super) fn resources(&self, family: &str) -> impl Iterator<Item = (usize, &str)> {
+        self.links.iter().filter_map(move |(target, property)| {
+            let index = match target {
+                Target::Resource(owner, index) if *owner == family => *index,
+                Target::Program(index, _) if family == Effect::FAMILY => *index,
+                _ => return None,
+            };
+            Some((index, property.as_str()))
+        })
+    }
 
-impl fmt::Debug for Metadata {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Metadata")
-            .field("families", &self.catalogues.len())
-            .finish()
+    fn assets(&self) -> impl Iterator<Item = (Role, &str, &str)> {
+        self.links.iter().filter_map(|(target, property)| {
+            let (role, name) = match target {
+                Target::Media(role, name) => (*role, name),
+                Target::Program(_, name) => (Role::Program, name),
+                _ => return None,
+            };
+            Some((role, name.as_str(), property.as_str()))
+        })
     }
 }
 
-impl Metadata {
-    pub(super) fn new(registry: &'static Registry) -> Self {
-        Self {
-            registry,
-            catalogues: BTreeMap::new(),
-            writers: BTreeMap::new(),
-        }
-    }
-
-    pub fn property_sources(&self, path: &str) -> impl Iterator<Item = (&str, &Contribution)> {
+impl Index {
+    pub(super) fn property_sources(
+        &self,
+        path: &str,
+    ) -> impl Iterator<Item = (&str, &Contribution)> {
         self.writers
             .get(path)
             .into_iter()
-            .flat_map(|writes| writes.properties.iter())
+            .flatten()
             .map(|(key, writer)| (key.as_str(), writer.as_ref()))
     }
 
-    pub fn provenance(
-        &self,
-        document: &str,
-        property: &str,
-        layers: &[Layer],
-    ) -> Option<Contribution> {
-        let writes = self.writers.get(document)?;
-        if let Some((_, source)) = writes
-            .properties
-            .iter()
-            .filter(|(path, _)| property.starts_with(path.as_str()))
-            .max_by_key(|(path, _)| path.len())
-        {
-            return Some(source.as_ref().clone());
-        }
-        let layer = &layers[writes.physical?];
-        property
-            .starts_with('$')
-            .then(|| layer.contribution(document))
-    }
-
-    pub fn catalogue<T: Resource>(&self) -> Result<&Catalogue<T>> {
+    pub(super) fn catalogue<T: Resource>(&self) -> Result<&Catalogue<T>> {
         self.catalogues
             .get(&TypeId::of::<T>())
             .and_then(|value| value.downcast_ref())
             .with_context(|| format!("unregistered resource family {}", T::FAMILY))
     }
 
-    fn describe(&self, document: &str, property: &str, layers: &[Layer]) -> String {
-        self.provenance(document, property, layers)
-            .map_or_else(|| "no entry".to_string(), |source| source.to_string())
-    }
-}
-impl Index {
-    pub(super) fn typed(&self, path: &str) -> Option<&Erased> {
-        self.document(path)?.typed.as_ref()
+    fn row(&self, owner: &Descriptor, key: &str) -> Result<(usize, &dyn std::any::Any)> {
+        let Pattern::Resource { lookup, family, .. } = owner.pattern else {
+            anyhow::bail!("{} is not a resource family", owner.field)
+        };
+        self.catalogues
+            .get(&owner.rust_type)
+            .and_then(|catalogue| lookup(catalogue, key))
+            .with_context(|| format!("missing {family} resource {key}"))
     }
 
-    fn check_media(&self, layers: &[Layer], kind: &str, name: &str) -> Result<Role> {
+    pub(super) fn provenance(&self, path: &str, property: &str) -> Option<Contribution> {
+        if let Some((_, source)) = self
+            .property_sources(path)
+            .filter(|(prefix, _)| property.starts_with(prefix))
+            .max_by_key(|(prefix, _)| prefix.len())
+        {
+            return Some(source.clone());
+        }
+        let selected = self.files.get(path)?;
+        if let Some(edits) = self.edits.get(path) {
+            let (layer, target) = edits.patches.last()?;
+            return Some(self.layers[*layer].contribution(&format!("{target}.patch")));
+        }
+        let layer = &self.layers[selected.layer?];
+        (selected.document.is_none() || property.starts_with('$')).then(|| layer.contribution(path))
+    }
+
+    fn describe(&self, document: &str, property: &str) -> String {
+        self.provenance(document, property).map_or_else(
+            || format!("no entry for {document}"),
+            |source| source.to_string(),
+        )
+    }
+
+    pub(super) fn typed(&self, path: &str) -> Option<&Erased> {
+        Some(&self.document(path)?.typed)
+    }
+
+    fn check_media(&self, kind: &str, name: &str) -> Result<Role> {
         if !name.contains('#') {
             crate::media::validate_reference(name)?;
             return crate::media::links::check(kind, name, None);
         }
-        ensure!(
-            !kind.starts_with("file:"),
-            "expected a direct file path, found media member {name}"
-        );
-        let (layer, entry) = self
-            .files
-            .get(name)
-            .and_then(|file| file.layer)
-            .map(|ordinal| &layers[ordinal])
-            .and_then(|layer| Some((layer, layer.member(name)?)))
+        (!kind.starts_with("file:"))
+            .require_with(|| format!("expected a direct file path, found media member {name}"))?;
+        let (layer, _, entry) = self
+            .member(name)
             .with_context(|| format!("missing {kind} media {name}"))?;
-        crate::media::links::check(kind, name, Some(entry))
-            .with_context(|| format!("{name} supplied by {}", layer.contribution(name)))
+        crate::media::links::check(kind, name, Some(entry)).with_context(|| {
+            format!(
+                "{name} supplied by {}",
+                self.layers[layer].contribution(name)
+            )
+        })
     }
 }
 impl Library {
@@ -261,29 +457,32 @@ impl Library {
         self.index
             .files
             .iter()
-            .filter_map(|(path, file)| Some((path.as_str(), file.resolved.as_deref()?)))
+            .filter_map(|(path, file)| Some((path.as_ref(), file.document.as_deref()?)))
     }
 
     /// Collect roles and referrers together from the final, patched fields.
     #[cfg(any(test, feature = "media-export"))]
     pub(super) fn asset_usage(&self, name: &str) -> (BTreeSet<Role>, Vec<String>) {
-        let resource = owner(&self.index.metadata.registry.descriptors, name)
+        let resource = self
+            .index
+            .registry
+            .owner(name)
             .ok()
-            .and_then(|(descriptor, key)| Some((descriptor.family?, key)));
+            .and_then(|(descriptor, key)| {
+                Some((
+                    descriptor.pattern.family()?,
+                    self.index.row(descriptor, key).ok()?.0,
+                ))
+            });
         let mut roles = BTreeSet::new();
         let mut consumers = Vec::new();
         for (source, document) in self.documents() {
             let mut used = resource.is_some_and(|(family, key)| {
-                document
-                    .references
-                    .get(family)
-                    .is_some_and(|refs| refs.contains_key(key))
+                document.resources(family).any(|(target, _)| target == key)
             });
-            for link in &document.assets {
-                if link.name == name {
-                    roles.insert(link.role);
-                    used = true;
-                }
+            for (role, _, _) in document.assets().filter(|(_, target, _)| *target == name) {
+                roles.insert(role);
+                used = true;
             }
             if used {
                 consumers.push(source.to_owned());
@@ -294,58 +493,44 @@ impl Library {
 
     #[cfg(feature = "media-export")]
     pub(super) fn document_script_type(&self, path: &str) -> Result<&str> {
-        let (descriptor, _) = owner(&self.index.metadata.registry.descriptors, path)?;
+        let (descriptor, _) = self.index.registry.owner(path)?;
         Ok(&descriptor.script_type)
     }
 
     #[cfg(feature = "media-export")]
-    pub(crate) fn document_schema(
-        &self,
-        path: &str,
-    ) -> Result<(&Graph, symphonia_script::schema::TypeId)> {
-        let registry = self.index.metadata.registry;
-        let (descriptor, _) = owner(&registry.descriptors, path)?;
+    pub(crate) fn document_schema(&self, path: &str) -> Result<(&Graph, Schema)> {
+        let registry = self.index.registry;
+        let (descriptor, _) = registry.owner(path)?;
         Ok((&registry.graph, descriptor.schema))
-    }
-
-    // Catalogue members and standalone documents have the same schema check,
-    // but only standalone documents keep their typed value on the file itself.
-    fn check_document<T: 'static>(&self, path: &str) -> Result<()> {
-        let (descriptor, _) = owner(&self.index.metadata.registry.descriptors, path)?;
-        ensure!(
-            descriptor.rust_type == TypeId::of::<T>() && self.index.document(path).is_some(),
-            "missing or incorrectly typed metadata {path}"
-        );
-        Ok(())
     }
 
     /// Check direct paths without reading payloads. Runtime preparations can
     /// still defer missing files until the corresponding scene is selected.
     pub fn check_media_references(&self) -> Result<()> {
         for (path, document) in self.documents() {
-            for link in &document.assets {
-                let Some(property) = &link.property else {
-                    continue;
-                };
-                let key = &link.name;
-                let result = match link.role {
-                    Role::SoundRecipe => {
-                        self.check_document::<resonance_audio::effect::Definition>(key)
+            for (role, key, location) in
+                document.assets().filter(|(_, name, _)| !name.contains('#'))
+            {
+                let result = match role {
+                    Role::Overlay => self.document::<crate::effect::OverlayArt>(key).map(drop),
+                    Role::FieldScene => self
+                        .document::<crate::field::document::Scene>(key)
+                        .map(drop),
+                    Role::FieldActors => self
+                        .document::<crate::field::document::Actors>(key)
+                        .map(drop),
+                    _ => {
+                        let kind = if role == Role::Script {
+                            "script"
+                        } else {
+                            "media"
+                        };
+                        self.contains_key(key)
+                            .then_some(())
+                            .with_context(|| format!("missing {kind} {key}"))
                     }
-                    Role::Overlay => self.check_document::<crate::effect::OverlayArt>(key),
-                    Role::FieldScene => self.check_document::<crate::field::document::Scene>(key),
-                    Role::FieldActors => self.check_document::<crate::field::document::Actors>(key),
-                    Role::Script => self
-                        .contains_key(key)
-                        .then_some(())
-                        .with_context(|| format!("missing script {key}")),
-                    _ => self
-                        .contains_key(key)
-                        .then_some(())
-                        .with_context(|| format!("missing media {key}")),
                 };
-                crate::resources::property(property, result)
-                    .map_err(|error| self.attribute(path, error))?;
+                property(location, result).map_err(|error| self.attribute(path, error))?;
             }
         }
         Ok(())
@@ -354,7 +539,6 @@ impl Library {
     pub fn resource_entry(&self, family: &str, key: &str) -> Result<String> {
         let descriptor = self
             .index
-            .metadata
             .registry
             .family_descriptor(family)
             .with_context(|| format!("unknown resource family {family}"))?;
@@ -362,16 +546,16 @@ impl Library {
     }
 
     fn require_entry(&self, descriptor: &Descriptor, family: &str, key: &str) -> Result<String> {
-        if descriptor.family == Some(Effect::FAMILY) && key.contains('#') {
+        if descriptor.pattern.family() == Some(Effect::FAMILY) && key.contains('#') {
             let reference = EffectRef::new(key)?;
             reference.member(self.catalogue()?)?;
             return Ok(reference.bank.entry_path());
         }
         let path = descriptor.pattern.path(key)?;
-        ensure!(
-            self.index.document(&path).is_some(),
-            "missing {family} resource {key}"
-        );
+        self.index
+            .document(&path)
+            .is_some()
+            .require_with(|| format!("missing {family} resource {key}"))?;
         Ok(path)
     }
 
@@ -385,169 +569,100 @@ impl Library {
         if kind == "flag" && expected.is_none_or(|family| family == "flag") {
             return Ok("flag");
         }
-        let metadata = &self.index.metadata;
+        let metadata = &self.index;
         let descriptor = metadata
             .registry
             .family_descriptor(kind)
             .with_context(|| format!("unknown resource family or type {kind}"))?;
-        let family = descriptor.family.unwrap();
-        ensure!(
-            expected.is_none_or(|actual| actual == family),
-            "resource does not match {kind}"
-        );
+        let family = descriptor.pattern.family().unwrap();
+        expected
+            .is_none_or(|actual| actual == family)
+            .require_with(|| format!("resource does not match {kind}"))?;
         let path = self.require_entry(descriptor, family, key)?;
-        if let Some(Some(check)) = descriptor.aliases.get(kind) {
-            check(&metadata.catalogues[&descriptor.rust_type], key)
+        if let Some(check) = metadata.registry.alias_check(kind) {
+            metadata
+                .row(descriptor, key)
+                .and_then(|(_, row)| check(row))
                 .map_err(|e| self.attribute(&path, e))?;
         }
         Ok(family)
     }
 
-    pub(super) fn selected_family(
-        &self,
-        reference: &symphonia_script::authored::AssetReference,
-    ) -> Result<&Descriptor> {
-        let family = &reference.family;
-        let descriptor = self
-            .index
-            .metadata
-            .registry
-            .family_descriptor(family)
-            .filter(|descriptor| descriptor.family == Some(family.as_str()))
-            .with_context(|| format!("unknown resource family {family}"))?;
-        self.require_entry(descriptor, family, &reference.key)?;
-        Ok(descriptor)
-    }
     pub(super) fn validate_links(&self, checks: Vec<LinkCheck>) -> Result<()> {
-        let metadata = &self.index.metadata;
+        // Publish every domain before checking resources. A check may
+        // query a selector from a later family, including a forward alias.
+        let mut native = crate::resources::NativeIndex::new();
+        for domain in self.index.registry.native_domains.values() {
+            (domain.bind)(self, &domain.path, &mut native)?;
+        }
+        self.index.native.set(native).expect("new library");
         for (descriptor, documents) in checks {
-            for native in &descriptor.native {
-                if let Some(check) = &native.check
-                    && let Some(bindings) = self.index.typed(&native.path)
-                {
-                    for (id, key) in (native.entries)(bindings) {
-                        let target = descriptor.pattern.path(key)?;
-                        let result = check(&metadata.catalogues[&descriptor.rust_type], key)
-                            .map_err(|error| self.attribute(&target, error));
-                        crate::resources::property(format!("$[\"{id}\"]"), result)
-                            .map_err(|error| self.attribute(&native.path, error))?;
-                    }
-                }
-            }
             if let Some(validate) = &descriptor.links {
-                if descriptor.family.is_some() {
-                    validate(&metadata.catalogues[&descriptor.rust_type], "", self)?;
-                } else {
-                    for path in documents {
-                        let value = self
-                            .index
-                            .typed(&path)
-                            .expect("admitted supporting document");
-                        validate(value, &path, self)
-                            .map_err(|error| self.attribute(&path, error))?;
-                    }
-                }
+                validate(self, &documents)?;
             }
         }
         Ok(())
     }
 
-    pub fn native_asset_if_bound(
-        &self,
-        domain: &str,
-        id: u32,
-    ) -> Result<Option<symphonia_script::authored::AssetReference>> {
-        let (descriptor, adapter) = self
-            .index
-            .metadata
-            .registry
-            .native_selector(domain)
+    /// Domain and family need not have the same name. For example, speech
+    /// and effects have separate native numbers in one sound catalogue.
+    pub fn native_binding<T: Resource>(&self, domain: &str, id: u32) -> Result<Option<&Key<T>>> {
+        let registry = self.index.registry;
+        let adapter = registry
+            .native_domains
+            .get(domain)
             .with_context(|| format!("unregistered native selector domain {domain}"))?;
-        let key = self
+        (registry.descriptors[adapter.family].rust_type == TypeId::of::<T>())
+            .require_with(|| format!("expected {} selector, got {domain}", T::FAMILY))?;
+        Ok(self
+            .optional_document::<NativeBindings<T>>(&adapter.path)?
+            .and_then(|b| b.find(id)))
+    }
+
+    fn native_numbers(
+        &self,
+        reference: &AssetReference,
+    ) -> Result<impl Iterator<Item = (u32, bool)>> {
+        let family = &reference.family;
+        let descriptor = self
             .index
-            .typed(&adapter.path)
-            .and_then(|bindings| (adapter.target)(bindings, id));
-        Ok(key.map(|key| symphonia_script::authored::AssetReference {
-            family: descriptor.family.unwrap().into(),
-            key: key.into(),
+            .registry
+            .family_descriptor(family)
+            .filter(|d| d.pattern.family() == Some(family.as_str()))
+            .with_context(|| format!("unknown resource family {family}"))?;
+        let slot = if family == Effect::FAMILY && reference.key.contains('#') {
+            self.require_entry(descriptor, family, &reference.key)?;
+            None
+        } else {
+            Some(self.index.row(descriptor, &reference.key)?.0)
+        };
+        let entries = self.index.native.get().expect("published library");
+        Ok(slot.into_iter().flat_map(move |slot| {
+            let key = (descriptor.id, slot);
+            entries
+                .range((key, 0, false)..=(key, u32::MAX, true))
+                .map(|&(_, id, original)| (id, original))
         }))
     }
 
-    pub fn original_asset(
-        &self,
-        reference: &symphonia_script::authored::AssetReference,
-    ) -> Result<u32> {
-        let descriptor = self.selected_family(reference)?;
-        let mut ids = BTreeSet::new();
-        for adapter in &descriptor.native {
-            if adapter.projects_original
-                && let Some(bindings) = self.index.typed(&adapter.path)
-            {
-                ids.extend(
-                    (adapter.entries)(bindings)
-                        .filter_map(|(id, key)| (key == reference.key).then_some(id)),
-                );
-            }
-        }
-        ensure!(
-            ids.len() == 1,
-            "{} has {} original numeric projections",
-            reference.key,
-            ids.len()
-        );
-        Ok(*ids.first().unwrap())
+    pub fn original_asset(&self, reference: &AssetReference) -> Result<u32> {
+        let mut ids = self
+            .native_numbers(reference)?
+            .filter_map(|(id, original)| original.then_some(id));
+        let first = ids.next();
+        let count = usize::from(first.is_some()) + ids.count();
+        first
+            .filter(|_| count == 1)
+            .with_context(|| format!("{} has {count} original numeric projections", reference.key))
     }
 
-    pub fn native_asset_matches(
-        &self,
-        reference: &symphonia_script::authored::AssetReference,
-        id: u32,
-    ) -> Result<bool> {
-        let descriptor = self.selected_family(reference)?;
-        for adapter in &descriptor.native {
-            if let Some(bindings) = self.index.typed(&adapter.path)
-                && (adapter.target)(bindings, id) == Some(reference.key.as_str())
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    pub fn native_asset_matches(&self, reference: &AssetReference, id: u32) -> Result<bool> {
+        Ok(self.native_numbers(reference)?.any(|(n, _)| n == id))
     }
 }
 
 /// A path identifies one Library field and, for collections, one entry in that field.
 type Fields = BTreeMap<String, Managed>;
-
-fn owner<'schema, 'path>(
-    descriptors: &'schema [Descriptor],
-    path: &'path str,
-) -> Result<(&'schema Descriptor, &'path str)> {
-    let mut matches = descriptors
-        .iter()
-        .filter_map(|descriptor| descriptor.pattern.key(path).map(|key| (descriptor, key)));
-    let (descriptor, key) = matches
-        .next()
-        .with_context(|| format!("unregistered metadata entry {path}"))?;
-    ensure!(
-        matches.next().is_none(),
-        "ambiguous metadata ownership {path}"
-    );
-    Ok((descriptor, key))
-}
-
-fn slot<'a>(state: &'a mut Fields, descriptor: &Descriptor, key: &str) -> Result<&'a mut Managed> {
-    let field = state
-        .get_mut(&descriptor.field)
-        .expect("registered Library field");
-    let slot = match (&descriptor.pattern, field) {
-        (Pattern::Single(_), field) => field,
-        (_, Managed::Map(members)) => Arc::make_mut(members)
-            .entry(key.to_owned())
-            .or_insert(Managed::Null),
-        _ => anyhow::bail!("expected a Library collection"),
-    };
-    Ok(slot)
-}
 
 // The VM copies only the path it edits. Equality of shared nodes is constant
 // time even for families containing thousands of large, unrelated documents.
@@ -559,435 +674,390 @@ fn same(a: &Managed, b: &Managed) -> bool {
     }
 }
 
-fn overlay(
-    registry: &Registry,
-    state: &mut Fields,
-    result: Managed,
-    writers: &mut BTreeMap<String, Writes>,
-    translations: &mut translations::Documents,
-    ordinal: usize,
-    source: &Arc<Contribution>,
-) -> Result<()> {
-    let Managed::Map(result) = result else {
-        anyhow::bail!("expected assets::Library")
-    };
-    ensure!(
-        result.keys().all(|field| state.contains_key(field)),
-        "unknown Library field"
-    );
-    for descriptor in &registry.descriptors {
-        let field = &descriptor.field;
-        let before = state.get_mut(field).expect("registered Library field");
-        // Library fields have defaults. A newly constructed, partial record
-        // clears omitted collections and optional supporting documents.
-        let empty = match descriptor.pattern {
-            Pattern::Single(_) => Managed::Null,
-            _ => Managed::Map(Arc::default()),
-        };
-        let after = result.get(field).unwrap_or(&empty);
-        let mut edit = |path: String, old: Option<&Managed>, new: Option<&Managed>| {
-            let admitted = writers
-                .entry(path.clone())
-                .or_default()
-                .admit(
-                    &registry.graph,
-                    descriptor,
-                    ordinal,
-                    new.cloned().map(Value::from),
-                    Some((old, source)),
-                )
-                .with_context(|| path.clone())?;
-            translations.edit(&path, old, &admitted);
-            Ok::<_, anyhow::Error>(admitted)
-        };
-        if let Pattern::Single(path) = &descriptor.pattern {
-            if !same(before, after) {
-                let present = |v: &Managed| !matches!(v, Managed::Null);
-                *before = edit(
-                    path.clone(),
-                    present(before).then_some(&*before),
-                    present(after).then_some(after),
-                )?;
-            }
-            continue;
-        }
-        let (Managed::Map(old), Managed::Map(new)) = (before, after) else {
-            anyhow::bail!("expected collection {field}");
-        };
-        if Arc::ptr_eq(old, new) {
-            continue;
-        }
-        let edits = edited_members(old, new)
-            .map(|(key, before, after)| {
-                let value = edit(descriptor.pattern.path(key)?, before, after)?;
-                Ok((key.clone(), after.map(|_| value)))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let old = Arc::make_mut(old);
-        for (key, value) in edits {
-            if let Some(value) = value {
-                old.insert(key, value);
-            } else {
-                old.remove(&key);
-            }
-        }
-    }
-    Ok(())
+/// Each schema field has one ordered table of the surviving entries and
+/// tombstones. Whole documents, typed patches and translations all write it.
+struct Composition {
+    columns: Vec<Column>,
+    edits: HashSet<String>,
+    edit_all: bool,
 }
 
-fn run_patch(
-    module: &str,
-    sources: &Sources<'_>,
-    graph: &symphonia_script::schema::Graph,
-    root: symphonia_script::schema::TypeId,
-    value: &Managed,
-) -> Result<Managed> {
-    let compiled = symphonia_script_compiler::compile_assets(module, sources, graph, root)
-        .with_context(|| sources.error().unwrap_or("compile asset patch").to_owned())?;
-    let program = Arc::new(compiled.program);
-    let mut vm = symphonia_script_vm::Vm::with_normalized_argument(program, root, value)?;
-    struct Pure;
-    impl symphonia_script_vm::Host for Pure {}
-    let result = vm.run(
-        &mut Pure,
-        &mut symphonia_script_vm::Memory::default(),
-        10_000_000,
-    )?;
-    ensure!(
-        matches!(result.event, symphonia_script_vm::RunEvent::Halted),
-        "asset patch cannot suspend"
-    );
-    Ok(vm.into_managed_value()?)
+impl Composition {
+    fn row(&mut self, owner: &Descriptor, key: &str) -> &mut Row {
+        self.columns[owner.id].row(key)
+    }
+
+    fn overlay(&mut self, pass: &Sources<'_>, root: Schema) -> Result<()> {
+        let descriptors = &pass.index.registry.descriptors;
+        let before: Arc<Fields> = descriptors
+            .iter()
+            .map(|owner| {
+                (
+                    owner.field.clone(),
+                    self.columns[owner.id].view(&owner.pattern),
+                )
+            })
+            .collect::<Fields>()
+            .into();
+        let result = pass.patch("overlay", root, &Managed::Map(before.clone()))?;
+        let Managed::Map(result) = result else {
+            anyhow::bail!("expected assets::Library")
+        };
+        result
+            .keys()
+            .all(|field| before.contains_key(field))
+            .require("unknown Library field")?;
+        let author = Arc::new(pass.layer().contribution("overlay.sym"));
+        for owner in descriptors {
+            let field = &owner.field;
+            let old = &before[field];
+            // A partial record clears omitted collections and optional documents.
+            let empty = match owner.pattern {
+                Pattern::Single(_) => Managed::Null,
+                _ => Managed::Map(Arc::default()),
+            };
+            let new = result.get(field).unwrap_or(&empty);
+            let mut edit = |key: &str, value: Option<&Managed>| {
+                let path = owner.pattern.path(key)?;
+                self.row(owner, key)
+                    .edit(pass, owner, &path, value.cloned().map(Value::from), &author)
+                    .with_context(|| path)
+            };
+            if let Pattern::Single(path) = &owner.pattern {
+                if !same(old, new) {
+                    edit(path, (!matches!(new, Managed::Null)).then_some(new))?;
+                }
+            } else {
+                let (Managed::Map(old), Managed::Map(new)) = (old, new) else {
+                    anyhow::bail!("expected collection {field}");
+                };
+                if !Arc::ptr_eq(old, new) {
+                    for (key, _, value) in edited_members(old, new) {
+                        edit(key, value)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn patch(
+        &mut self,
+        pass: &Sources<'_>,
+        path: &str,
+        patch: &str,
+        packed: Option<Arc<Packed>>,
+    ) -> Result<()> {
+        let (owner, key) = pass.index.registry.owner(path)?;
+        let row = self.row(owner, key);
+        let current = row.live().context("patch requires an inherited document")?;
+        let layer = pass.layer();
+        let value = if let Some(module) = patch.strip_suffix(".sym") {
+            Value::from(pass.patch(&module.replace('/', "::"), owner.schema, &current)?)
+        } else {
+            let changes = layer.read_document(patch, packed.map(Packed::source))?;
+            patch_json(current, changes, patch)?
+        };
+        let author = Arc::new(layer.contribution(patch));
+        row.edit(pass, owner, path, Some(value), &author)
+    }
+
+    fn apply(
+        &mut self,
+        pass: &Sources<'_>,
+        paths: &[Arc<str>],
+        mut batch: Documents,
+        root: Schema,
+    ) -> Result<()> {
+        let registry = pass.index.registry;
+        let layer = pass.layer();
+        // Contributions are independent until patches run. Read in parallel
+        // and commit in path order.
+        let documents = paths
+            .iter()
+            .map(Arc::as_ref)
+            .map(|path| (path, batch.rows.remove(path)));
+
+        let inputs = source::read_paths(documents, |(path, row)| {
+            let context = || layer.describe(path);
+            let (owner, key) = registry.owner(path).with_context(context)?;
+            let editing = self.edit_all || self.edits.contains(path);
+            let admit =
+                |value| Selected::new(&registry.graph, owner, value, editing).with_context(context);
+            if let Some(packed) = &row
+                && !editing
+            {
+                if let Some(selected) = packed.unedited.get() {
+                    return Ok((path, owner, key, selected.clone()));
+                }
+                // A normal open consumes the input. Only a second language
+                // selection can benefit from keeping a checked copy.
+                if Arc::strong_count(packed) > 1 {
+                    let selected = admit(packed.source.clone())?;
+                    let _ = packed.unedited.set(selected.clone());
+                    return Ok((path, owner, key, selected));
+                }
+            }
+            let value = layer.read_document(path, row.map(Packed::source))?;
+            Ok((path, owner, key, admit(value)?))
+        })?;
+        for (path, owner, key, selected) in inputs {
+            self.row(owner, key).write(pass, path, Some(selected), None);
+        }
+        let mut apply =
+            |composition: &mut Self, edits: &BTreeMap<String, Arc<str>>| -> Result<()> {
+                for (path, patch) in edits {
+                    composition
+                        .patch(pass, path, patch, batch.rows.remove(patch))
+                        .with_context(|| {
+                            format!(
+                                "{} in {} edits {path}",
+                                layer.describe(patch),
+                                layer.source.origin()
+                            )
+                        })?;
+                }
+                Ok(())
+            };
+        apply(self, &batch.patches)?;
+        if batch.overlay {
+            self.overlay(pass, root)
+                .with_context(|| format!("{}: overlay.sym", layer.name))?;
+        }
+        // Translations follow all edits, even when the owner was added by this overlay.
+        apply(self, &batch.translations)
+    }
+}
+
+impl Sources<'_> {
+    fn patch(&self, module: &str, root: Schema, value: &Managed) -> Result<Managed> {
+        use symphonia_script::vm::{Host, Memory, RunEvent, Vm};
+        let compiled = symphonia_script::compiler::Target::Assets(&self.index.registry.graph, root)
+            .compile(module, self)
+            .with_context(|| self.error().unwrap_or("compile asset patch").to_owned())?;
+        let mut vm = Vm::with_normalized_argument(Arc::new(compiled.program), root, value)?;
+        struct Pure;
+        impl Host for Pure {}
+        let result = vm.run(&mut Pure, &mut Memory::default(), 10_000_000)?;
+        matches!(result.event, RunEvent::Halted).require("asset patch cannot suspend")?;
+        Ok(vm.into_managed_value()?)
+    }
 }
 
 // Validate selected supporting documents after every resource catalogue has been published.
 pub(super) type LinkCheck = (&'static Descriptor, Vec<String>);
 
-struct Input<'a> {
-    path: &'a str,
-    descriptor: &'static Descriptor,
-    key: &'a str,
-    bytes: Option<Arc<[u8]>>,
-    value: Managed,
-    writes: Writes,
-}
-
-pub(super) fn compose(
-    index: &mut Index,
-    layers: &[Layer],
-    mut inventories: Vec<selection::Inventory>,
-    root: symphonia_script::schema::TypeId,
-) -> Result<Vec<LinkCheck>> {
-    let registry = index.metadata.registry;
-    let checked = registry.graph.checked().map_err(anyhow::Error::msg)?;
-    let Managed::Map(fields) = Managed::from(
-        checked
-            .normalize(root, Value::Object(Map::new()))
-            .map_err(anyhow::Error::msg)?,
-    ) else {
-        anyhow::bail!("invalid Library schema")
-    };
-    let mut state = Arc::unwrap_or_clone(fields);
-    // The base already indexed all its names and their parent directories.
-    // Overlay mods directly onto that index instead of rebuilding it per row.
-    let mut namespace = std::mem::take(&mut inventories[0].package);
-    let mut modules = Modules::new();
-    let mut writers = BTreeMap::<String, Writes>::new();
-    let mut translations = translations::Documents::new(layers);
-    for (ordinal, (layer, inventory)) in layers.iter().zip(inventories).enumerate() {
-        let selection::Inventory {
-            entries, mut rows, ..
-        } = inventory;
-        let paths = index.select_layer(ordinal, layers, entries, &mut namespace)?;
-        // Only scripts can be imported. Keep their names across layers but
-        // discard compiled inputs because later mods can patch their text.
-        for cell in modules.values_mut() {
-            cell.take();
-        }
-        for path in paths.iter().filter(|path| path.ends_with(".sym")) {
-            modules.entry(path.clone()).or_default();
-        }
-        let sources = Sources {
-            index,
-            layers,
-            tables: MessageTables::default(),
-            modules: &modules,
-        };
-        // Full documents within a layer are independent. Publish them in
-        // path order before applying any patches or looking up links.
-        let documents = paths
-            .iter()
-            .map(String::as_str)
-            .filter(|&path| path.ends_with(".jsonc") && path != DESCRIPTOR)
-            .map(|path| {
-                (
-                    path,
-                    writers.remove(path).unwrap_or_default(),
-                    rows.remove(path),
-                )
-            });
-        let inputs = source::read_paths(documents, |(path, mut writes, row)| {
-            let context = || layer.describe(path);
-            let (descriptor, key) = owner(&registry.descriptors, path).with_context(context)?;
-            let (value, bytes) =
-                layer.read_document(path, row, translations.is_diff_target(path))?;
-            let value = writes
-                .admit(checked, descriptor, ordinal, Some(value), None)
-                .with_context(context)?;
-            Ok(Input {
-                path,
-                descriptor,
-                key,
-                bytes,
-                value,
-                writes,
-            })
-        })?;
-        for Input {
-            path,
-            descriptor,
-            key,
-            bytes,
-            value,
-            writes,
-        } in inputs
-        {
-            translations.replace(path, bytes);
-            *slot(&mut state, descriptor, key)? = value;
-            writers.insert(path.to_owned(), writes);
-        }
-        for patch in paths.iter().filter(|path| path.ends_with(".patch.sym")) {
-            let path = format!("{}.jsonc", patch.strip_suffix(".patch.sym").unwrap());
-            let (descriptor, key) = owner(&registry.descriptors, &path)?;
-            let slot = slot(&mut state, descriptor, key)?;
-            ensure!(
-                !matches!(slot, Managed::Null),
-                "patch requires an inherited document: {path}"
-            );
-            let module = patch.strip_suffix(".sym").unwrap().replace('/', "::");
-            let value = run_patch(&module, &sources, &registry.graph, descriptor.schema, slot)
-                .with_context(|| format!("{}: {patch}", layer.name))?;
-            let source = Arc::new(layer.contribution(patch));
-            let admitted = writers
-                .entry(path.clone())
-                .or_default()
-                .admit(
-                    checked,
-                    descriptor,
-                    ordinal,
-                    Some(value.into()),
-                    Some((Some(slot), &source)),
-                )
-                .with_context(|| format!("{}: {patch}", layer.name))?;
-            translations.edit(&path, Some(slot), &admitted);
-            *slot = admitted;
-        }
-        if paths.iter().any(|path| path == "overlay.sym") {
-            let previous = Managed::Map(Arc::new(state.clone()));
-            let result = run_patch("overlay", &sources, checked, root, &previous)
-                .with_context(|| format!("{}: overlay.sym", layer.name))?;
-            drop(previous);
-            overlay(
-                registry,
-                &mut state,
-                result,
-                &mut writers,
-                &mut translations,
-                ordinal,
-                &Arc::new(layer.contribution("overlay.sym")),
-            )
-            .with_context(|| format!("{}: overlay.sym", layer.name))?;
-        }
-        // A layer's scripts see the same inputs whether the owner was
-        // inherited, supplied here, or added by the overlay itself.
-        for (path, translation) in layer.translations.documents() {
-            let (descriptor, key) = owner(&registry.descriptors, path)?;
-            let slot = slot(&mut state, descriptor, key)?;
-            ensure!(
-                !matches!(slot, Managed::Null),
-                "translation requires an owner: {translation}"
-            );
-            *slot = translations
-                .apply(layer, path, translation, rows.remove(translation), slot)
-                .and_then(|value| {
-                    writers
-                        .entry(path.clone())
-                        .or_default()
-                        .admit(
-                            checked,
-                            descriptor,
-                            ordinal,
-                            Some(value),
-                            Some((Some(slot), &Arc::new(layer.contribution(translation)))),
-                        )
-                        .with_context(|| format!("{}: {translation}", layer.name))
-                })
-                .with_context(|| layer.describe(translation))?;
-        }
-    }
-    index.files.retain(|path, _| {
-        if path != DESCRIPTOR && path.ends_with(".jsonc") {
-            namespace.remove(path);
-            return false;
-        }
-        true
-    });
-    index.metadata.writers = writers;
-    // All layer edits are already in state, including forward references.
-    // Finish admitting owners before reporting the first broken link.
-    let mut links = Ok(());
-    let mut effect_links = Vec::new();
-    let mut checks = Vec::new();
-    for descriptor in &registry.descriptors {
-        let mut family = Vec::new();
-        let mut documents = Vec::new();
-        let field = state.get_mut(&descriptor.field).unwrap();
-        let members = match (&descriptor.pattern, field) {
-            (Pattern::Single(_), Managed::Null) => Vec::new(),
-            (Pattern::Single(path), value) => {
-                vec![(path.clone(), std::mem::replace(value, Managed::Null))]
-            }
-            (_, Managed::Map(map)) => Arc::make_mut(map)
-                .iter_mut()
-                .map(|(key, value)| (key.clone(), std::mem::replace(value, Managed::Null)))
+impl Index {
+    pub(super) fn compose(
+        &mut self,
+        mut inventories: Vec<selection::Inventory>,
+        root: Schema,
+    ) -> Result<Vec<LinkCheck>> {
+        let mut composition = Composition {
+            columns: self
+                .registry
+                .descriptors
+                .iter()
+                .map(|_| Column::default())
                 .collect(),
-            _ => anyhow::bail!("expected a Library collection"),
+            edits: HashSet::new(),
+            edit_all: false,
         };
-        for (key, value) in members {
-            let bytes = serde_json::to_vec(&value)?;
-            let path = descriptor.pattern.path(&key)?;
-            validate_path(&path)?;
-            namespace.overlay(&path, false)?;
-            let writes = index
-                .metadata
-                .writers
-                .get_mut(&path)
-                .context("missing metadata contribution")?;
-            let mut resource_keys = std::mem::take(&mut writes.references);
-            if descriptor.family == Some(Effect::FAMILY) {
-                // A particle's child names a program in its own bank. Index it
-                // like a program selected from an action or a projectile.
-                for (family, program, _) in &mut resource_keys {
-                    if family == Effect::FAMILY {
-                        *program = format!("{key}#{program}");
-                    }
+        // Plan every use of a document as a script value. Unedited rows can
+        // discard their normalized trees as soon as the worker admits them.
+        for inventory in &inventories {
+            composition.edit_all |= inventory.documents.overlay;
+            composition
+                .edits
+                .extend(inventory.documents.patches.keys().cloned());
+            composition
+                .edits
+                .extend(inventory.documents.translations.keys().cloned());
+        }
+        // Overlay directly onto the base package's checked directory index.
+        let mut namespace = std::mem::take(&mut inventories[0].package);
+        let mut reserved = Vec::new();
+        for (ordinal, inventory) in inventories.into_iter().enumerate() {
+            self.layers.push(inventory.layer);
+            let paths =
+                self.select_layer(ordinal, inventory.entries, &mut namespace, &mut reserved)?;
+            let pass = Sources {
+                index: self,
+                ordinal,
+                tables: MessageTables::default(),
+                modules: OnceCell::new(),
+            };
+            composition.apply(&pass, &paths, inventory.documents, root)?;
+            reserved.extend(paths);
+        }
+        // Physical documents and collection files reserve their names during all
+        // overlay passes. Only surviving logical owners enter the file index.
+        for path in reserved {
+            namespace.remove(&path);
+        }
+        let checks = self.publish(composition.columns, &mut namespace)?;
+        self.directories.extend(namespace.directories());
+        Ok(checks)
+    }
+
+    /// Publish owners in schema order and members in key order. Link checks
+    /// start only after every catalogue and supporting document is available.
+    fn publish(
+        &mut self,
+        columns: Vec<Column>,
+        namespace: &mut PackageInventory,
+    ) -> Result<Vec<LinkCheck>> {
+        let mut checks = Vec::new();
+        let mut links = Vec::new();
+        for (descriptor, column) in self.registry.descriptors.iter().zip(columns) {
+            let mut family = Vec::new();
+            let mut documents = Vec::new();
+            for (key, mut row) in column.rows {
+                let path = descriptor.pattern.path(&key)?;
+                if !row.writers.is_empty() {
+                    self.writers.insert(path.clone(), row.writers);
                 }
-            }
-            let document = writes
-                .admitted
-                .take()
-                .context("missing admitted document")?;
-            let typed = if descriptor.catalogue.is_some() {
-                family.push((key, document));
-                None
-            } else {
-                if descriptor.links.is_some() {
+                let Some(Selected {
+                    typed,
+                    value,
+                    mut references,
+                }) = row.selected
+                else {
+                    continue;
+                };
+                let bytes = match value {
+                    Normalized::Fixed(bytes) => bytes,
+                    Normalized::Editable(value) => serde_json::to_vec(&value)?.into(),
+                };
+                // A null single document is the script representation of absence.
+                if matches!(descriptor.pattern, Pattern::Single(_)) && bytes.as_ref() == b"null" {
+                    continue;
+                }
+                validate_path(&path)?;
+                let public: Arc<str> = path.as_str().into();
+                namespace.overlay(public.clone(), false)?;
+                if matches!(descriptor.pattern, Pattern::Resource { .. }) {
+                    if descriptor.pattern.family() == Some(Effect::FAMILY) {
+                        // Particle children select a named program in their own bank.
+                        for (family, program, _) in &mut references {
+                            if *family == Effect::FAMILY {
+                                *program = format!("{key}#{program}");
+                            }
+                        }
+                    }
+                    family.push((key, typed.clone()));
+                } else if descriptor.links.is_some() {
                     documents.push(path.clone());
                 }
-                Some(Arc::from(document))
-            };
-            let physical = writes.physical;
-            let overrides: Vec<_> = writes
-                .layers
-                .windows(2)
-                .map(|pair| Override {
-                    path: path.clone(),
-                    previous: layers[pair[0]].name.clone(),
-                    replacement: layers[pair[1]].name.clone(),
-                })
-                .collect();
-            ensure!(
-                index.document(&path).is_none(),
-                "multiple typed owners for {path}"
-            );
-            ensure!(
-                bytes.len() <= crate::preparation::JSON_LIMIT,
-                "composed metadata exceeds size limit"
-            );
-            let mut references = BTreeMap::<_, BTreeMap<String, Vec<String>>>::new();
-            let mut assets = Vec::new();
-            if links.is_ok() {
-                links = resource_keys.into_iter().try_for_each(|(family, key, property)| {
-                    if let Some(kind) = family.strip_prefix("media:") {
-                        // Inline silent instrument samples omit their recording path.
-                        if kind == "sample" && key.is_empty() {
-                            return Ok(());
-                        }
-                        let role = index.check_media(layers, kind, &key).map_err(|error| format!(
-                            "{path}{property}: {error:#}; reference source {}",
-                            index.metadata.describe(&path, &property, layers),
-                        ))?;
-                        assets.push(AssetLink {
-                            property: (!key.contains('#')).then_some(property),
-                            name: key,
-                            role,
-                        });
-                        return Ok(());
-                    }
-                    let (target, canonical) = registry.family_descriptor(&family)
-                        .and_then(|target| Some((target, target.family?)))
-                        .ok_or_else(|| format!("unknown resource family {family}"))?;
-                    let key = if canonical == Effect::FAMILY {
-                        let reference = EffectRef::new(&key).map_err(|e| e.to_string())?;
-                        let owner = reference.bank.as_str().to_owned();
-                        effect_links.push((path.clone(), property.clone(), reference));
-                        assets.push(AssetLink { name: key, role: Role::Program, property: None });
-                        owner
-                    } else {
-                        key
-                    };
-                    if !matches!(&state[&target.field], Managed::Map(map) if map.contains_key(&key)) {
-                        let target_path = target.pattern.path(&key).map_err(|error| error.to_string())?;
-                        return Err(format!(
-                            "{path}{property}: missing {family} resource {key}; reference source {}; target source {}",
-                            index.metadata.describe(&path, &property, layers),
-                            index.metadata.describe(&target_path, "$", layers)
-                        ));
-                    }
-                    references.entry(canonical).or_default()
-                        .entry(key).or_default().push(property);
-                    Ok(())
-                });
+                self.document(&path)
+                    .is_none()
+                    .require_with(|| format!("multiple typed owners for {path}"))?;
+                (bytes.len() <= JSON_LIMIT).require("composed metadata exceeds size limit")?;
+                if !references.is_empty() {
+                    links.push((path.clone(), references));
+                }
+                row.file.document = Some(Box::new(Document {
+                    bytes,
+                    typed,
+                    links: Vec::new(),
+                }));
+                self.files.insert(public, row.file);
             }
-            let selected = index.files.entry(path).or_default();
-            selected.resolved = Some(Box::new(Document {
-                bytes: Arc::from(bytes),
-                typed,
-                references,
-                assets,
-            }));
-            selected.layer = physical;
-            selected.overrides = (!overrides.is_empty()).then(|| Arc::new(overrides));
+            if let Pattern::Resource { collect, .. } = descriptor.pattern {
+                self.catalogues
+                    .insert(descriptor.rust_type, collect(family)?);
+            }
+            checks.push((descriptor, documents));
         }
-        if let Some(collect) = descriptor.catalogue {
-            index
-                .metadata
-                .catalogues
-                .insert(descriptor.rust_type, collect(family)?);
+        self.resolve_links(links)?;
+        Ok(checks)
+    }
+}
+
+impl Index {
+    /// Resolve directly against the published namespace. No placeholder
+    /// entries or staging keys are needed to recognize forward references.
+    fn resolve_links(&mut self, links: Vec<(String, Vec<ResourceReference>)>) -> Result<()> {
+        for (path, pending) in links {
+            let mut resolved = Vec::with_capacity(pending.len());
+            for (family, name, property) in pending {
+                let source = || self.describe(&path, &property);
+                let target = if let Some(kind) = family.strip_prefix("media:") {
+                    // Inline silent instrument samples omit their recording path.
+                    if kind == "sample" && name.is_empty() {
+                        continue;
+                    }
+                    Target::Media(
+                        self.check_media(kind, &name).map_err(|error| {
+                            anyhow::anyhow!(
+                                "{path}{property}: {error:#}; reference source {}",
+                                source()
+                            )
+                        })?,
+                        name,
+                    )
+                } else {
+                    let owner = self
+                        .registry
+                        .family_descriptor(family)
+                        .with_context(|| format!("unknown resource family {family}"))?;
+                    let canonical = owner.pattern.family().expect("registered family");
+                    let program = (canonical == Effect::FAMILY)
+                        .then(|| EffectRef::new(&name))
+                        .transpose()?;
+                    let key = program.as_ref().map_or(name.as_str(), |p| p.bank.as_str());
+                    let Ok((slot, row)) = self.row(owner, key) else {
+                        let target_path = owner.pattern.path(key)?;
+                        anyhow::bail!(
+                            "{path}{property}: missing {canonical} resource {key}; reference source {}; target source {}",
+                            source(),
+                            self.describe(&target_path, "$")
+                        );
+                    };
+                    // A checked schema alias carries the playback role of this precise
+                    // occurrence. Keep the canonical key in the dependency index.
+                    if let Some(check) = self.registry.alias_check(family)
+                        && let Err(error) = check(row)
+                    {
+                        let target = owner.pattern.path(key)?;
+                        let field = error
+                            .downcast_ref::<crate::resources::PropertyError>()
+                            .map_or("$", |error| error.path.as_str());
+                        let location = format!(
+                            "{path}{property}, written by {}: {canonical} {key} {target}{field}, supplied by {}",
+                            source(),
+                            self.describe(&target, field)
+                        );
+                        return Err(error.context(location));
+                    }
+                    if let Some(reference) = program {
+                        // All banks have been published. Check the exact program
+                        // only after we know its owning bank exists.
+                        let bank = row
+                            .downcast_ref::<Effect>()
+                            .expect("registered effect bank");
+                        bank.member(&reference.bank, &reference.program).map_err(|error| {
+                            let target = format!(r#"$["programs"][{:?}]"#, reference.program);
+                            anyhow::anyhow!(
+                                "{path}{property}: {error}; reference source {}; target source {}",
+                                source(), self.describe(&reference.bank.entry_path(), &target)
+                            )
+                        })?;
+                        Target::Program(slot, name)
+                    } else {
+                        Target::Resource(canonical, slot)
+                    }
+                };
+                resolved.push((target, property));
+            }
+            self.files
+                .get_mut(path.as_str())
+                .unwrap()
+                .document
+                .as_mut()
+                .unwrap()
+                .links = resolved;
         }
-        checks.push((descriptor, documents));
+        Ok(())
     }
-    index.directories.extend(namespace.directories());
-    links.map_err(anyhow::Error::msg)?;
-    // Forward links can only select programs after all banks have been admitted.
-    for (path, property, reference) in effect_links {
-        reference
-            .member(index.metadata.catalogue()?)
-            .map_err(|error| {
-                let target = format!(r#"$["programs"][{:?}]"#, reference.program);
-                anyhow::anyhow!(
-                    "{path}{property}: {error}; reference source {}; target source {}",
-                    index.metadata.describe(&path, &property, layers),
-                    index
-                        .metadata
-                        .describe(&reference.bank.entry_path(), &target, layers),
-                )
-            })?;
-    }
-    // Unpatched documents use the same physical source attribution as media.
-    index
-        .metadata
-        .writers
-        .retain(|_, writes| !writes.properties.is_empty());
-    Ok(checks)
 }

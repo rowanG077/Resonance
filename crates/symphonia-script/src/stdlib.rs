@@ -119,7 +119,6 @@ type Handler = fn(&mut TextStore, &[String], &[i32]) -> Result<i32, String>;
 
 pub struct Function {
     pub declaration: NativeDeclaration,
-    pub parameter_names: &'static [&'static str],
     pub invoke: Handler,
 }
 
@@ -127,13 +126,9 @@ macro_rules! function {
     ($path:literal, ($($arg:ident: $ty:expr),*) -> $result:expr, |$store:ident, $strings:ident| $body:expr) => {
         Function {
             declaration: NativeDeclaration {
-                name: concat!("std::", $path),
-                opcode: 0,
-                parameters: &[$($ty),*],
-                result: Some($result),
-                suspends: false,
+                parameter_names: &[$(stringify!($arg)),*],
+                ..NativeDeclaration::function(concat!("std::", $path), 0, &[$($ty),*], Some($result))
             },
-            parameter_names: &[$(stringify!($arg)),*],
             invoke: |$store, $strings, args| {
                 let &[$($arg),*] = args else { return Err("invalid argument count".into()) };
                 $body

@@ -71,8 +71,7 @@ pub(super) fn draw(
         let opening = (age - 20. - 15. * row).max(0.);
         let width = 16. * opening;
         if width > 0. {
-            party::backdrop(
-                bars,
+            bars.backdrop(
                 [
                     (320. - width).max(viewport[0] - 4.),
                     y + 10.,
@@ -125,24 +124,18 @@ fn stat_text(
     let shadow = [[32, 32, 32, alpha / 2 + 32], [0, 0, 0, alpha / 2 + 32]];
     let colors = colors.map(|[r, g, b, _]| [r, g, b, alpha]);
     let scale = text::fit_columns(text, 14);
-    text::italic(
-        batch,
+    batch.caption(
         font,
         text,
         [x, y + 10.],
-        [20. * scale, 16.],
-        18. * scale,
-        40.,
+        ([20. * scale, 16.], 18. * scale, 40.),
         shadow,
     )?;
-    text::italic(
-        batch,
+    batch.caption(
         font,
         text,
         [x, y],
-        [20. * scale, 28.],
-        18. * scale,
-        14.,
+        ([20. * scale, 28.], 18. * scale, 14.),
         colors,
     )
 }
@@ -157,10 +150,8 @@ fn glow(batch: &mut Batch, centers: [f32; 2], y: f32, viewport: [f32; 2]) {
                 continue;
             }
             let color = |alpha| [128, 128, 128, alpha];
-            party::slanted_quad(
-                batch,
+            batch.strip(
                 [start, y, end, y + 40.],
-                [0.5; 4],
                 0.,
                 [color(left), color(right), color(left), color(right)],
             );

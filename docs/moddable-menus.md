@@ -40,10 +40,10 @@ on a separate clock with no access to the live encounter or save.
 
 ## Inspect and edit the installed menu
 
-Use the [Steam importer](../crates/steam-importer/README.md#rebuild-the-library)
+Use the [Steam importer](../crates/importer/README.md#rebuild-the-library)
 from the same build. Run a full import when the library format or Steam
 script definitions change. In a complete, compatible library,
-[`--category menu-scripts`](../crates/steam-importer/README.md#update-individual-categories)
+[`--category menu-scripts`](../crates/importer/README.md#update-individual-categories)
 refreshes the screen documents and menu scripts together.
 
 The importer groups the stock screen documents in
@@ -168,7 +168,7 @@ the controller's `run` task. The
 against its own host. List the controller calls with
 `resonance-script api menu` and the painter calls with
 `resonance-script api paint`. Both lists include the [runtime standard library](../scripts/std/README.md),
-[read-only gameplay bindings](../crates/game/src/menu/script/read.rs)
+[read-only gameplay bindings](../crates/game/src/menu/script/paint/read.rs)
 and [shared drawing primitives](../crates/game/src/menu/script/painting.rs).
 Each host checks which data the current scene provides. Gameplay edits
 invalidate cached reads before the next query.
@@ -336,7 +336,7 @@ its locals and instance values intact. A painter sees the last published
 snapshot, even if a prediction has already advanced the controller.
 See [typed menu state](../apps/website/modding/src/language-reference.md#menu-state).
 
-The [compiler](../crates/symphonia-script-compiler/src/compile/state.rs)
+The [compiler](../crates/symphonia-script/src/compiler/compile/declarations.rs)
 gives each field and array element a module-qualified name so independently
 compiled programs agree on the same value. It rejects writes in painters.
 The [menu runtime](../crates/game/src/menu/script/ui.rs) keeps these values
@@ -685,19 +685,21 @@ a recording without changing the saved chord.
 - Clear only this command with
   `tech::edit(caster, id, tech::Operation::ClearBinding(owner))`.
 
-Save version 32 requires an `arte_bindings` list for each character, doll
-and inactive loadout, even with the standard editor. Saves with only the
-old directional and assist arrays are rejected without conversion. Unison keeps its own
-choice.
+Save version 33 groups each character's artes, bindings, use counts and EX
+skills under `training`. Dolls keep a separate training record that travels
+with the item. Each record and inactive loadout requires an `arte_bindings`
+list, even with the standard editor. Unison keeps its own choice.
 
 ## Regression checks
 
 Set `RESONANCE_TEST_ASSETS` to an unmodified Steam import from the same
-build. The [replay tests](../crates/game/tests/menu_equivalence.rs) compare
+build. The [replay tests](../crates/game/tests/menus/menu_equivalence.rs) compare
 cues, intermediate state and changes to saved progress against per-screen
-digests recorded before the Rust controllers were removed.
-[Test helpers](../crates/game/tests/common/archive) translate script values
-into the historical format for comparison. Save and Load use a new layout
+digests. The [snapshot](../crates/game/tests/menus/menu_equivalence/state.rs)
+captures script memory, published layout defaults, returned child screens,
+gameplay selections and editor drafts directly. Both the synthetic and
+installed replays matched the original Rust controller digests on the same
+ticks used for these captures. Save and Load use a new layout
 and input sequence, so their tests compare the bundled and installed
 scripts directly. The [file browser tests](../crates/game/src/menu/script/slots.rs)
 check paging, shared selection and confirmation separately.
@@ -717,8 +719,8 @@ also exercise broken and immediately returning editors. Both suites run
 without imported assets.
 
 ```sh
-cargo test -p resonance-game --test menu_equivalence -- --include-ignored
-cargo test -p resonance-game --test shops -- --include-ignored
+cargo test -p resonance-game --test menus -- --include-ignored menu_equivalence::
+cargo test -p resonance-game --test menus -- --include-ignored shops::
 cargo test -p resonance-game --lib menu::script
 cargo test -p resonance-game --lib stock_battle_menu_replay
 cargo test -p resonance-game --lib menu_failure_tests
@@ -736,7 +738,7 @@ command requires a GPU. Set `RESONANCE_MENU_CAPTURE_DIR` to retain the
 offscreen renders.
 
 ```sh
-cargo test -p resonance-game --test menu_mods -- --include-ignored
+cargo test -p resonance-game --test menus -- --include-ignored menu_mods::
 cargo test -p resonance-presentation --lib animated_party_and_event_journal_share_a_live_field_menu -- --ignored --test-threads=1
 ```
 

@@ -10,38 +10,26 @@ fn wave(
 ) -> Result<()> {
     fs::write(
         path,
-        resonance_asset_writer::flac::encode(2, rate, frames.as_flattened(), repeat)?,
+        resonance_formats::flac::encode(2, rate, frames.as_flattened(), repeat)?,
     )?;
     Ok(())
 }
 
 #[test]
 fn recordings_preserve_intro_fractional_loops_pause_and_independent_cursors() -> Result<()> {
-    let (root, _) = crate::package::tests::fixture();
-    let path = root.0.join("music.flac");
-    wave(
-        &path,
-        32000,
-        &[[0, 0], [100, 200], [200, 400], [300, 600], [999, 999]],
-        Some(1..4),
-    )?;
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("music.flac");
+    let frames = [[0, 0], [100, 200], [200, 400], [300, 600], [999, 999]];
+    wave(&path, 32000, &frames, Some(1..4))?;
     let track = Prepared::new(File::open(&path)?)?;
     let memory = Prepared::from_source(StreamReader::from_bytes(fs::read(&path)?.into()))?;
     assert_eq!(memory.repeat(), track.repeat());
     let mut player = track.start(48000)?;
     let mut memory = memory.start(48000)?;
     let mut other = track.start(32000)?;
-    let expected = [
-        0.,
-        200. / 3.,
-        400. / 3.,
-        200.,
-        800. / 3.,
-        700. / 3.,
-        100.,
-        500. / 3.,
-    ];
-    for expected in expected {
+    // Thirds of a PCM unit, including interpolation across the loop join.
+    for thirds in [0., 200., 400., 600., 800., 700., 300., 500.] {
+        let expected = thirds / 3.;
         let frame = player.next_frame()?.unwrap();
         assert_eq!(memory.next_frame()?, Some(frame));
         assert!(
@@ -58,22 +46,11 @@ fn recordings_preserve_intro_fractional_loops_pause_and_independent_cursors() ->
     assert_eq!(player.position(), before);
     player.pause(false);
     assert!(player.next_frame()?.unwrap()[0] > 0.);
-    let once_path = root.0.join("once.flac");
-    wave(
-        &once_path,
-        32000,
-        &[[0, 0], [100, 200], [200, 400], [300, 600], [999, 999]],
-        None,
-    )?;
+    let once_path = root.path().join("once.flac");
+    wave(&once_path, 32000, &frames, None)?;
     let mut once = Prepared::new(File::open(&once_path)?)?.start(32000)?;
-    for frame in [
-        [0., 0.],
-        [100., 200.],
-        [200., 400.],
-        [300., 600.],
-        [999., 999.],
-    ] {
-        assert_eq!(once.next_frame()?, Some(frame));
+    for frame in frames {
+        assert_eq!(once.next_frame()?, Some(frame.map(f32::from)));
     }
     assert_eq!(once.next_frame()?, None);
     assert_eq!(once.next_frame()?, None);
@@ -82,8 +59,8 @@ fn recordings_preserve_intro_fractional_loops_pause_and_independent_cursors() ->
 
 #[test]
 fn music_seeks_handle_large_final_packets_and_exact_block_boundaries() -> Result<()> {
-    let (root, _) = crate::package::tests::fixture();
-    let path = root.0.join("music.flac");
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("music.flac");
     // Independent full-range channels make the final FLAC packet larger
     // than the whole quiet intro. A binary seek can land inside that packet.
     let mut state = 1u32;
@@ -121,8 +98,8 @@ fn music_seeks_handle_large_final_packets_and_exact_block_boundaries() -> Result
 
 #[test]
 fn recordings_pin_replaced_files_validate_current_bounds_and_use_bounded_pages() -> Result<()> {
-    let (root, _) = crate::package::tests::fixture();
-    let path = root.0.join("music.flac");
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("music.flac");
     let frames: Vec<_> = (0..PAGE_FRAMES * 5)
         .map(|index| [index as i16, -(index as i16)])
         .collect();
@@ -134,13 +111,13 @@ fn recordings_pin_replaced_files_validate_current_bounds_and_use_bounded_pages()
     )?;
     let old = Prepared::new(File::open(&path)?)?;
     assert!(old.pages.len() <= 2);
-    let replacement = root.0.join("replacement.flac");
+    let replacement = root.path().join("replacement.flac");
     wave(&replacement, 48000, &[[77; 2]; 100], None)?;
     fs::rename(&replacement, &path)?;
     let fresh = Prepared::new(File::open(&path)?)?;
     assert_eq!((fresh.frames(), fresh.sample_rate()), (100, 48000));
-    let invalid = root.0.join("invalid.flac");
-    let mut bad = resonance_asset_writer::flac::encode(2, 32000, &[1; 20], Some(0..10))?;
+    let invalid = root.path().join("invalid.flac");
+    let mut bad = resonance_formats::flac::encode(2, 32000, &[1; 20], Some(0..10))?;
     let tag = bad.windows(10).position(|w| w == b"LOOPEND=10").unwrap();
     bad[tag + 9] = b'1';
     fs::write(&invalid, bad)?;

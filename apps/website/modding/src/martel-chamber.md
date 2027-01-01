@@ -413,7 +413,7 @@ again once you've watched the skit.
 
 Prepare `models/field/props/treasure-chest/interactive` in
 [actors.jsonc](https://github.com/rowanG077/Resonance/blob/main/mods/martel-chamber/fields/martel-chamber/actors.jsonc).
-Keep the `native_models` entry too. Selector `2147418368` is the
+Keep `"selector": 2147418368` on the model entry. This is the
 engine's slot for the standard animated chest. It selects a model. Each
 individual chest gets its own **flag** to remember whether you opened it.
 
@@ -772,11 +772,11 @@ to see how the two [battle records](enemies.md) work together.
 
 The Glass Golem awards the [Momentum Ring](equipment.md) through
 the ordinary battle results screen. Replace the first drop on the
-copy before inserting it into `library.monsters`.
+copy before inserting it into `library.monsters`. Import `assets::Monster`
+at the top of the overlay.
 
 ```text
-golem.drops[0] = Some("items/momentum-ring");
-golem.drop_chances[0] = 100;
+golem.drops[0] = Some(Monster::ItemDrop { item: "items/momentum-ring", chance: 100 });
 ```
 
 The second drop still has its own roll. The boss only fights once,

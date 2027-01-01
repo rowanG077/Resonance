@@ -2,8 +2,8 @@
 use super::{
     Camera, CameraPose, MAXIMUM_FOCUS_SPEED, ZOOM_RESPONSE, add, approach_position, scale, sub,
 };
-use crate::{Actor, ActorId, Battle, BattlePhase, Control, Side, project_screen_x};
-use anyhow::{Result, ensure};
+use crate::prelude::*;
+use crate::{BattlePhase, project_screen_x};
 
 const GROUP_CAMERA_HEADING: f32 = -3.;
 const CAMERA_HOLD_TICKS: u32 = 20;
@@ -56,15 +56,13 @@ impl Battle {
             })
             .map(|(index, actor)| (actor.control_slot.index(), ActorId(index as u8)))
             .collect();
-        ensure!(
-            self.phase() == BattlePhase::Results
-                && order.len() <= crate::PARTY_CAPACITY
-                && !foreground.is_empty()
-                && foreground.iter().enumerate().all(|(i, id)| {
-                    order.iter().any(|(_, actor)| actor == id) && !foreground[..i].contains(id)
-                }),
-            "invalid result formation"
-        );
+        (self.phase() == BattlePhase::Results
+            && order.len() <= crate::PARTY_CAPACITY
+            && !foreground.is_empty()
+            && foreground.iter().enumerate().all(|(i, id)| {
+                order.iter().any(|(_, actor)| actor == id) && !foreground[..i].contains(id)
+            }))
+        .require("invalid result formation")?;
         order.sort_by_key(|(slot, id)| {
             foreground
                 .iter()
@@ -85,7 +83,7 @@ impl Battle {
         };
         let angle_step = 360. / (order.len() - 1).max(1) as f32 + PARTY_ARC_EXTRA_DEGREES;
         for (i, &(_, id)) in order.iter().enumerate() {
-            let actor = &mut self.actors[id.index()];
+            let actor = &mut self.actors[id];
             let [x, z] = match positions {
                 Some(positions) => positions[i],
                 None if i == 0 => [0.; 2],
@@ -146,10 +144,10 @@ impl Camera {
 
         self.pose = self.frame();
         let focus = self.pose.focus;
-        let [x, _, z] = self.summon_focus.map_or_else(
-            || defeat_midpoint(actors, self.pose),
-            |summon| summon.target,
-        );
+        let [x, _, z] = self
+            .summon_focus
+            .and_then(|shot| shot.focus)
+            .unwrap_or_else(|| defeat_midpoint(actors, self.pose));
         let distance = (x - focus[0]).hypot(z - focus[2]);
         let speed = (PAN_SPEED + PAN_RESPONSE * distance).min(MAXIMUM_FOCUS_SPEED);
         approach_position(&mut self.pose.focus, [x, focus[1], z], speed);
@@ -157,7 +155,7 @@ impl Camera {
             self.pose.eye = add(self.pose.eye, sub(self.pose.focus, focus));
         } else {
             self.approach_pitch(pitch);
-            if actors[self.definition.leader.index()].control == Control::Auto {
+            if actors[self.definition.leader].control == Control::Auto {
                 self.pose.yaw += AUTO_ORBIT_STEP;
                 self.constrain_yaw();
             }

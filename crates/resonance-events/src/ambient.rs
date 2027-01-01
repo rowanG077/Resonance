@@ -179,36 +179,35 @@ mod tests {
             });
             world.actors.insert(actor, emitter);
         }
-        world.step_ambient_sound();
-        assert_eq!(world.audio_commands.len(), 2);
-        assert!(matches!(
-            world.audio_commands[0],
-            AudioCommand::Named(NamedAudioCommand::Sound {
-                slot: Some(5),
-                volume: 100,
-                repeat: true,
-                ..
-            })
-        ));
-        world.audio_commands.clear();
+        let commands = |world: &mut GameWorld| {
+            world.step_ambient_sound();
+            std::mem::take(&mut world.audio_commands)
+        };
+        use AudioCommand::{Named, SoundVolume, StopSound};
+        let heard = commands(&mut world);
+        assert_eq!(heard.len(), 2);
+        let Named(NamedAudioCommand::Sound {
+            slot,
+            volume,
+            repeat,
+            ..
+        }) = &heard[0]
+        else {
+            panic!("expected repeating ambient sound")
+        };
+        assert_eq!((*slot, *volume, *repeat), (Some(5), 100, true));
         world.actors.get_mut(&10).unwrap().position[0] = 80.;
-        world.step_ambient_sound();
         assert!(matches!(
-            world.audio_commands.as_slice(),
-            [AudioCommand::SoundVolume {
+            commands(&mut world).as_slice(),
+            [SoundVolume {
                 slot: 5,
-                volume: 19
-            }] | [AudioCommand::SoundVolume {
-                slot: 5,
-                volume: 20
+                volume: 19 | 20
             }]
         ));
-        world.audio_commands.clear();
         world.actors.get_mut(&1).unwrap().position[0] = 1000.;
-        world.step_ambient_sound();
         assert!(matches!(
-            world.audio_commands.as_slice(),
-            [AudioCommand::StopSound(5), AudioCommand::StopSound(6)]
+            commands(&mut world).as_slice(),
+            [StopSound(5), StopSound(6)]
         ));
     }
 }

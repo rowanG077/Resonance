@@ -1,6 +1,6 @@
 # Mods
 
-The Steam library includes the [import corrections](../crates/steam-importer/src/corrections/README.md).
+The Steam library includes the [import corrections](../crates/importer/src/corrections/README.md).
 The importer installs Ghost Wolf in `local/mods/000100-ghost-wolf` if the
 directory is missing or empty. It leaves existing files alone. To refresh
 an older example, move the folder outside `local/mods` before importing.
@@ -56,9 +56,9 @@ Loading a save does not give the player new items or techniques.
 | [Unlock Limit](unlock-limit) | Belteon | Activates one ally's Over Limit. |
 
 The [menu mods](../docs/moddable-menus.md) work separately or together.
-Use the importer from your game build. [Run a full import](../crates/steam-importer/README.md#rebuild-the-library)
+Use the importer from your game build. [Run a full import](../crates/importer/README.md#rebuild-the-library)
 when the library format or Steam script definitions change. In a complete,
-compatible library, [refresh the screens and scripts](../crates/steam-importer/README.md#update-individual-categories)
+compatible library, [refresh the screens and scripts](../crates/importer/README.md#update-individual-categories)
 with `--category menu-scripts`. To try Sidequests with Animated Party,
 check both mods together and launch them in the same order.
 
@@ -90,6 +90,6 @@ and calls to the stock editors.
 ```sh
 export RESONANCE_TEST_ASSETS="$PWD/local/steam-assets"
 cargo test -p resonance-presentation --lib scenario_path_mods -- --ignored
-cargo test -p resonance-game --features test-support --test example_mods -- --ignored
-cargo test -p resonance-game --test menu_mods -- --include-ignored
+cargo test -p resonance-game --features test-support --test exploration -- --ignored example_mods::
+cargo test -p resonance-game --test menus -- --include-ignored menu_mods::
 ```

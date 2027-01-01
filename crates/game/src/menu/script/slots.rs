@@ -4,37 +4,29 @@ use super::*;
 use crate::menu::{Command, MAX_SLOT_PAGE, Slot};
 use symphonia_script::stdlib::TextStore;
 
-const PLAY_TIME: Type = record!("game::party::PlayTime", hours: TEXT, minutes, phase, seconds);
-const DATE_TIME: Type = record!("game::slots::DateTime", year, month, day, hour, minute);
-const ENTRY: Type = record! {
-    "game::slots::Entry", status: STATUS, time: PLAY_TIME, members, gald, battles, combo,
-    location: TEXT, synopsis: TEXT, screenshot: Bool, saved_at: DATE_TIME,
-};
-const DIRECTORY: Type =
-    record!("game::slots::Directory", ready: Bool, saving: Bool, occupied, latest);
-menu_enum!(
-    STATUS,
-    "game::slots::Status",
-    Status {
-        Empty,
-        Saved,
-        Damaged,
-        Loading,
-    }
-);
+menu_enum! { STATUS = slots::Status as Status { Empty, Saved, Damaged, Loading } }
 
-fn play_time(texts: &mut TextStore, ticks: u64) -> Result<[i32; 4], String> {
-    let seconds = ticks / 60;
-    // Keep the full hour count even when the script's seconds counter saturates.
-    Ok([
-        texts.insert((seconds / 3600).to_string())?,
-        (seconds / 60 % 60) as i32,
-        (ticks % 60) as i32,
-        i32::try_from(seconds).unwrap_or(i32::MAX),
-    ])
+menu_record! {
+    PLAY_TIME = party::PlayTime;
+    fn play_time(texts: &mut TextStore, ticks: u64) {
+        let seconds = ticks / 60;
+    } -> {
+        // Keep the full hour count even when the script's seconds counter saturates.
+        hours: TEXT = texts.insert((seconds / 3600).to_string())?,
+        minutes = (seconds / 60 % 60) as i32, phase = (ticks % 60) as i32,
+        seconds = i32::try_from(seconds).unwrap_or(i32::MAX),
+    }
 }
 
-pub(super) fn browser(h: &impl read::Read) -> Result<(&Menu, Mode), String> {
+menu_record! {
+    DATE_TIME = slots::DateTime;
+    fn date_time(date: time::OffsetDateTime) {} -> {
+        year = date.year(), month = date.month() as i32, day = date.day(),
+        hour = date.hour(), minute = date.minute(),
+    }
+}
+
+pub(super) fn browser(h: &impl read::Read) -> Reply<(&Menu, Mode)> {
     let Page::Slots(mode) = h.menu()?.page() else {
         return Err("not a file browser".into());
     };
@@ -42,9 +34,15 @@ pub(super) fn browser(h: &impl read::Read) -> Result<(&Menu, Mode), String> {
 }
 
 impl Menu {
+    pub(super) fn queue_file(&mut self, command: Command) {
+        self.slot_consent = None;
+        self.command = Some(command);
+        self.busy = true;
+    }
+
     /// Script row numbers are zero-based, but displayed file numbers must
     /// also fit a positive script integer.
-    pub fn save_slot(&self, row: i32) -> Result<&Slot, String> {
+    pub fn save_slot(&self, row: i32) -> Reply<&Slot> {
         self.slots
             .as_ref()
             .filter(|_| (0..i32::MAX).contains(&row))
@@ -53,28 +51,28 @@ impl Menu {
     }
 
     pub fn visible_slots_pending(&self) -> bool {
-        self.slots.as_ref().is_some_and(|slots| {
-            self.script_frame().is_some_and(|frame| {
-                frame
-                    .slot_page
-                    .clone()
-                    .any(|row| matches!(slots.get(row), Slot::Loading(_)))
-            })
-        })
+        let Some((slots, frame)) = self.slots.as_ref().zip(self.script_frame()) else {
+            return false;
+        };
+        frame
+            .slot_page
+            .clone()
+            .any(|row| matches!(slots.get(row), Slot::Loading(_)))
     }
 }
 
 impl Host<'_> {
-    fn slot_update(&self) -> Result<Mode, String> {
-        self.require_update()?;
+    fn slot_update(&mut self) -> Reply<Mode> {
+        self.updating()?;
         let (menu, mode) = browser(self)?;
-        if menu.busy || menu.closed || menu.notice.is_some() {
-            return Err("file browser is unavailable".into());
-        }
+        reject!(
+            menu.busy || menu.closed || menu.notice.is_some(),
+            "file browser is unavailable"
+        );
         Ok(mode)
     }
 
-    fn file_command(&self, mode: Mode, row: i32) -> Result<Option<Command>, String> {
+    fn file_command(&self, mode: Mode, row: i32) -> Reply<Option<Command>> {
         let slot = self.menu.save_slot(row)?;
         Ok(match mode {
             Mode::Save if self.menu.at_save_point && !matches!(slot, Slot::Loading(_)) => {
@@ -87,12 +85,12 @@ impl Host<'_> {
 }
 
 menu_reads! {
-    party::play_time(session: Bool) -> PLAY_TIME => |h, a, t| {
+    party::play_time(session: Bool) -> PLAY_TIME => |h, t| {
         let time = h.menu()?.play_time;
-        let ticks = if a[0] != 0 { time.session() } else { time.total() };
-        Ok(NativeResult::Values(play_time(t, ticks)?.into()))
+        let ticks = if session { time.session() } else { time.total() };
+        play_time(t, ticks)?
     };
-    slots::directory() -> DIRECTORY => |h, _| {
+    slots::directory() => |h| {
         let (menu, mode) = browser(h)?;
         let directory = menu.slots.as_deref();
         let occupied = directory.map_or(0, |slots| slots.by_time.len());
@@ -100,13 +98,14 @@ menu_reads! {
             Some((Some(_), std::cmp::Reverse(row))) => *row as i32,
             _ => -1,
         };
-        Ok(NativeResult::Values(vec![
-            directory.is_some().into(), (mode == Mode::Save).into(), occupied as i32, latest,
-        ]))
+    } -> Directory {
+        ready: Bool = directory.is_some(),
+        saving: Bool = mode == Mode::Save,
+        occupied = occupied as i32, latest,
     };
-    slots::entry(row) -> ENTRY => |h, a, t| {
+    slots::entry(row) => |h, t| {
         let (menu, _) = browser(h)?;
-        let slot = menu.save_slot(a[0])?;
+        let slot = menu.save_slot(row)?;
         let Slot::Saved { party, played_ticks, location, synopsis, screenshot, saved_at, .. } = slot else {
             let status = match slot {
                 Slot::Empty => Status::Empty,
@@ -115,105 +114,90 @@ menu_reads! {
             };
             let empty = t.insert("")?;
             // Hours are optional. Location and synopsis are always plain text.
-            let fields: [i32; ENTRY.slots()] = [
+            let missing: Entry = [
                 status as i32, -1, 0, 0, 0, 0, 0, 0, 0, empty, empty, 0, 0, 0, 0, 0, 0,
             ];
-            return Ok(NativeResult::Values(fields.into()));
+            return values(missing);
         };
-        let [hours, minutes, phase, seconds] = play_time(t, *played_ticks)?;
-        let [year, month, day, hour, minute] = saved_at.map_or([0; 5], |date| {
-            [date.year(), date.month() as i32, date.day().into(), date.hour().into(), date.minute().into()]
-        });
+        let time = play_time(t, *played_ticks)?;
+        let date = saved_at.map(date_time).transpose()?.unwrap_or_default();
         // A mod's field key or title can outlive the font that rendered it.
         let mut caption = |s: &str| t.insert(h.font().map_or_else(|| s.into(), |f| f.player_text(s)));
-        Ok(NativeResult::Values(vec![
-            Status::Saved as i32, hours, minutes, phase, seconds,
-            i32::try_from(party.formation.len()).map_err(|_| "formation too large")?,
-            i32::try_from(party.gald).map_err(|_| "invalid gald value")?,
-            party.battles.total.into(),
-            party.battles.maximum_combo.into(),
-            caption(location)?,
-            caption(synopsis)?,
-            screenshot.is_some().into(), year, month, day, hour, minute,
-        ]))
+    } -> Entry {
+        status: STATUS = Status::Saved as i32, time: PLAY_TIME,
+        members = i32::try_from(party.formation.len()).map_err(|_| "formation too large")?,
+        gald = i32::try_from(party.gald).map_err(|_| "invalid gald value")?,
+        battles = party.battles.total, combo = party.battles.maximum_combo,
+        location: TEXT = caption(location)?, synopsis: TEXT = caption(synopsis)?,
+        screenshot: Bool = screenshot.is_some(), saved_at: DATE_TIME = date,
     };
-    slots::saved_member(row, position) -> gameplay::MEMBER => |h, a, t| {
+    slots::saved_member(row, position: usize) -> gameplay::MEMBER => |h, t| {
         let (menu, _) = browser(h)?;
-        let Slot::Saved { party, .. } = menu.save_slot(a[0])? else {
+        let Slot::Saved { party, .. } = menu.save_slot(row)? else {
             return Err("no save in this slot".into());
         };
-        let position = a[1] as usize;
         let key = party.formation.get(position).ok_or("unknown formation slot")?;
         let member = party.member(key).ok_or("missing formation member")?;
-        gameplay::member(h, t, party, member)
+        gameplay::member(h, t, party, member)?
     };
 }
 
 menu_api! {
-    slots::preview(first, rows) => |h, a| {
+    slots::preview(first, rows: usize) => |h| {
         let (menu, _) = browser(h)?;
-        menu.save_slot(a[0])?;
-        let first = a[0] as usize;
-        let rows = a[1] as usize;
-        if h.pass == Pass::Update || !(1..=MAX_SLOT_PAGE).contains(&rows) || first + rows > i32::MAX as usize {
-            return Err(format!("preview requires a visible page of 1 to {MAX_SLOT_PAGE} slots during layout"));
-        }
+        menu.save_slot(first)?;
+        let first = first as usize;
+        reject!(
+            h.pass == Pass::Update || !(1..=MAX_SLOT_PAGE).contains(&rows) || first + rows > i32::MAX as usize,
+            format!("preview requires a visible page of 1 to {MAX_SLOT_PAGE} slots during layout")
+        );
         h.frame.slot_page = first..first + rows;
-        Ok(DONE)
     };
-    slots::retry() => |h, _| {
+    slots::retry() => |h| {
         h.slot_update()?;
-        if h.menu.slots.is_some() {
-            return Err("slot listing already available".into());
-        }
-        h.menu.slot_consent = None;
-        h.menu.command = Some(Command::ReadSlots);
-        h.menu.busy = true;
-        Ok(DONE)
+        reject!(h.menu.slots.is_some(), "slot listing already available");
+        h.menu.queue_file(Command::ReadSlots);
     };
-    slots::prepare(row) -> Bool => |h, a| {
+    slots::prepare(row) -> Bool => |h| {
         let mode = h.slot_update()?;
-        let eligible = h.file_command(mode, a[0])?.is_some();
+        let eligible = h.file_command(mode, row)?.is_some();
         if mode == Mode::Load
-            && let Slot::Invalid(message) = h.menu.save_slot(a[0])?
+            && let Slot::Invalid(message) = h.menu.save_slot(row)?
         {
             h.menu.notice = Some(message.clone());
         }
-        h.menu.slot_consent = eligible.then_some(a[0] as usize);
+        h.menu.slot_consent = eligible.then_some(row as usize);
         h.slot_confirmation = None;
-        scalar(eligible)
+        eligible
     };
-    slots::withdraw() => |h, _| {
+    slots::withdraw() => |h| {
         h.slot_update()?;
         h.menu.slot_consent = None;
         h.slot_confirmation = None;
-        Ok(DONE)
     };
-    slots::submit(row) => |h, a| {
+    slots::submit(row) => |h| {
         let mode = h.slot_update()?;
-        let index = a[0] as usize;
+        let index = row as usize;
         // Check both the request that predated this VM pass and its
         // current validity. Choosing Yes cannot also submit it.
-        if h.action != Some(MenuAction::Confirm)
+        reject!(
+            h.action != Some(MenuAction::Confirm)
             || h.slot_confirmation != Some(index)
-            || h.menu.slot_consent != Some(index)
-        {
-            return Err("file request requires an explicit confirmation".into());
-        }
-        let command = h
-            .file_command(mode, a[0])?
-            .ok_or("slot operation unavailable")?;
-        h.menu.command = Some(command);
-        h.menu.busy = true;
-        h.menu.slot_consent = None;
-        Ok(DONE)
+            || h.menu.slot_consent != Some(index),
+            "file request requires an explicit confirmation"
+        );
+        let command = h.file_command(mode, row)?.ok_or("slot operation unavailable")?;
+        h.menu.queue_file(command);
     };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_events::input::Button;
+    use ServiceCue::{Cancel as Back, Confirm, Error, Navigate, Page as TurnPage};
+    use resonance_events::input::Button::{Accept, Cancel, Down, Left, NextPage, Right, Ring};
+    const ROW: &str = "menu::slots_state::row";
+    const FIRST: &str = "menu::slots_state::first";
 
     fn browser(mode: Mode, scripts: Arc<Catalog>) -> anyhow::Result<Menu> {
         let mut menu = Menu::new(Page::Slots(mode), None, true);
@@ -224,6 +208,13 @@ mod tests {
         menu.slots = Some(Default::default());
         menu.finish(None);
         Ok(menu)
+    }
+
+    #[track_caller]
+    fn denied(menu: &mut Menu, reason: &str) {
+        menu.step(press(Accept));
+        menu.expect_fault(reason);
+        assert_eq!(menu.command(), None);
     }
 
     #[test]
@@ -249,14 +240,14 @@ mod tests {
                  || time.phase != 15 || time.seconds != 2147483647 { return; }",
         )?;
         let mut menu = browser(Mode::Load, Arc::new(scripts))?;
-        let mut party = crate::menu_fixture::fixture().2;
+        let mut party = crate::menu_fixture::fixture().1;
         party.formation.swap(0, 1);
         let first = party.member_index(&party.formation[0]).unwrap();
         party.members[first].base_stats[0] = 4321;
         let slots = Arc::make_mut(menu.slots.as_mut().unwrap());
         slots.insert(1, Slot::Invalid("Invalid save".into()));
         let saved = |time| Slot::Saved {
-            party: Arc::new(party.clone()),
+            party: party.clone(),
             location: "Test".into(),
             saved_at: Some(time::OffsetDateTime::from_unix_timestamp(time).unwrap()),
             synopsis: "Chapter".into(),
@@ -265,11 +256,11 @@ mod tests {
         };
         slots.insert(1_000_000, saved(1_700_000_000));
         slots.insert(2, saved(1_699_999_999));
-        tap(&mut menu, Button::Ring, Some(ServiceCue::Page.raw()));
-        assert_eq!(menu.ui.value("menu::slots_state::row"), Some(1_000_000));
-        tap(&mut menu, Button::Accept, Some(ServiceCue::Confirm.raw()));
-        tap(&mut menu, Button::Accept, Some(ServiceCue::Confirm.raw()));
-        assert_eq!(menu.take_command(), Some(Command::Load(1_000_000)));
+        run_steps!(|key| tap(&mut menu, key);
+            [Ring => Some(TurnPage.raw())] menu.ui.value(ROW) => Some(1_000_000);
+            [Accept => Some(Confirm.raw()), Accept => Some(Confirm.raw())]
+                menu.take_command() => Some(Command::Load(1_000_000));
+        );
         Ok(())
     }
 
@@ -278,27 +269,29 @@ mod tests {
         for mode in [Mode::Save, Mode::Load] {
             let mut menu = browser(mode, Catalog::stock()?)?;
             Arc::make_mut(menu.slots.as_mut().unwrap()).insert(1000, Slot::Loading(None));
-            menu.ui.retain("menu::slots_state::first", 990);
-            menu.ui.retain("menu::slots_state::row", 994);
-            tap(&mut menu, Button::Right, Some(ServiceCue::Page.raw()));
-            assert_eq!(menu.script_frame().unwrap().slot_page, 996..1002);
-            assert_eq!(menu.ui.value("menu::slots_state::row"), Some(1000));
-            assert!(menu.visible_slots_pending());
-            tap(&mut menu, Button::Accept, None);
-            assert_eq!(menu.slot_consent, None);
-            assert_eq!(menu.command(), None);
-            tap(&mut menu, Button::Left, Some(ServiceCue::Page.raw()));
-            assert_eq!(menu.script_frame().unwrap().slot_page, 990..996);
-            assert!(!menu.visible_slots_pending());
+            menu.ui.retain(FIRST, 990);
+            menu.ui.retain(ROW, 994);
+            run_steps!(|key| tap(&mut menu, key);
+                [Right => Some(TurnPage.raw())]
+                    menu.script_frame().unwrap().slot_page => 996..1002;
+                [] menu.ui.value(ROW) => Some(1000);
+                [] menu.visible_slots_pending();
+                [Accept => None] menu.slot_consent => None;
+                [] menu.command() => None;
+                [Left => Some(TurnPage.raw())]
+                    menu.script_frame().unwrap().slot_page => 990..996;
+                [] !menu.visible_slots_pending();
+            );
 
             let end = i32::MAX;
-            menu.ui.retain("menu::slots_state::first", end - 7);
-            menu.ui.retain("menu::slots_state::row", end - 2);
-            tap(&mut menu, Button::NextPage, Some(ServiceCue::Page.raw()));
-            tap(&mut menu, Button::NextPage, None);
-            tap(&mut menu, Button::Down, None);
-            assert_eq!(menu.ui.value("menu::slots_state::first"), Some(end - 6));
-            assert_eq!(menu.ui.value("menu::slots_state::row"), Some(end - 1));
+            menu.ui.retain(FIRST, end - 7);
+            menu.ui.retain(ROW, end - 2);
+            run_steps!(|key| tap(&mut menu, key);
+                [NextPage => Some(TurnPage.raw()), NextPage => None,
+                    Down => None]
+                    menu.ui.value(FIRST) => Some(end - 6);
+                [] menu.ui.value(ROW) => Some(end - 1);
+            );
         }
         Ok(())
     }
@@ -306,21 +299,24 @@ mod tests {
     #[test]
     fn save_and_load_share_the_cursor_but_not_the_prompt() -> anyhow::Result<()> {
         let mut save = browser(Mode::Save, Catalog::stock()?)?;
-        save.ui.retain("menu::slots_state::first", 121);
-        save.ui.retain("menu::slots_state::row", 126);
-        tap(&mut save, Button::Down, Some(ServiceCue::Navigate.raw()));
-        tap(&mut save, Button::Accept, Some(ServiceCue::Confirm.raw()));
-        assert_eq!(save.slot_consent, Some(127));
+        save.ui.retain(FIRST, 121);
+        save.ui.retain(ROW, 126);
+        run_steps!(|key| tap(&mut save, key);
+            [Down => Some(Navigate.raw()), Accept => Some(Confirm.raw())]
+                save.slot_consent => Some(127);
+        );
         let selection = save.ui.retained();
-        tap(&mut save, Button::Cancel, Some(ServiceCue::Cancel.raw()));
+        assert_eq!(tap(&mut save, Cancel), Some(Back.raw()));
         assert_eq!(save.slot_consent, None);
         let mut load = browser(Mode::Load, Catalog::stock()?)?;
         load.ui = selection;
-        tap(&mut load, Button::Accept, Some(ServiceCue::Error.raw()));
-        assert_eq!(load.ui.value("menu::slots_state::first"), Some(122));
-        assert_eq!(load.ui.value("menu::slots_state::row"), Some(127));
-        assert_eq!(load.ui.get("menu::slots_state::answer", -1), -1);
-        assert_eq!(load.command(), None);
+        run_steps!(|key| tap(&mut load, key);
+            [Accept => Some(Error.raw())]
+                load.ui.value(FIRST) => Some(122);
+            [] load.ui.value(ROW) => Some(127);
+            [] load.ui.get("menu::slots_state::answer", -1) => -1;
+            [] load.command() => None;
+        );
         Ok(())
     }
 
@@ -332,48 +328,33 @@ mod tests {
             "if slots::prepare(0) { slots::submit(0); } let info = slots::directory();",
         )?;
         let mut menu = browser(Mode::Save, Arc::new(scripts))?;
-        menu.step(press(Button::Accept));
-        let failure = menu.take_failure().expect("synthetic confirmation");
-        assert!(format!("{failure:#}").contains("explicit confirmation"));
-        assert_eq!(menu.command(), None);
+        denied(&mut menu, "explicit confirmation");
         Ok(())
     }
 
-    #[test]
-    fn confirmation_cannot_be_redirected_to_a_different_file() -> anyhow::Result<()> {
-        let mut menu = browser(Mode::Save, Catalog::stock()?)?;
-        menu.step(press(Button::Accept));
-        assert_eq!(menu.slot_consent, Some(0));
-        menu.ui.retain("menu::slots_state::row", 1);
-        menu.step(press(Button::Accept));
-        let failure = menu.take_failure().expect("redirected consent");
-        assert!(format!("{failure:#}").contains("explicit confirmation"));
-        assert_eq!(menu.command(), None);
-        Ok(())
-    }
+    resonance_content::scenarios! {
+        setup { let mut menu = browser(Mode::Save, Catalog::stock()?)?; }
+        confirmation_cannot_be_redirected_to_a_different_file {
+            menu.step(press(Accept));
+            assert_eq!(menu.slot_consent, Some(0));
+            menu.ui.retain(ROW, 1);
+            denied(&mut menu, "explicit confirmation");
+        }
 
-    #[test]
-    fn invalid_rows_cannot_select_files() -> anyhow::Result<()> {
-        let mut menu = browser(Mode::Save, Catalog::stock()?)?;
-        assert!(menu.save_slot(-1).is_err());
-        menu.ui.retain("menu::slots_state::row", i32::MAX);
-        menu.step(press(Button::Accept));
-        let failure = menu.take_failure().expect("invalid file address");
-        assert!(format!("{failure:#}").contains("invalid or unavailable file selection"));
-        assert_eq!(menu.slot_consent, None);
-        assert_eq!(menu.command(), None);
-        Ok(())
-    }
+        invalid_rows_cannot_select_files {
+            assert!(menu.save_slot(-1).is_err());
+            menu.ui.retain(ROW, i32::MAX);
+            denied(&mut menu, "invalid or unavailable file selection");
+            assert_eq!(menu.slot_consent, None);
+        }
 
-    #[test]
-    fn incomplete_directories_offer_retry_instead_of_save() -> anyhow::Result<()> {
-        let mut menu = browser(Mode::Save, Catalog::stock()?)?;
-        menu.slots = None;
-        assert!(menu.save_slot(0).is_err());
-        tap(&mut menu, Button::Accept, Some(ServiceCue::Confirm.raw()));
-        assert_eq!(menu.take_command(), Some(Command::ReadSlots));
-        assert_eq!(menu.slot_consent, None);
-        Ok(())
+        incomplete_directories_offer_retry_instead_of_save {
+            menu.slots = None;
+            assert!(menu.save_slot(0).is_err());
+            assert_eq!(tap(&mut menu, Accept), Some(Confirm.raw()));
+            assert_eq!(menu.take_command(), Some(Command::ReadSlots));
+            assert_eq!(menu.slot_consent, None);
+        }
     }
 
     #[test]
@@ -381,26 +362,18 @@ mod tests {
         for mode in [Mode::Save, Mode::Load] {
             let mut menu = browser(mode, Catalog::stock()?)?;
             if mode == Mode::Load {
-                Arc::make_mut(menu.slots.as_mut().unwrap()).insert(
+                let saved = crate::menu_fixture::saved_slot(
+                    &crate::menu_fixture::fixture().1,
                     0,
-                    Slot::Saved {
-                        party: crate::menu_fixture::fixture().2.into(),
-                        location: "Test".into(),
-                        saved_at: None,
-                        synopsis: String::new(),
-                        screenshot: None,
-                        played_ticks: 0,
-                    },
+                    ["Test", ""],
                 );
+                Arc::make_mut(menu.slots.as_mut().unwrap()).insert(0, saved);
             }
-            menu.step(press(Button::Accept));
+            menu.step(press(Accept));
             assert_eq!(menu.slot_consent, Some(0));
             menu.at_save_point = false;
             menu.slots = Some(Default::default());
-            menu.step(press(Button::Accept));
-            let failure = menu.take_failure().expect("unavailable operation");
-            assert!(format!("{failure:#}").contains("slot operation unavailable"));
-            assert_eq!(menu.command(), None);
+            denied(&mut menu, "slot operation unavailable");
         }
         Ok(())
     }

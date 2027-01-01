@@ -74,8 +74,17 @@ work alongside it.
 
 ## Write the price patch
 
-Create the nested folders and patch file alongside the manifest. Save as
-plain UTF-8 text. Check that the editor hasn't appended `.txt`.
+In your mod folder, create `items/apple-gel/item.patch.jsonc`. Keep the
+folders in the document path and insert `.patch` before `.jsonc`. Save this
+one line in the file.
+
+```json
+{"price": 200}
+```
+
+That's the whole edit. The icon, text and healing behavior stay as they
+were. Resonance reads the patch each time you load the mod. Keep the
+imported files unchanged.
 
 ```text
 workshop/
@@ -84,31 +93,15 @@ workshop/
     ├── README.md
     └── items/
         └── apple-gel/
-            └── item.patch.sym
+            └── item.patch.jsonc
 ```
 
-Put this entire program in `workshop/gel-price/items/apple-gel/item.patch.sym`.
+Save as UTF-8 and check that the editor hasn't appended `.txt`. Use regular
+files and directories. Resonance rejects symbolic links.
 
-```text
-script assets;
-use assets::Item;
-
-pub fn patch(original: Item) -> Item {
-    let mut item = original;
-    item.price = 200;
-    return item;
-}
-```
-
-The filename tells Resonance to edit the inherited `item.jsonc` at this
-location. The program uses SymphoniaScript. `Item` gives it the fields the
-loader understands. `original` is the item's value up to this point in load
-order. You make an editable copy, change its price and return the copy.
-The icon, text and healing behavior survive the edit.
-
-That's the whole mod. Leave the base library unchanged.
-Use regular files and directories throughout your mod.
-Resonance rejects symbolic links.
+To see what else you can change, run
+`./resonance assets describe items/apple-gel/item.jsonc`. Try
+[editing a single bonus](items.md#equipment-and-field-actions) next.
 
 ## Check the result
 

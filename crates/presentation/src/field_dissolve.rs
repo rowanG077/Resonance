@@ -1,6 +1,6 @@
 //! Blend a captured scene into the live image for dissolves and motion trails.
+use crate::renderer::fullscreen::{self, layout};
 use bevy::{
-    core_pipeline::FullscreenShader,
     prelude::*,
     render::{
         RenderApp, RenderStartup,
@@ -12,31 +12,27 @@ use bevy::{
     },
 };
 
-#[derive(Component, Clone, ShaderType)]
+/// All scene history inputs belong to the same committed camera frame.
+/// Keeping history takes a separate scene pass. Without a dissolve, fade or
+/// feedback now or at the next predicted update the native frame can draw the
+/// scene and its overlay in a single pass.
+#[derive(Component, Clone, Copy)]
 pub(crate) struct Settings {
-    opacity: Vec4,
+    pub opacity: Vec4,
+    pub flashback: Option<AssetId<Image>>,
+    pub keep: bool,
+    fading_out: bool,
+    feedback: Option<FeedbackFrame>,
 }
 
-#[derive(Component, Clone, Copy)]
-pub(crate) struct FadingOut(bool);
-
-/// Whether the scene image before UI must be kept this frame: a dissolve,
-/// fade or feedback runs now or starts at the predicted next update.
-///
-/// Keeping it takes a separate scene pass, so the native frame draws the scene
-/// and its overlay in one pass when nothing will read the kept image. Cameras
-/// without this component keep it every frame.
-#[derive(Component, Clone, Copy)]
-pub(crate) struct KeepHistory(bool);
-
-#[derive(Component, Clone, Copy)]
-pub(crate) struct FeedbackFrame {
+#[derive(Clone, Copy)]
+struct FeedbackFrame {
     update: u64,
     generation: Option<Generation>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Generation {
+enum Generation {
     Enemy(u64),
     Unison(u64),
     Activation(u64),
@@ -75,17 +71,7 @@ impl ActivationFeedback {
                 remaining: 45,
             });
         }
-        if let Some(feedback) = &mut self.frame {
-            if feedback.remaining > 0 {
-                feedback.remaining -= 1;
-                feedback.expansion = (feedback.expansion + 1).min(feedback.limit);
-            } else {
-                feedback.expansion = feedback.expansion.saturating_sub(1);
-                if feedback.expansion == 0 {
-                    self.frame = None;
-                }
-            }
-        }
+        self.frame = self.frame.and_then(UnisonFeedback::advance);
     }
 }
 
@@ -139,21 +125,18 @@ pub(super) fn battle(
             _ => {}
         }
     }
-    commands.entity(camera).insert((
-        Settings {
-            opacity: Vec4::new(
-                opacity / 255.,
-                0.,
-                640. / (640. + expansion * 2.),
-                480. / (480. + expansion * 2.),
-            ),
-        },
-        FeedbackFrame {
-            update: feedback.map_or(frame.update, |(_, _, update)| update),
-            generation: feedback.map(|(_, generation, _)| generation),
-        },
-        KeepHistory(keep),
-    ));
+    let width = 640. / (640. + expansion * 2.);
+    let height = 480. / (480. + expansion * 2.);
+    commands.entity(camera).insert(Settings {
+        opacity: Vec4::new(opacity / 255., 0., width, height),
+        feedback: feedback.map(|(_, generation, update)| FeedbackFrame {
+            update,
+            generation: Some(generation),
+        }),
+        keep,
+        fading_out: false,
+        flashback: None,
+    });
 }
 
 /// The dissolve opacity and the feedback, with its generation and update, that
@@ -171,41 +154,18 @@ fn battle_effects(
         .map_or(0, |enemy| enemy.dissolve)
         .max(frame.summon.as_ref().map_or(0, |summon| summon.dissolve))
         .max(frame.event_dissolve);
-    let feedback = frame
-        .enemy_presentation
-        .as_ref()
-        .and_then(|enemy| enemy.feedback)
-        .map(|feedback| {
-            (
-                feedback,
-                Generation::Enemy(feedback.generation),
-                frame.update,
-            )
-        })
+    // A higher-priority source at zero expansion still masks later sources.
+    let stamp = |f: resonance_battle::UnisonFeedback, source: fn(u64) -> Generation| {
+        (f, source(f.generation), frame.update)
+    };
+    let enemy = frame.enemy_presentation.as_ref().and_then(|e| e.feedback);
+    let unison = frame.unison.as_ref().and_then(|u| u.feedback);
+    let feedback = enemy
+        .map(|f| stamp(f, Generation::Enemy))
+        .or_else(|| unison.map(|f| stamp(f, Generation::Unison)))
         .or_else(|| {
-            frame
-                .unison
-                .as_ref()
-                .and_then(|unison| unison.feedback)
-                .map(|feedback| {
-                    (
-                        feedback,
-                        Generation::Unison(feedback.generation),
-                        frame.update,
-                    )
-                })
-        })
-        .or_else(|| {
-            activation
-                .frame
-                .zip(activation.update)
-                .map(|(feedback, update)| {
-                    (
-                        feedback,
-                        Generation::Activation(feedback.generation),
-                        update,
-                    )
-                })
+            let f = activation.frame?;
+            Some((f, Generation::Activation(f.generation), activation.update?))
         })
         .filter(|(feedback, _, _)| dissolve == 0 && feedback.expansion != 0);
     (dissolve, feedback)
@@ -222,8 +182,6 @@ fn field_keeps_history(world: &resonance_events::GameWorld) -> bool {
 }
 
 pub(super) fn install(app: &mut App) {
-    bevy::asset::embedded_asset!(app, "field_dissolve.wesl");
-    bevy::asset::embedded_asset!(app, "field_flashback.wesl");
     app.add_systems(PostUpdate, sync);
     app.sub_app_mut(RenderApp)
         .init_resource::<SceneHistory>()
@@ -234,23 +192,23 @@ fn sync(
     mut commands: Commands,
     art: Option<Res<super::field_view::Art>>,
     effects: Option<Res<super::field_effects::Artwork>>,
-    state: super::field_view::State,
+    state: Option<super::field_view::State>,
     prediction: Option<Res<crate::field_view::Prediction>>,
     views: Query<Entity, With<super::FieldCamera>>,
 ) {
     // Unpublished warm-up frames must not enter the next visible dissolve or trail.
-    if art.is_none_or(|art| art.retaining_output) {
+    let Some(session) =
+        state.filter(|s| s.is_field() && art.is_some_and(|art| !art.retaining_output))
+    else {
         for view in &views {
-            commands
-                .entity(view)
-                .remove::<(Settings, FadingOut, KeepHistory, Flashback)>();
+            commands.entity(view).remove::<Settings>();
         }
         return;
-    }
-    let field = state.get();
+    };
+    let field = session.field();
     let next = prediction
-        .as_ref()
-        .and_then(|p| p.field().map(|f| (&f.events.world, p.alpha)));
+        .as_deref()
+        .and_then(crate::field_view::Prediction::future);
     for view in &views {
         commands.entity(view).insert(field_settings(
             &field.events.world,
@@ -264,7 +222,7 @@ pub(super) fn field_settings(
     world: &resonance_events::GameWorld,
     next: Option<(&resonance_events::GameWorld, f32)>,
     mask: Option<AssetId<Image>>,
-) -> (Settings, FadingOut, KeepHistory, Flashback) {
+) -> Settings {
     // Keep the preceding scene when the next update's effects are unknown.
     let keep =
         field_keeps_history(world) || next.is_none_or(|(world, _)| field_keeps_history(world));
@@ -282,18 +240,14 @@ pub(super) fn field_settings(
         .fade
         .as_ref()
         .is_some_and(|fade| fade.to > fade.from && fade.alpha(world.tick) > 0.);
-    (
-        Settings {
-            opacity: Vec4::new(alpha / 255., 0., 1., 1.),
-        },
-        FadingOut(fading_out),
-        KeepHistory(keep),
-        Flashback(mask.filter(|_| world.frame_feedback != 0)),
-    )
+    Settings {
+        opacity: Vec4::new(alpha / 255., 0., 1., 1.),
+        fading_out,
+        keep,
+        feedback: None,
+        flashback: mask.filter(|_| world.frame_feedback != 0),
+    }
 }
-
-#[derive(Component, Clone, Copy)]
-pub(crate) struct Flashback(pub Option<AssetId<Image>>);
 
 #[derive(Resource)]
 pub(crate) struct Pipeline {
@@ -322,19 +276,14 @@ impl Pipeline {
             &cache.get_bind_group_layout(&self.mask_layout),
             &BindGroupEntries::sequential((source, mask, &self.sampler)),
         );
-        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-            label: Some("resonance/flashback"),
-            color_attachments: &[Some(RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: Default::default(),
-            })],
-            ..default()
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.draw(0..3, 0..1);
+        fullscreen::draw(
+            encoder,
+            "resonance/flashback",
+            pipeline,
+            [target],
+            LoadOp::default(),
+            Some((&group, &[])),
+        );
         true
     }
 
@@ -347,33 +296,18 @@ impl Pipeline {
 fn prepare(
     mut commands: Commands,
     device: Res<RenderDevice>,
-    server: Res<AssetServer>,
-    fullscreen: Res<FullscreenShader>,
+    shaders: Res<crate::FrameShaders>,
     cache: Res<PipelineCache>,
 ) {
-    let layout = BindGroupLayoutDescriptor::new(
+    let image = || texture_2d(TextureSampleType::Float { filterable: true });
+    let linear = || sampler(SamplerBindingType::Filtering);
+    let layout = layout!(
         "resonance/dissolve",
-        &BindGroupLayoutEntries::sequential(
-            ShaderStages::FRAGMENT,
-            (
-                texture_2d(TextureSampleType::Float { filterable: true }),
-                sampler(SamplerBindingType::Filtering),
-                uniform_buffer::<Settings>(true),
-            ),
-        ),
+        image(),
+        linear(),
+        uniform_buffer::<Vec4>(true)
     );
-    let shader = server.load("embedded://resonance_presentation/field_dissolve.wesl");
-    let mask_layout = BindGroupLayoutDescriptor::new(
-        "resonance/flashback",
-        &BindGroupLayoutEntries::sequential(
-            ShaderStages::FRAGMENT,
-            (
-                texture_2d(TextureSampleType::Float { filterable: true }),
-                texture_2d(TextureSampleType::Float { filterable: true }),
-                sampler(SamplerBindingType::Filtering),
-            ),
-        ),
-    );
+    let mask_layout = layout!("resonance/flashback", image(), image(), linear());
     let queue = |layout: &BindGroupLayoutDescriptor,
                  fragment: Handle<Shader>,
                  entry: &'static str,
@@ -381,7 +315,7 @@ fn prepare(
         cache.queue_render_pipeline(RenderPipelineDescriptor {
             label: Some(entry.into()),
             layout: vec![layout.clone()],
-            vertex: fullscreen.to_vertex_state(),
+            vertex: shaders.fullscreen_vertex(),
             fragment: Some(FragmentState {
                 shader: fragment,
                 entry_point: Some(entry.into()),
@@ -397,20 +331,20 @@ fn prepare(
     };
     let dissolve = queue(
         &layout,
-        shader.clone(),
+        shaders.dissolve.clone(),
         "dissolve",
         BlendState::ALPHA_BLENDING,
     );
     let flashback = queue(
         &mask_layout,
-        server.load("embedded://resonance_presentation/field_flashback.wesl"),
+        shaders.flashback.clone(),
         "flashback",
         BlendState::REPLACE,
     );
     // The next trail sample reads the blended alpha as well as the color.
     let battle_trail = queue(
         &layout,
-        shader,
+        shaders.dissolve.clone(),
         "battle_trail",
         BlendState {
             alpha: BlendState::ALPHA_BLENDING.color,
@@ -423,11 +357,7 @@ fn prepare(
         flashback,
         dissolve,
         battle_trail,
-        sampler: device.create_sampler(&SamplerDescriptor {
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            ..default()
-        }),
+        sampler: fullscreen::linear(&device),
     });
 }
 
@@ -453,18 +383,39 @@ impl FeedbackCursor {
 }
 
 struct FeedbackHistory {
-    texture: Texture,
-    binding: Option<(BufferId, BindGroup)>,
+    source: Source,
     cursor: FeedbackCursor,
+}
+
+struct Source {
+    image: NativeScene,
+    binding: Option<(BufferId, BindGroup)>,
+}
+impl Source {
+    fn new(device: &RenderDevice, label: &'static str, scene: &NativeScene) -> Self {
+        Self {
+            image: NativeScene::allocate(
+                device,
+                label,
+                scene.texture.size(),
+                scene.texture.format(),
+            ),
+            binding: None,
+        }
+    }
+    fn capture(&self, encoder: &mut CommandEncoder, scene: &NativeScene) {
+        encoder.copy_texture_to_texture(
+            scene.texture.as_image_copy(),
+            self.image.texture.as_image_copy(),
+            scene.texture.size(),
+        );
+    }
 }
 
 struct History {
     /// Main-world camera entity whose scene this keeps.
     camera: Entity,
-    texture: Texture,
-    /// The native frame's view of `texture`, made when it first needs one.
-    view: Option<TextureView>,
-    binding: Option<(BufferId, BindGroup)>,
+    source: Source,
     feedback: Option<FeedbackHistory>,
     /// Whether `texture` holds the previous frame's scene, or the image a
     /// fade or dissolve has held since. A frame drawn without keeping its
@@ -481,69 +432,23 @@ const HISTORY_USAGES: TextureUsages = TextureUsages::COPY_SRC
     .union(TextureUsages::TEXTURE_BINDING)
     .union(TextureUsages::RENDER_ATTACHMENT);
 
-/// The sRGB view the native frame's SMAA blends through.
-fn srgb_view(format: &TextureFormat) -> &[TextureFormat] {
-    match format {
-        TextureFormat::Bgra8Unorm => &[TextureFormat::Bgra8UnormSrgb],
-        TextureFormat::Rgba8Unorm => &[TextureFormat::Rgba8UnormSrgb],
-        _ => &[],
-    }
-}
-
-fn history_texture(device: &RenderDevice, label: &'static str, like: &Texture) -> Texture {
-    let format = like.format();
-    device.create_texture(&TextureDescriptor {
-        label: Some(label),
-        size: like.size(),
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: TextureDimension::D2,
-        format,
-        usage: HISTORY_USAGES,
-        view_formats: srgb_view(&format),
-    })
-}
-
 /// One scene view's dissolve inputs for the native frame.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Deref)]
 pub(crate) struct NativeDissolve {
     pub camera: Entity,
-    pub opacity: Vec4,
-    pub flashback: Option<AssetId<Image>>,
-    /// See [`KeepHistory`].
-    pub keep: bool,
-    fading_out: bool,
-    feedback: Option<FeedbackFrame>,
+    #[deref]
+    settings: Settings,
 }
-pub(crate) type NativeQuery = (
-    &'static Settings,
-    Option<&'static FadingOut>,
-    Option<&'static FeedbackFrame>,
-    Option<&'static KeepHistory>,
-    Option<&'static Flashback>,
-);
+
+pub(crate) type NativeQuery = &'static Settings;
 impl NativeDissolve {
     pub(crate) fn fading_out(&self) -> bool {
         self.fading_out
     }
-
-    pub(crate) fn new(
-        camera: Entity,
-        (settings, fade, feedback, keep, flashback): (
-            &Settings,
-            Option<&FadingOut>,
-            Option<&FeedbackFrame>,
-            Option<&KeepHistory>,
-            Option<&Flashback>,
-        ),
-    ) -> Self {
+    pub(crate) fn new(camera: Entity, settings: &Settings) -> Self {
         Self {
             camera,
-            opacity: settings.opacity,
-            flashback: flashback.and_then(|mask| mask.0),
-            keep: keep.is_none_or(|keep| keep.0),
-            fading_out: fade.is_some_and(|fade| fade.0),
-            feedback: feedback.copied(),
+            settings: *settings,
         }
     }
 }
@@ -555,16 +460,15 @@ pub(crate) struct NativeScene {
 }
 impl NativeScene {
     pub(crate) fn new(device: &RenderDevice, size: Extent3d, format: TextureFormat) -> Self {
-        let texture = device.create_texture(&TextureDescriptor {
-            label: Some("resonance/native-scene"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format,
-            usage: HISTORY_USAGES,
-            view_formats: srgb_view(&format),
-        });
+        Self::allocate(device, "resonance/native-scene", size, format)
+    }
+    fn allocate(
+        device: &RenderDevice,
+        label: &'static str,
+        size: Extent3d,
+        format: TextureFormat,
+    ) -> Self {
+        let texture = fullscreen::texture(device, label, size, format, 1, HISTORY_USAGES, true);
         let view = texture.create_view(&TextureViewDescriptor::default());
         Self { texture, view }
     }
@@ -584,13 +488,13 @@ impl SceneHistory {
         self.0
             .as_ref()
             .filter(|history| history.valid)
-            .map(|history| &history.texture)
+            .map(|history| &history.source.image.texture)
     }
 
     /// The texture behind a view [`Self::native`] returned other than the
     /// scene's own: the image it just kept.
     pub(crate) fn kept_texture(&self) -> Option<&Texture> {
-        self.0.as_ref().map(|history| &history.texture)
+        self.0.as_ref().map(|history| &history.source.image.texture)
     }
 
     /// Blend the kept scene over the one just resolved and keep this one for
@@ -610,16 +514,14 @@ impl SceneHistory {
     ) -> TextureView {
         let replace = self.0.as_ref().is_none_or(|h| {
             h.camera != dissolve.camera
-                || h.texture.size() != scene.texture.size()
-                || h.texture.format() != scene.texture.format()
-                || !h.texture.usage().contains(HISTORY_USAGES)
+                || h.source.image.texture.size() != scene.texture.size()
+                || h.source.image.texture.format() != scene.texture.format()
+                || !h.source.image.texture.usage().contains(HISTORY_USAGES)
         });
         if replace {
             self.0 = Some(History {
                 camera: dissolve.camera,
-                texture: history_texture(device, "resonance/dissolve-history", &scene.texture),
-                view: None,
-                binding: None,
+                source: Source::new(device, "resonance/dissolve-history", scene),
                 feedback: None,
                 valid: false,
             });
@@ -631,41 +533,21 @@ impl SceneHistory {
         }
         // Exchange instead of copying: the kept image becomes the next render
         // target and the scene just drawn becomes the history.
-        fn keep(history: &mut History, scene: &mut NativeScene) -> TextureView {
-            let target = history.view.take().unwrap_or_else(|| {
-                history
-                    .texture
-                    .create_view(&TextureViewDescriptor::default())
-            });
-            std::mem::swap(&mut history.texture, &mut scene.texture);
-            let kept = std::mem::replace(&mut scene.view, target);
-            history.view = Some(kept.clone());
-            history.binding = None;
-            history.valid = true;
-            kept
-        }
-        let feedback = dissolve.feedback.filter(|frame| frame.generation.is_some());
+        let feedback = dissolve.feedback;
         let mut capture_feedback = false;
         if let Some(frame) = feedback {
             let buffer = history.feedback.get_or_insert_with(|| FeedbackHistory {
-                texture: history_texture(device, "resonance/feedback-history", &scene.texture),
-                binding: None,
+                source: Source::new(device, "resonance/feedback-history", scene),
                 cursor: Default::default(),
             });
             let (changed, fresh) = buffer.cursor.advance(frame);
             if changed && !fresh {
-                std::mem::swap(&mut history.texture, &mut buffer.texture);
-                std::mem::swap(&mut history.binding, &mut buffer.binding);
-                history.view = None;
+                std::mem::swap(&mut history.source, &mut buffer.source);
             }
             capture_feedback = changed;
             if buffer.cursor.capture_only {
                 if changed {
-                    encoder.copy_texture_to_texture(
-                        scene.texture.as_image_copy(),
-                        buffer.texture.as_image_copy(),
-                        scene.texture.size(),
-                    );
+                    buffer.source.capture(encoder, scene);
                 }
                 return scene.view.clone();
             }
@@ -674,7 +556,10 @@ impl SceneHistory {
         }
         if reset || dissolve.opacity.x == 0. {
             if reset || !dissolve.fading_out {
-                return keep(history, scene);
+                std::mem::swap(&mut history.source.image, scene);
+                history.source.binding = None;
+                history.valid = true;
+                return history.source.image.view.clone();
             }
             return scene.view.clone();
         }
@@ -686,16 +571,15 @@ impl SceneHistory {
         let Some(gpu_pipeline) = cache.get_render_pipeline(id) else {
             return scene.view.clone();
         };
-        let (source, binding) = (&history.texture, &mut history.binding);
+        let Source { image, binding } = &mut history.source;
         if binding.as_ref().is_none_or(|(id, _)| *id != uniforms.id()) {
-            let texture_view = source.create_view(&TextureViewDescriptor::default());
             *binding = Some((
                 uniforms.id(),
                 device.create_bind_group(
                     "resonance/dissolve",
                     &cache.get_bind_group_layout(&pipeline.layout),
                     &BindGroupEntries::sequential((
-                        &texture_view,
+                        &image.view,
                         &pipeline.sampler,
                         BufferBinding {
                             buffer: uniforms,
@@ -706,30 +590,21 @@ impl SceneHistory {
                 ),
             ));
         }
-        {
-            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("resonance/dissolve"),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &scene.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: Operations {
-                        load: LoadOp::Load,
-                        store: StoreOp::Store,
-                    },
-                })],
-                ..default()
-            });
-            pass.set_pipeline(gpu_pipeline);
-            pass.set_bind_group(0, &binding.as_ref().unwrap().1, &[offset]);
-            pass.draw(0..3, 0..1);
-        }
+        fullscreen::draw(
+            encoder,
+            "resonance/dissolve",
+            gpu_pipeline,
+            [&scene.view],
+            LoadOp::Load,
+            Some((&binding.as_ref().unwrap().1, &[offset])),
+        );
         if capture_feedback {
-            encoder.copy_texture_to_texture(
-                scene.texture.as_image_copy(),
-                history.feedback.as_ref().unwrap().texture.as_image_copy(),
-                scene.texture.size(),
-            );
+            history
+                .feedback
+                .as_ref()
+                .unwrap()
+                .source
+                .capture(encoder, scene);
         }
         scene.view.clone()
     }
@@ -738,87 +613,98 @@ impl SceneHistory {
 mod tests {
     use super::*;
 
+    use resonance_battle::{ActorId, BattleClock, BattleFrame, Cue, RescueKind};
+
+    fn presented(
+        frame: &BattleFrame,
+        next: Option<&BattleFrame>,
+        activation: &ActivationFeedback,
+    ) -> Settings {
+        let mut world = World::new();
+        let camera = world.spawn_empty().id();
+        battle(&mut world.commands(), camera, frame, next, 0.5, activation);
+        world.flush();
+        *world.get::<Settings>(camera).unwrap()
+    }
+
     #[test]
     fn battle_feedback_captures_once_per_update_and_refreshes_each_generation() {
-        use resonance_battle::{ActorId, BattleClock, BattleFrame, Cue, RescueKind};
         let mut cursor = FeedbackCursor::default();
-        let mut frame = FeedbackFrame {
-            update: 10,
-            generation: Some(Generation::Enemy(1)),
-        };
-        assert_eq!(cursor.advance(frame), (true, true));
-        assert!(cursor.capture_only);
-        assert_eq!(cursor.advance(frame), (false, false));
-        assert!(cursor.capture_only);
-        frame.update += 1;
-        assert_eq!(cursor.advance(frame), (true, false));
-        assert!(!cursor.capture_only);
-        assert_eq!(cursor.advance(frame), (false, false));
-        frame.generation = Some(Generation::Activation(1));
-        assert_eq!(cursor.advance(frame), (true, true));
-        assert!(cursor.capture_only);
+        let enemy = Some(Generation::Enemy(1));
+        let burst = Some(Generation::Activation(1));
+        for (update, generation, expected, capture_only) in [
+            (10, enemy, (true, true), true),
+            (10, enemy, (false, false), true),
+            (11, enemy, (true, false), false),
+            (11, enemy, (false, false), false),
+            (11, burst, (true, true), true),
+        ] {
+            let frame = FeedbackFrame { update, generation };
+            resonance_content::observe! {format_args!("feedback {update} ({expected:?})");
+                cursor.advance(frame) => expected;
+                cursor.capture_only => capture_only;
+            }
+        }
         cursor.generation = None;
+        let frame = FeedbackFrame {
+            update: 11,
+            generation: burst,
+        };
         assert_eq!(cursor.advance(frame), (true, true));
 
         let actor = ActorId::from_index(0).unwrap();
         let mut activation = ActivationFeedback::default();
-        let mut frame = BattleFrame {
-            update: 20,
-            cues: vec![Cue::OverLimitEntered {
-                actor,
-                position: [0.; 3],
-            }],
-            ..Default::default()
+        use BattleClock::{Held, Rescue, Running, TimedHold};
+        let enter = Cue::OverLimitEntered {
+            actor,
+            position: [0.; 3],
         };
-        activation.advance(&frame);
-        let first = activation.frame.unwrap();
-        assert_eq!(
-            (first.expansion, first.remaining, first.alpha),
-            (1, 44, 176)
-        );
-        activation.advance(&frame);
-        assert_eq!(activation.frame, Some(first));
-
-        frame.cues.clear();
-        frame.update += 1;
-        frame.clock = BattleClock::Held;
-        activation.advance(&frame);
-        assert_eq!(activation.frame, Some(first));
-        assert_eq!(activation.update, Some(20));
-        frame.update += 1;
-        frame.clock = BattleClock::TimedHold;
-        activation.advance(&frame);
-        let second = activation.frame.unwrap();
-        assert_eq!((second.expansion, second.remaining), (2, 43));
-
-        frame.update += 1;
-        frame.clock = BattleClock::Rescue(actor);
-        frame.cues.push(Cue::Rescued {
+        let rescue = Cue::Rescued {
             actor,
             kind: RescueKind::Revive,
-        });
-        activation.advance(&frame);
-        let restarted = activation.frame.unwrap();
-        assert_eq!((restarted.expansion, restarted.remaining), (2, 44));
-        assert_ne!(restarted.generation, first.generation);
+        };
+        let mut frame = BattleFrame::default();
+        for (update, clock, cue, generation, expansion, remaining) in [
+            (20, Running, Some(&enter), 20, 1, 44),
+            (20, Running, Some(&enter), 20, 1, 44),
+            (21, Held, None, 20, 1, 44),
+            (22, TimedHold, None, 20, 2, 43),
+            (23, Rescue(actor), Some(&rescue), 23, 2, 44),
+        ] {
+            frame.update = update;
+            frame.clock = clock;
+            frame.cues = cue.into_iter().cloned().collect();
+            activation.advance(&frame);
+            let expected = resonance_battle::UnisonFeedback {
+                generation,
+                expansion,
+                remaining,
+                alpha: 176,
+                limit: 2,
+            };
+            assert_eq!(activation.frame, Some(expected), "update {update}");
+            assert_eq!(
+                activation.update,
+                Some(if update == 21 { 20 } else { update })
+            );
+        }
         frame.cues.clear();
-        for _ in 0..44 {
+        for elapsed in 1..=46 {
             frame.update += 1;
             activation.advance(&frame);
+            let expected = (elapsed < 46).then_some((
+                if elapsed == 45 { 1 } else { 2 },
+                44u16.saturating_sub(elapsed),
+            ));
+            assert_eq!(
+                activation.frame.map(|f| (f.expansion, f.remaining)),
+                expected,
+                "rescue +{elapsed}"
+            );
         }
-        assert_eq!(activation.frame.unwrap().remaining, 0);
-        frame.update += 1;
-        activation.advance(&frame);
-        assert_eq!(activation.frame.unwrap().expansion, 1);
-        frame.update += 1;
-        activation.advance(&frame);
-        assert!(activation.frame.is_none());
 
         // A retained boss presentation with no active dissolve must not hide
         // the summon or event transition that currently owns the camera.
-        let mut world = World::new();
-        let camera = world.spawn_empty().id();
-        let mut queue = bevy::ecs::world::CommandQueue::default();
         frame.enemy_presentation = Some(resonance_battle::EnemyPresentationFrame::default());
         frame.summon = Some(resonance_battle::SummonFrame {
             owner: Some(actor),
@@ -836,17 +722,8 @@ mod tests {
             let mut next = frame.clone();
             next.event_dissolve = next_event;
             next.summon.as_mut().unwrap().dissolve -= 10;
-            battle(
-                &mut Commands::new(&mut queue, &world),
-                camera,
-                &frame,
-                Some(&next),
-                0.5,
-                &activation,
-            );
-            queue.apply(&mut world);
             assert_eq!(
-                world.get::<Settings>(camera).unwrap().opacity.x,
+                presented(&frame, Some(&next), &activation).opacity.x,
                 expected / 255.
             );
         }
@@ -854,21 +731,8 @@ mod tests {
 
     #[test]
     fn scene_history_is_kept_when_a_dissolve_runs_or_may_start_next_update() {
-        use resonance_battle::{ActorId, BattleClock, BattleFrame, Cue};
         let keep = |frame: &BattleFrame, next: Option<&BattleFrame>| {
-            let mut world = World::new();
-            let camera = world.spawn_empty().id();
-            let mut queue = bevy::ecs::world::CommandQueue::default();
-            battle(
-                &mut Commands::new(&mut queue, &world),
-                camera,
-                frame,
-                next,
-                0.5,
-                &ActivationFeedback::default(),
-            );
-            queue.apply(&mut world);
-            world.get::<KeepHistory>(camera).unwrap().0
+            presented(frame, next, &Default::default()).keep
         };
         let quiet = BattleFrame {
             clock: BattleClock::Running,
@@ -928,12 +792,12 @@ mod tests {
             world.tick = tick;
             next.tick = tick + 1;
             next.scene_dissolve = Some(dissolve(next_start));
-            let (settings, _, history, _) = field_settings(&world, Some((&next, 0.5)), None);
+            let settings = field_settings(&world, Some((&next, 0.5)), None);
             assert_eq!(
-                (settings.opacity.x, history.0),
+                (settings.opacity.x, settings.keep),
                 (expected_alpha / 255., keep)
             );
         }
-        assert!(field_settings(&world, None, None).2.0);
+        assert!(field_settings(&world, None, None).keep);
     }
 }

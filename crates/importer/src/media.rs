@@ -1,26 +1,24 @@
 //! Each converter owns a complete bank. Its staging file is a usable mod
 //! collection. Library publication folds these banks into owner collections.
-use crate::{collections, output};
-use anyhow::{Context, Result};
+use crate::collections;
+use crate::prelude::*;
 use resonance_content::{
     library,
     media::{Binding, split_language, validate_name},
 };
 use serde_json::{Map, Value};
-use std::{collections::BTreeMap, path::Path};
 
 pub(crate) const SUFFIX: &str = ".media.collection.jsonc";
 
 pub fn write(library: &Path, bank: &str, members: &BTreeMap<String, Binding>) -> Result<()> {
     library::validate_path(bank)?;
-    let mut rows = BTreeMap::new();
-    for (member, entry) in members {
+    let rows: BTreeMap<_, _> = read_table(members, |(member, entry)| {
         let name = format!("{bank}#{member}");
         validate_name(split_language(&name).1)?;
         entry.validate().with_context(|| name.clone())?;
-        rows.insert(name, entry);
-    }
-    output::json(&library.join(format!("{bank}{SUFFIX}")), &rows)
+        Ok((name, entry))
+    })?;
+    library.save(format!("{bank}{SUFFIX}"), &rows)
 }
 
 fn rows(library: &Path, bank: &str) -> Result<Map<String, Value>> {
@@ -59,4 +57,65 @@ pub fn read_bank(library: &Path, bank: &str) -> Result<BTreeMap<String, Binding>
         }
     }
     Ok(members)
+}
+
+/// A converter can reuse a pack filename still read by a different bank.
+/// Redirect only the staged members, keeping the installed source intact.
+pub(super) fn isolate(
+    stage: &Path,
+    root: &Path,
+    files: &mut BTreeSet<String>,
+    banks: Vec<String>,
+    shared: BTreeSet<&str>,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let mut redirects = BTreeMap::new();
+    for path in shared {
+        let bytes = output::read(&stage.join(path))?;
+        if bytes == output::read(&root.join(path))? {
+            continue;
+        }
+        let (_, ext) = path.rsplit_once('.').context("missing media extension")?;
+        let digest: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let copy = format!("_packed/shared/{digest}.{ext}");
+        let target = root.join(&copy);
+        if target.try_exists()? {
+            (output::read(&target)? == bytes)
+                .require_with(|| format!("different media already occupies {copy}"))?;
+        } else if files.insert(copy.clone()) {
+            stage.save_bytes(&copy, &bytes)?;
+        } else {
+            (output::read(&stage.join(&copy))? == bytes)
+                .require_with(|| format!("conflicting staged media at {copy}"))?;
+        }
+        files.remove(path);
+        redirects.insert(path, copy);
+    }
+    if redirects.is_empty() {
+        return Ok(());
+    }
+    let mut unused = redirects.keys().copied().collect::<BTreeSet<_>>();
+    for bank in banks {
+        if !files.contains(&format!("{bank}{SUFFIX}")) {
+            continue;
+        }
+        let mut members = read_bank(stage, &bank)?;
+        let mut changed = false;
+        for binding in members.values_mut() {
+            if let Some(copy) = redirects.get(binding.source.as_str()) {
+                unused.remove(binding.source.as_str());
+                binding.source = copy.clone().into();
+                changed = true;
+            }
+        }
+        if changed {
+            write(stage, &bank, &members)?;
+        }
+    }
+    unused
+        .is_empty()
+        .require_with(|| format!("no staged consumer for shared media {unused:?}"))
 }

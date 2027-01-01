@@ -2,124 +2,70 @@
 use super::*;
 use anyhow::Result;
 
-#[derive(Clone)]
-pub struct External(pub(crate) Box<Menu>);
-
-impl std::fmt::Debug for External {
+impl std::fmt::Debug for Menu {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("External")
-            .field("screen", &self.0.script_key())
-            .field("closed", &self.closed())
+        f.debug_struct("Menu")
+            .field("screen", &self.script_key())
+            .field("closed", &self.closed)
             .finish_non_exhaustive()
     }
 }
 
-pub struct ExternalStep {
-    pub cue: Option<i16>,
-    pub closed: bool,
-}
-
-impl External {
-    pub fn open(catalog: Arc<Catalog>, key: &str) -> Result<Self> {
-        Self::prepare(catalog, key, UiState::default(), None, |_| {})
+impl Menu {
+    pub fn open(catalog: Arc<Catalog>, key: &str) -> Result<Box<Self>> {
+        Self::prepare(catalog, key, UiState::default(), Tick::default(), |_| {})
     }
 
     pub fn open_battle(
         catalog: Arc<Catalog>,
         command: &crate::battle::command::Frame,
         ui: UiState,
-    ) -> Result<Self> {
+    ) -> Result<Box<Self>> {
         Self::open_battle_with_resources(catalog, command, ui, None)
     }
 
-    pub fn set_battle_command(&mut self, command: &crate::battle::command::Frame) {
-        self.0.scripts.battle = Some(command.into());
-    }
-
     pub(crate) fn open_service(
-        resources: &Arc<crate::menu::Resources>,
         key: &str,
-        view: ServiceView<'_>,
+        activity: &crate::field::Activity,
+        party: &resonance_events::party::Party,
         ui: UiState,
-    ) -> Result<Self> {
-        let catalog = match &resources.scripts {
-            Some(catalog) => catalog.clone(),
-            None => Arc::new(Catalog::prepare(&resources.files)?),
-        };
-        Self::prepare(catalog, key, ui, Some(view), |menu| {
-            menu.resources = Some(resources.clone());
-        })
+    ) -> Result<Box<Self>> {
+        Self::prepare(
+            activity.resources.menu_catalog()?,
+            key,
+            ui,
+            Tick::vendor(activity, party),
+            |menu| menu.resources = Some(activity.resources.clone()),
+        )
     }
 
     pub(super) fn prepare(
         catalog: Arc<Catalog>,
         key: &str,
         ui: UiState,
-        service: Option<ServiceView<'_>>,
+        tick: Tick<'_>,
         initialize: impl FnOnce(&mut Menu),
-    ) -> Result<Self> {
+    ) -> Result<Box<Self>> {
         let key = Key::new(key)?;
         let mut menu = Box::new(Menu::new(Page::Main, None, false));
         menu.install_scripts(catalog)?;
         menu.ui = ui;
         menu.open_root(key, catalog::Caller::Engine, None)?;
         initialize(&mut menu);
-        menu.prime_with_service(service)?;
-        // Opening draws with neutral input, before the first service tick.
-        menu.scripts.field_request = service::Request::Idle;
-        Ok(Self(menu))
+        menu.prime_with(tick)?;
+        Ok(menu)
     }
 
-    pub fn ui(&self) -> &UiState {
-        &self.0.ui
-    }
-
-    pub fn ui_mut(&mut self) -> &mut UiState {
-        &mut self.0.ui
-    }
-
-    pub fn frame(&self) -> Option<&Frame> {
-        self.0.script_frame()
-    }
-    pub fn closed(&self) -> bool {
-        self.0.closed
-    }
-
-    pub fn advance(&mut self, input: FieldInput) -> Result<ExternalStep> {
-        self.update(input, None, None)
+    pub fn advance(&mut self, input: FieldInput) -> Result<Visit> {
+        self.external(input, None, Tick::default())
     }
 
     pub(crate) fn advance_service(
         &mut self,
         input: FieldInput,
-        view: ServiceView<'_>,
-    ) -> Result<(ExternalStep, service::Request)> {
-        // All passes, including a child's first frame or return, share one order.
-        // Drain it even when the update fails.
-        let step = self.update(input, None, Some(view));
-        let request = std::mem::take(&mut self.0.scripts.field_request);
-        Ok((step?, request))
-    }
-
-    pub fn advance_action(&mut self, input: FieldInput, action: Input) -> Result<ExternalStep> {
-        self.update(input, Some(action), None)
-    }
-
-    fn update(
-        &mut self,
-        input: FieldInput,
-        action: Option<Input>,
-        view: Option<ServiceView<'_>>,
-    ) -> Result<ExternalStep> {
-        let menu = &mut self.0;
-        let cue = if menu.closed || menu.escape(input) {
-            None
-        } else {
-            menu.transaction(|menu| menu.run_menu(input, action, None, view))?
-        };
-        Ok(ExternalStep {
-            cue: cue.map(ServiceCue::raw),
-            closed: menu.closed,
-        })
+        activity: &crate::field::Activity,
+        party: &resonance_events::party::Party,
+    ) -> Result<Visit> {
+        self.external(input, None, Tick::vendor(activity, party))
     }
 }

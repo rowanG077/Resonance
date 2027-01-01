@@ -1,4 +1,10 @@
 use super::*;
+use crate::{
+    diagnostics::Diagnostics,
+    library::tests::Fixture,
+    session::{PARTY_RULES, PartyRules},
+};
+use serde_json::json;
 
 #[test]
 fn inclusive_stat_ranges_preserve_fixed_point_steps_and_limits() -> Result<()> {
@@ -17,19 +23,17 @@ fn inclusive_stat_ranges_preserve_fixed_point_steps_and_limits() -> Result<()> {
         assert!(Gain::Fixed(-1.).prepare(stat, 0).is_err());
         assert!(Gain::Fixed(f64::NAN).prepare(stat, 0).is_err());
     }
-    assert!(Gain::Fixed(1.5).prepare(Statistic::Hp, 0).is_err());
-    assert!(Gain::Fixed(0.15).prepare(Statistic::Strength, 0).is_err());
-    assert!(
-        Gain::Range([0., 25.6])
-            .prepare(Statistic::Strength, 0)
-            .is_err()
+    crate::observe!("out-of-range growth gains";
+        Gain::Fixed(1.5).prepare(Statistic::Hp, 0).is_err();
+        Gain::Fixed(0.15).prepare(Statistic::Strength, 0).is_err();
+        Gain::Range([0., 25.6]).prepare(Statistic::Strength, 0).is_err();
     );
     Ok(())
 }
 
 #[test]
 fn named_initial_state_preserves_nondefault_values_and_sparse_slots() -> Result<()> {
-    let initial: Initial = serde_json::from_value(serde_json::json!({
+    let initial: Initial = serde_json::from_value(json!({
         "costume":"costumes/test","title":"titles/test",
         "stats":{"hp":250,"tp":30,"strength":44.1,"accuracy":70.5},
         "equipment":{"weapon":"items/blade","accessory2":"items/ring"},
@@ -42,51 +46,21 @@ fn named_initial_state_preserves_nondefault_values_and_sparse_slots() -> Result<
         "recent_compound_ex_skills":["ex-skills/over-limit"]
     }))?;
     let result = initial.prepare()?;
-    assert_eq!(result.base_stats, [250, 30, 441, 0, 0, 0, 705]);
-    assert_eq!(
-        result.equipment,
-        [
-            Some(crate::items::Key::new("items/blade")?),
-            None,
-            None,
-            None,
-            Some(crate::items::Key::new("items/ring")?),
-            None
-        ]
-    );
-    assert_eq!(
-        result.shortcuts,
-        [
-            None,
-            Some(crate::arte::document::Key::new("battle/artes/demon-fang")?),
-            None,
-            Some(crate::arte::document::Key::new(
-                "battle/artes/sonic-thrust"
-            )?)
-        ]
-    );
-    assert_eq!(result.ex_gems, [1, 0, 0, 3]);
-    assert_eq!(
-        result.ex_skills,
-        [
-            Some(crate::ex_skills::Key::new("ex-skills/strong")?),
-            None,
-            None,
-            None
-        ]
-    );
-    assert_eq!(
-        (
-            result.cooking[&crate::cooking::Key::new("cooking/recipes/sandwich")?],
-            result.cooking[&crate::cooking::Key::new("cooking/recipes/paella")?]
-        ),
-        (2, 8)
+    let equip = |key| crate::items::Key::new(key).map(Some);
+    let skill = |key| crate::arte::document::Key::new(key).map(Some);
+    let gem = crate::ex_skills::Key::new("ex-skills/strong")?;
+    let recipe = |key| crate::cooking::Key::new(key).map(|key| result.initial.cooking[&key]);
+    crate::observe!("initial character";
+        result.base_stats => [250, 30, 441, 0, 0, 0, 705];
+        result.initial.equipment() => [equip("items/blade")?,None,None,None,equip("items/ring")?,None];
+        result.initial.shortcuts() => [None,skill("battle/artes/demon-fang")?,None,skill("battle/artes/sonic-thrust")?];
+        result.initial.gem_slots().map(|g| g.map_or(0, |g| g.level)) => [1,0,0,3];
+        result.initial.gem_slots().map(|g| g.and_then(|g| g.skill.clone())) => [Some(gem),None,None,None];
+        recipe("cooking/recipes/sandwich")? => 2;
+        recipe("cooking/recipes/paella")? => 8;
     );
     let rebuilt: Initial = serde_json::from_value(serde_json::to_value(&initial)?)?;
-    assert_eq!(
-        serde_json::to_value(rebuilt.prepare()?)?,
-        serde_json::to_value(&result)?
-    );
+    crate::check::same_value(rebuilt.prepare()?, &result)?;
     let mut bad = initial;
     bad.ex_gems.insert(
         0,
@@ -97,59 +71,49 @@ fn named_initial_state_preserves_nondefault_values_and_sparse_slots() -> Result<
     );
     assert!(bad.prepare().is_err());
     // Cross-resource references are admitted by the same typed Library as gameplay.
-    let f = crate::library::tests::Fixture::new();
+    let f = Fixture::new();
     f.menu()?;
     let key = Key::new("characters/lloyd")?;
-    let mut entry = f.open(&[])?.catalogue::<Entry>()?.get(&key)?.clone();
+    let mut entry = f.row(&key)?;
+    let reject = |row: &Entry, fragments: &[&str]| {
+        f.replace(&key, row);
+        f.rejects(&[], fragments);
+    };
+    let weapon = crate::items::Key::new("items/missing")?;
     entry
         .initial
         .as_mut()
         .unwrap()
         .equipment
-        .insert(Slot::Weapon, crate::items::Key::new("items/missing")?);
-    f.publish("base", &key.entry_path(), serde_json::to_value(&entry)?);
-    assert!(format!("{:#}", f.open(&[]).unwrap_err()).contains("items/missing"));
-    entry.initial.as_mut().unwrap().equipment.clear();
-    entry
-        .initial
-        .as_mut()
-        .unwrap()
+        .insert(Slot::Weapon, weapon);
+    reject(&entry, &["items/missing"]);
+    let state = entry.initial.as_mut().unwrap();
+    state.equipment.clear();
+    state
         .cooking
         .insert(crate::cooking::Key::new("cooking/recipes/missing")?, 1);
-    f.publish("base", &key.entry_path(), serde_json::to_value(&entry)?);
-    assert!(format!("{:#}", f.open(&[]).unwrap_err()).contains("cooking/recipes/missing"));
+    reject(&entry, &["cooking/recipes/missing"]);
     let other = crate::titles::Key::new("titles/other/default")?;
-    f.publish(
-        "base",
-        "characters/other/character.jsonc",
-        serde_json::json!({"name":"Other"}),
-    );
-    f.publish(
-        "base",
-        &other.entry_path(),
-        serde_json::json!({"character":"characters/other"}),
-    );
-    let initial = entry.initial.as_mut().unwrap();
-    initial.cooking.clear();
-    initial.titles.insert(other.clone());
-    f.publish("base", &key.entry_path(), serde_json::to_value(&entry)?);
-    let error = format!("{:#}", f.open(&[]).unwrap_err());
-    assert!(
-        error.contains(r#"$["initial"]["titles"][0]"#) && error.contains(other.as_str()),
-        "{error}"
-    );
+    crate::check::install! { f, "base";
+        "characters/other/character.jsonc" => json {"name":"Other"};
+        other.entry_path() => json {"character":"characters/other"};
+    }
+    let state = entry.initial.as_mut().unwrap();
+    state.cooking.clear();
+    state.titles.insert(other.clone());
+    reject(&entry, &[r#"$["initial"]["titles"][0]"#, other.as_str()]);
     Ok(())
 }
 
 #[test]
 fn level_numbers_are_explicit_and_optional_full_names_are_isolated() -> Result<()> {
-    use crate::{diagnostics::Diagnostics, library::tests::Fixture};
     let f = Fixture::new();
     f.menu()?;
     let lloyd = Key::new("characters/lloyd")?;
-    let mut base = f.open(&[])?.catalogue::<Entry>()?.get(&lloyd)?.clone();
+    let mut base = f.row(&lloyd)?;
     base.name = "Name1".into();
-    f.publish("base", &lloyd.entry_path(), serde_json::to_value(&base)?);
+    f.replace(&lloyd, &base);
+    let mut playable_names = BTreeMap::from([(lloyd.clone(), "{name}".to_owned())]);
     for id in 2..=10 {
         let owner = Key::new(format!("characters/character-{id}"))?;
         let mut row = base.clone();
@@ -159,59 +123,36 @@ fn level_numbers_are_explicit_and_optional_full_names_are_isolated() -> Result<(
         } else {
             let costume = crate::costumes::Key::new(format!("costumes/character-{id}"))?;
             let title = crate::titles::Key::new(format!("titles/character-{id}"))?;
-            f.publish(
-                "base",
-                &costume.entry_path(),
-                serde_json::json!({"character":owner}),
-            );
-            f.publish(
-                "base",
-                &title.entry_path(),
-                serde_json::json!({"character":owner}),
-            );
+            for path in [costume.entry_path(), title.entry_path()] {
+                f.base(&path, json!({"character":owner}));
+            }
+
             row.initial.as_mut().unwrap().costume = costume;
             row.initial.as_mut().unwrap().title = title;
         }
-        f.publish("base", &owner.entry_path(), serde_json::to_value(row)?);
+        f.replace(&owner, &row);
     }
-    let mut rules = f
-        .open(&[])?
-        .document::<crate::session::PartyRules>(crate::session::PARTY_RULES)?
-        .clone();
+    let mut rules = f.open(&[])?.document::<PartyRules>(PARTY_RULES)?.clone();
     rules.experience = vec![0, 0, 107, 291];
-    f.publish(
-        "base",
-        crate::session::PARTY_RULES,
-        serde_json::to_value(&rules)?,
-    );
-    let files = f.files(Diagnostics::new(true))?;
-    assert_eq!(
-        files
-            .document::<crate::session::PartyRules>(crate::session::PARTY_RULES)?
-            .experience,
-        vec![0, 0, 107, 291]
-    );
-    let text = crate::session::GameText::load(&files)?;
-    assert_eq!(
-        text.characters[&Key::new("characters/character-10")?],
-        "Name10"
-    );
-    let full = full_names(&files)?.unwrap();
-    let mut playable_names = BTreeMap::from([(lloyd.clone(), "{name}".to_owned())]);
+    f.base(PARTY_RULES, &rules);
+    let files = f.open(&[])?;
+    let guest = Key::new("characters/character-10")?;
     for id in 2..=9 {
         playable_names.insert(
             Key::new(format!("characters/character-{id}"))?,
             "{name}".into(),
         );
     }
-    assert_eq!(full, playable_names);
-    base.full_name = false.into();
-    f.publish("base", &lloyd.entry_path(), serde_json::to_value(base)?);
-    assert!(full_names(&f.files(Diagnostics::new(false))?)?.is_none());
-    assert!(full_names(&f.files(Diagnostics::new(true))?).is_err());
-    assert_eq!(
-        crate::session::GameText::load(&f.files(Diagnostics::new(false))?)?.characters[&lloyd],
-        "Name1"
+    crate::observe!("playable and guest names";
+        files.document::<PartyRules>(PARTY_RULES)?.experience => vec![0,0,107,291];
+        files.catalogue()?.get(&guest)?.name => "Name10";
+        full_names(&files, &Diagnostics::new(true))?.unwrap() => playable_names;
     );
+    base.full_name = false.into();
+    f.replace(&lloyd, &base);
+    let edited = f.open(&[])?;
+    assert!(full_names(&edited, &Diagnostics::new(false))?.is_none());
+    assert!(full_names(&edited, &Diagnostics::new(true)).is_err());
+    assert_eq!(edited.catalogue()?.get(&lloyd)?.name, "Name1");
     Ok(())
 }

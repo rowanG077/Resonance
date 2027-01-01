@@ -1,6 +1,7 @@
 //! Strict, finite random inputs for a directly admitted validation action.
 use crate::{ActionId, ActorId, Battle, HammerRing, ProjectileScatter};
 use anyhow::{Context, Result, ensure};
+use resonance_content::Required;
 use std::collections::{BTreeSet, VecDeque};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -18,69 +19,10 @@ pub struct Key {
     pub contact: Contact,
 }
 
-#[derive(Debug, Clone)]
-pub struct Scatter {
-    pub key: Key,
-    pub values: [u16; 3],
-    pub distribution: ProjectileScatter,
-}
-
-#[derive(Debug, Clone)]
-pub struct HammerRingLaunch {
-    pub key: Key,
-    pub index: u8,
-    pub values: [u16; 3],
-    pub distribution: HammerRing,
-}
-
-#[derive(Debug, Clone)]
-pub struct Velocity {
-    pub key: Key,
-    pub axis: usize,
-    pub amplitude: f32,
-    pub value: u16,
-}
-
-#[derive(Debug, Clone)]
-pub struct Stun {
-    pub key: Key,
-    pub value: u16,
-    pub chance_percent: u16,
-}
-
-#[derive(Debug, Clone)]
-pub struct Ailment {
-    pub key: Key,
-    pub condition: crate::HitCondition,
-    pub resistance: bool,
-    pub value: u16,
-}
-
-#[derive(Debug, Clone)]
-pub struct Seal {
-    pub key: Key,
-    pub condition: crate::conditions::Condition,
-    pub chance_percent: u16,
-    pub percentile: u16,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CriticalRole {
     Chance,
     Roll,
-}
-
-#[derive(Debug, Clone)]
-pub struct Critical {
-    pub key: Key,
-    pub role: CriticalRole,
-    pub value: u16,
-}
-
-#[derive(Debug, Clone)]
-pub struct TargetChoice {
-    pub key: Key,
-    pub candidates: Vec<ActorId>,
 }
 
 #[derive(Debug, Clone)]
@@ -92,17 +34,113 @@ pub struct Positioning {
     pub values: Vec<u16>,
 }
 
-#[derive(Default)]
-pub struct RecordedInputs {
-    pub scatter: Vec<Scatter>,
-    pub hammer_ring: Vec<HammerRingLaunch>,
-    pub velocity: Vec<Velocity>,
-    pub stun: Vec<Stun>,
-    pub ailments: Option<Vec<Ailment>>,
-    pub seals: Option<Vec<Seal>>,
-    pub criticals: Option<Vec<Critical>>,
-    pub targets: Option<Vec<TargetChoice>>,
-    pub positioning: Option<Vec<Positioning>>,
+// A missing optional stream leaves the native draw in charge. A present
+// empty stream instead rejects every draw. Keep this distinction all the way
+// from fixture validation to replay and its final unused-input report.
+macro_rules! channels {
+    (@row $name:ident { $($field:ident: $ty:ty),+ }) => {
+        #[derive(Debug, Clone)]
+        pub struct $name { pub key: Key, $(pub $field: $ty,)+ }
+    };
+    (required { $( $req:ident($req_label:literal) : $required:ident $fields:tt )+ }
+     optional { $( $opt:ident($opt_label:literal) : $optional:ident $extra:tt )+ }) => {
+        $(channels!(@row $required $fields);)+
+        $(channels!(@row $optional $extra);)+
+
+        #[derive(Default)]
+        pub struct RecordedInputs {
+            $(pub $req: Vec<$required>,)+
+            $(pub $opt: Option<Vec<$optional>>,)+
+            pub positioning: Option<Vec<Positioning>>,
+        }
+
+        #[derive(Clone)]
+        struct Queues {
+            $($req: VecDeque<$required>,)+
+            $($opt: Option<VecDeque<$optional>>,)+
+            positioning: Option<VecDeque<Positioning>>,
+        }
+
+        impl RecordedInputs {
+            fn keys(&self) -> impl Iterator<Item = Key> + '_ {
+                std::iter::empty()
+                    $(.chain(self.$req.iter().map(|r| r.key)))+
+                    $(.chain(self.$opt.iter().flatten().map(|r| r.key)))+
+            }
+
+            fn into_queues(self) -> Queues {
+                Queues {
+                    $($req: self.$req.into(),)+
+                    $($opt: self.$opt.map(Into::into),)+
+                    positioning: self.positioning.map(Into::into),
+                }
+            }
+        }
+
+        impl Queues {
+            fn finish(&self) -> Result<()> {
+                let streams = [
+                    $((self.$req.len(), $req_label),)+
+                    $((self.$opt.as_ref().map_or(0, VecDeque::len), $opt_label),)+
+                    (self.positioning.as_ref().map_or(0, VecDeque::len), "positioning"),
+                ];
+                if streams.iter().any(|&(n, _)| n != 0) {
+                    let report = streams.map(|(n, label)| format!("{n} {label}"));
+                    anyhow::bail!("unused random inputs: {}", report.join(", "));
+                }
+                Ok(())
+            }
+        }
+    };
+}
+
+channels! {
+    required {
+        scatter("scatter"): Scatter { values: [u16; 3], distribution: ProjectileScatter }
+        hammer_ring("hammer ring"): HammerRingLaunch {
+            index: u8, values: [u16; 3], distribution: HammerRing
+        }
+        velocity("velocity"): Velocity { axis: usize, amplitude: f32, value: u16 }
+        stun("stun"): Stun { value: u16, chance_percent: u16 }
+    }
+    optional {
+        ailments("ailment"): Ailment {
+            condition: crate::HitCondition, resistance: bool, value: u16
+        }
+        seals("seal"): Seal {
+            condition: crate::conditions::Condition, chance_percent: u16, percentile: u16
+        }
+        criticals("critical"): Critical { role: CriticalRole, value: u16 }
+        targets("target"): TargetChoice { candidates: Vec<ActorId> }
+    }
+}
+
+// Inspect each contact before consuming it. In particular an absent optional
+// stream skips even the admission check and leaves the battle RNG in charge.
+macro_rules! draw {
+    ($name:ident($key:ident, $($arg:ident: $ty:ty),+) -> $out:ty,
+     $stream:ident.$field:ident, $missing:literal, |$input:ident| $checks:tt) => {
+        pub(crate) fn $name(&mut self, $key: Key, $($arg: $ty),+) -> Result<$out> {
+            let $key = self.key($key)?;
+            let rows = &mut self.rows.$stream;
+            let $input = rows.front().context($missing)?;
+            $checks
+            Ok(rows.pop_front().unwrap().$field)
+        }
+    };
+    (optional $name:ident($key:ident, $($arg:ident: $ty:ty),+),
+     $stream:ident.$field:ident, $missing:literal, |$input:ident| $checks:tt) => {
+        pub(crate) fn $name(&mut self, $key: Key, $($arg: $ty),+) -> Result<Option<u16>> {
+            if self.rows.$stream.is_none() {
+                return Ok(None);
+            }
+            let $key = self.key($key)?;
+            let rows = self.rows.$stream.as_mut().unwrap();
+            let $input = rows.front().context($missing)?;
+            $checks
+            Ok(Some(rows.pop_front().unwrap().$field))
+        }
+    };
 }
 
 #[derive(Clone)]
@@ -113,15 +151,7 @@ pub(crate) struct Inputs {
     admission: ActionId,
     actions: BTreeSet<ActionId>,
     admitted: bool,
-    scatter: VecDeque<Scatter>,
-    hammer_ring: VecDeque<HammerRingLaunch>,
-    velocity: VecDeque<Velocity>,
-    stun: VecDeque<Stun>,
-    ailments: Option<VecDeque<Ailment>>,
-    seals: Option<VecDeque<Seal>>,
-    criticals: Option<VecDeque<Critical>>,
-    targets: Option<VecDeque<TargetChoice>>,
-    positioning: Option<VecDeque<Positioning>>,
+    rows: Queues,
 }
 
 impl Inputs {
@@ -134,16 +164,14 @@ impl Inputs {
         if owner != self.owner {
             return Ok(None);
         }
-        let Some(rows) = &mut self.positioning else {
+        let Some(rows) = &mut self.rows.positioning else {
             return Ok(None);
         };
         let row = rows.front().context("extra positioning search")?;
-        ensure!(
-            self.admitted
-                && clock.checked_sub(self.origin) == Some(row.clock)
-                && target == row.target,
-            "positioning search clock or target differs"
-        );
+        (self.admitted
+            && clock.checked_sub(self.origin) == Some(row.clock)
+            && target == row.target)
+            .require("positioning search clock or target differs")?;
         Ok(Some(rows.pop_front().unwrap().values))
     }
 
@@ -155,7 +183,7 @@ impl Inputs {
         projectile: u64,
         candidates: &[ActorId],
     ) -> Result<Option<usize>> {
-        let Some(inputs) = &self.targets else {
+        let Some(inputs) = &self.rows.targets else {
             return Ok(None);
         };
         let input = inputs.front().context("extra target choice")?;
@@ -166,15 +194,13 @@ impl Inputs {
             target: input.key.target,
             contact: Contact::Projectile(projectile),
         })?;
-        ensure!(
-            input.key == key && candidates == input.candidates,
-            "target choice action or candidates differ"
-        );
+        (input.key == key && candidates == input.candidates)
+            .require("target choice action or candidates differ")?;
         let choice = candidates
             .iter()
             .position(|actor| *actor == input.key.target)
             .context("recorded target is unavailable")?;
-        self.targets.as_mut().unwrap().pop_front();
+        self.rows.targets.as_mut().unwrap().pop_front();
         Ok(Some(choice))
     }
 
@@ -182,23 +208,35 @@ impl Inputs {
         self.actions.contains(&action)
     }
 
-    pub(crate) fn observes_damage(&self, draw: crate::damage::Draw) -> bool {
+    /// Only requested streams need a contact key. In particular unrecorded
+    /// damage on a detached weapon uses the ordinary battle RNG.
+    pub(crate) fn damage(
+        &mut self,
+        draw: crate::damage::Draw,
+        key: impl FnOnce() -> Result<Key>,
+        condition: Option<crate::HitCondition>,
+    ) -> Result<Option<u16>> {
+        use crate::damage::Draw::*;
         match draw {
-            crate::damage::Draw::Ailment | crate::damage::Draw::AilmentResistance => {
-                self.ailments.is_some()
+            Ailment | AilmentResistance if self.rows.ailments.is_some() => {
+                self.ailment(key()?, condition, matches!(draw, AilmentResistance))
             }
-            crate::damage::Draw::CriticalChance | crate::damage::Draw::Critical => {
-                self.criticals.is_some()
+            CriticalChance | Critical if self.rows.criticals.is_some() => {
+                let role = if matches!(draw, CriticalChance) {
+                    CriticalRole::Chance
+                } else {
+                    CriticalRole::Roll
+                };
+                self.critical(key()?, role)
             }
-            _ => false,
+            _ => Ok(None),
         }
     }
 
     fn key(&self, mut actual: Key) -> Result<Key> {
-        ensure!(
-            self.actions.contains(&ActionId(actual.action)),
-            "random input action identity differs"
-        );
+        self.actions
+            .contains(&ActionId(actual.action))
+            .require("random input action identity differs")?;
         actual.action = self.action;
         actual.clock = actual
             .clock
@@ -213,281 +251,155 @@ impl Inputs {
         }
     }
 
-    pub(crate) fn scatter(
-        &mut self,
-        key: Key,
-        distribution: ProjectileScatter,
-    ) -> Result<[u16; 3]> {
-        let key = self.key(key)?;
-        let input = self.scatter.front().context("extra scatter draw")?;
-        ensure!(
-            input.key == key,
-            "scatter input key differs: {:?} / {key:?}",
-            input.key
-        );
-        ensure!(
-            input.distribution.position_range == distribution.position_range
-                && input.distribution.position_step == distribution.position_step
-                && input.distribution.lateral_range == distribution.lateral_range
-                && input.distribution.lateral_step == distribution.lateral_step,
-            "scatter input distribution differs"
-        );
-        Ok(self.scatter.pop_front().unwrap().values)
-    }
-
-    pub(crate) fn hammer_ring(
-        &mut self,
-        key: Key,
-        index: u8,
-        distribution: HammerRing,
-    ) -> Result<[u16; 3]> {
-        let key = self.key(key)?;
-        let input = self.hammer_ring.front().context("extra hammer ring draw")?;
-        ensure!(
-            input.key == key && input.index == index && input.distribution == distribution,
-            "hammer ring input key, index or distribution differs"
-        );
-        Ok(self.hammer_ring.pop_front().unwrap().values)
-    }
-
-    pub(crate) fn stun(&mut self, key: Key, chance_percent: u16) -> Result<u16> {
-        let key = self.key(key)?;
-        let input = self.stun.front().context("extra stun draw")?;
-        ensure!(
-            input.key == key,
-            "stun input key differs: {:?} / {key:?}",
-            input.key
-        );
-        ensure!(
-            input.chance_percent == chance_percent,
-            "stun input chance differs"
-        );
-        Ok(self.stun.pop_front().unwrap().value)
-    }
-
-    pub(crate) fn velocity(&mut self, key: Key, axis: usize, amplitude: f32) -> Result<u16> {
-        let key = self.key(key)?;
-        let input = self
-            .velocity
-            .front()
-            .context("extra velocity jitter draw")?;
-        ensure!(
-            input.key == key && input.axis == axis && input.amplitude == amplitude,
-            "velocity jitter input key or distribution differs"
-        );
-        Ok(self.velocity.pop_front().unwrap().value)
-    }
-
-    pub(crate) fn seal(
-        &mut self,
-        key: Key,
-        condition: crate::conditions::Condition,
-        chance_percent: u16,
-    ) -> Result<Option<u16>> {
-        if self.seals.is_none() {
-            return Ok(None);
+    draw! {
+        scatter(key, distribution: ProjectileScatter) -> [u16; 3],
+        scatter.values, "extra scatter draw", |input| {
+            (input.key == key)
+                .require_with(|| format!("scatter input key differs: {:?} / {key:?}", input.key))?;
+            (input.distribution == distribution)
+                .require("scatter input distribution differs")?;
         }
-        let key = self.key(key)?;
-        let inputs = self.seals.as_mut().unwrap();
-        let input = inputs.front().context("extra seal draw")?;
-        ensure!(
-            input.key == key
-                && input.condition == condition
-                && input.chance_percent == chance_percent,
-            "seal input contact, condition or chance differs"
-        );
-        Ok(Some(inputs.pop_front().unwrap().percentile))
     }
-
-    pub(crate) fn ailment(
-        &mut self,
-        key: Key,
-        condition: Option<crate::HitCondition>,
-        resistance: bool,
-    ) -> Result<Option<u16>> {
-        if self.ailments.is_none() {
-            return Ok(None);
+    draw! {
+        hammer_ring(key, index: u8, distribution: HammerRing) -> [u16; 3],
+        hammer_ring.values, "extra hammer ring draw", |input| {
+            (input.key == key && input.index == index && input.distribution == distribution)
+                .require("hammer ring input key, index or distribution differs")?;
         }
-        let key = self.key(key)?;
-        let inputs = self.ailments.as_mut().unwrap();
-        let input = inputs.front().context("extra ailment draw")?;
-        ensure!(
-            input.key == key
-                && Some(input.condition) == condition
-                && input.resistance == resistance,
-            "ailment input contact, condition or draw role differs"
-        );
-        Ok(Some(inputs.pop_front().unwrap().value))
     }
-
-    pub(crate) fn critical(&mut self, key: Key, role: CriticalRole) -> Result<Option<u16>> {
-        if self.criticals.is_none() {
-            return Ok(None);
+    draw! {
+        stun(key, chance_percent: u16) -> u16,
+        stun.value, "extra stun draw", |input| {
+            (input.key == key)
+                .require_with(|| format!("stun input key differs: {:?} / {key:?}", input.key))?;
+            (input.chance_percent == chance_percent)
+                .require("stun input chance differs")?;
         }
-        let key = self.key(key)?;
-        let inputs = self.criticals.as_mut().unwrap();
-        let input = inputs.front().context("extra critical draw")?;
-        ensure!(
-            input.key == key && input.role == role,
-            "critical input contact or draw role differs"
-        );
-        Ok(Some(inputs.pop_front().unwrap().value))
+    }
+    draw! {
+        velocity(key, axis: usize, amplitude: f32) -> u16,
+        velocity.value, "extra velocity jitter draw", |input| {
+            (input.key == key && input.axis == axis && input.amplitude == amplitude)
+                .require("velocity jitter input key or distribution differs")?;
+        }
+    }
+    draw! {
+        optional seal(key, condition: crate::conditions::Condition, chance_percent: u16),
+        seals.percentile, "extra seal draw", |input| {
+            (input.key == key && input.condition == condition
+                && input.chance_percent == chance_percent)
+                .require("seal input contact, condition or chance differs")?;
+        }
+    }
+    draw! {
+        optional ailment(key, condition: Option<crate::HitCondition>, resistance: bool),
+        ailments.value, "extra ailment draw", |input| {
+            (input.key == key && Some(input.condition) == condition
+                && input.resistance == resistance)
+                .require("ailment input contact, condition or draw role differs")?;
+        }
+    }
+    draw! {
+        optional critical(key, role: CriticalRole),
+        criticals.value, "extra critical draw", |input| {
+            (input.key == key && input.role == role)
+                .require("critical input contact or draw role differs")?;
+        }
     }
 }
 
-fn ordered_unique<K: Ord>(rows: impl IntoIterator<Item = (u32, K)>) -> bool {
+/// Rows are chronological. Independent draws at the same contact need
+/// distinct roles (velocity axis, resistance, critical chance or roll).
+fn ordered<T, R: Ord>(rows: &[T], identify: impl Fn(&T) -> (Key, R)) -> bool {
     let mut previous = 0;
     let mut seen = BTreeSet::new();
-    rows.into_iter().all(|(clock, key)| {
-        let valid = clock >= previous && seen.insert(key);
-        previous = clock;
+    rows.iter().all(|row| {
+        let (key, role) = identify(row);
+        let valid = key.clock >= previous && seen.insert((key, role));
+        previous = key.clock;
         valid
     })
 }
 
-impl Battle {
-    pub fn install_random_inputs(&mut self, origin: u32, recorded: RecordedInputs) -> Result<()> {
-        let RecordedInputs {
-            scatter,
-            hammer_ring,
-            velocity,
-            stun,
-            ailments,
-            seals,
-            criticals,
-            targets,
-            positioning,
-        } = recorded;
-        ensure!(
-            self.random_inputs.is_none(),
-            "random inputs already installed"
-        );
-        let first = scatter
-            .first()
-            .map(|row| row.key)
-            .or_else(|| hammer_ring.first().map(|row| row.key))
-            .or_else(|| velocity.first().map(|row| row.key))
-            .or_else(|| stun.first().map(|row| row.key))
-            .or_else(|| ailments.as_ref()?.first().map(|row| row.key))
-            .or_else(|| seals.as_ref()?.first().map(|row| row.key))
-            .or_else(|| criticals.as_ref()?.first().map(|row| row.key))
-            .or_else(|| targets.as_ref()?.first().map(|row| row.key));
-        let (owner, action) = first
+impl RecordedInputs {
+    fn validate(&self, actors: usize) -> Result<(ActorId, u64)> {
+        let positions = self.positioning.as_deref().unwrap_or_default();
+        let identity = self
+            .keys()
+            .next()
             .map(|key| (key.owner, key.action))
-            .or_else(|| {
-                positioning
-                    .as_ref()?
-                    .first()
-                    .map(|row| (row.owner, row.action))
-            })
+            .or_else(|| positions.first().map(|r| (r.owner, r.action)))
             .context("empty random input fixture")?;
-        for key in scatter
+        let valid = |owner: ActorId, action, target: ActorId| {
+            (owner, action) == identity
+                && owner.index() < actors
+                && target.index() < actors
+                && action != 0
+        };
+        self.keys()
+            .all(|k| valid(k.owner, k.action, k.target) && k.contact != Contact::Projectile(0))
+            .require("random inputs must belong to one valid action")?;
+        let shot = |key: Key| matches!(key.contact, Contact::Projectile(_));
+        (self.scatter.iter().all(|r| shot(r.key)) && ordered(&self.scatter, |r| (r.key, ())))
+            .require("unordered or duplicate scatter inputs")?;
+        (self
+            .hammer_ring
             .iter()
-            .map(|row| row.key)
-            .chain(hammer_ring.iter().map(|row| row.key))
-            .chain(velocity.iter().map(|row| row.key))
-            .chain(stun.iter().map(|row| row.key))
-            .chain(ailments.iter().flatten().map(|row| row.key))
-            .chain(seals.iter().flatten().map(|row| row.key))
-            .chain(criticals.iter().flatten().map(|row| row.key))
-            .chain(targets.iter().flatten().map(|row| row.key))
-        {
-            ensure!(
-                key.owner == owner
-                    && key.action == action
-                    && key.owner.index() < self.actors.len()
-                    && key.target.index() < self.actors.len()
-                    && key.action != 0
-                    && key.contact != Contact::Projectile(0),
-                "random inputs must belong to one valid action"
-            );
-        }
+            .all(|r| shot(r.key) && r.index < r.distribution.count)
+            && ordered(&self.hammer_ring, |r| (r.key, ())))
+        .require("invalid, unordered or duplicate hammer ring inputs")?;
         ensure!(
-            scatter
-                .iter()
-                .all(|row| matches!(row.key.contact, Contact::Projectile(_)))
-                && ordered_unique(scatter.iter().map(|row| (row.key.clock, row.key))),
-            "unordered or duplicate scatter inputs"
-        );
-        ensure!(
-            hammer_ring.iter().all(|row| {
-                matches!(row.key.contact, Contact::Projectile(_))
-                    && row.index < row.distribution.count
-                    && row.distribution.jitter_range > 0
-            }) && ordered_unique(hammer_ring.iter().map(|row| (row.key.clock, row.key))),
-            "invalid, unordered or duplicate hammer ring inputs"
-        );
-        ensure!(
-            velocity.iter().all(|row| {
-                matches!(row.key.contact, Contact::Projectile(_))
-                    && row.axis < 3
-                    && row.amplitude.is_finite()
-                    && row.amplitude.abs() >= 1.
-            }) && ordered_unique(
-                velocity
-                    .iter()
-                    .map(|row| (row.key.clock, (row.key, row.axis)))
-            ),
+            self.velocity.iter().all(|r| shot(r.key)
+                && r.axis < 3
+                && r.amplitude.is_finite()
+                && r.amplitude.abs() >= 1.)
+                && ordered(&self.velocity, |r| (r.key, r.axis)),
             "invalid, unordered or duplicate velocity jitter inputs"
         );
+        ordered(&self.stun, |r| (r.key, ())).require("unordered or duplicate stun inputs")?;
+        let ailments = self.ailments.as_deref().unwrap_or_default();
         ensure!(
-            ordered_unique(stun.iter().map(|row| (row.key.clock, row.key))),
-            "unordered or duplicate stun inputs"
-        );
-        if let Some(rows) = &ailments {
-            ensure!(
-                ordered_unique(
-                    rows.iter()
-                        .map(|row| (row.key.clock, (row.key, row.resistance)))
-                ) && rows.iter().enumerate().all(|(index, row)| {
-                    row.condition.chance != 0
-                        && (!row.resistance
-                            || index > 0
-                                && rows[index - 1].key == row.key
-                                && rows[index - 1].condition == row.condition
-                                && !rows[index - 1].resistance)
+            ordered(ailments, |r| (r.key, r.resistance))
+                && ailments.iter().enumerate().all(|(i, r)| {
+                    r.condition.chance != 0
+                        && (!r.resistance
+                            || i > 0
+                                && ailments[i - 1].key == r.key
+                                && ailments[i - 1].condition == r.condition
+                                && !ailments[i - 1].resistance)
                 }),
-                "invalid, unordered or duplicate ailment inputs"
-            );
-        }
-        if let Some(rows) = &seals {
-            ensure!(
-                rows.iter()
-                    .all(|row| row.percentile < 100 && row.chance_percent <= 100)
-                    && ordered_unique(rows.iter().map(|row| (row.key.clock, row.key))),
-                "invalid, unordered or duplicate seal inputs"
-            );
-        }
-        if let Some(rows) = &criticals {
-            ensure!(
-                ordered_unique(rows.iter().map(|row| (row.key.clock, (row.key, row.role)))),
-                "unordered or duplicate critical inputs"
-            );
-        }
-        if let Some(rows) = &targets {
-            ensure!(
-                ordered_unique(rows.iter().map(|row| (row.key.clock, row.key)))
-                    && rows
-                        .iter()
-                        .all(|row| row.candidates.contains(&row.key.target)),
-                "invalid, unordered or duplicate target choices"
-            );
-        }
-        if let Some(rows) = &positioning {
-            ensure!(
-                rows.windows(2).all(|pair| pair[0].clock < pair[1].clock)
-                    && rows.iter().all(|row| {
-                        row.owner == owner
-                            && row.action == action
-                            && action != 0
-                            && owner.index() < self.actors.len()
-                            && row.target.index() < self.actors.len()
-                            && !row.values.is_empty()
-                            && row.values.len() % 2 == 0
-                    }),
-                "invalid or unordered positioning inputs"
-            );
-        }
+            "invalid, unordered or duplicate ailment inputs"
+        );
+        let seals = self.seals.as_deref().unwrap_or_default();
+        (seals
+            .iter()
+            .all(|r| r.percentile < 100 && r.chance_percent <= 100)
+            && ordered(seals, |r| (r.key, ())))
+        .require("invalid, unordered or duplicate seal inputs")?;
+        let criticals = self.criticals.as_deref().unwrap_or_default();
+        ordered(criticals, |r| (r.key, r.role))
+            .require("unordered or duplicate critical inputs")?;
+        let targets = self.targets.as_deref().unwrap_or_default();
+        (ordered(targets, |r| (r.key, ()))
+            && targets.iter().all(|r| r.candidates.contains(&r.key.target)))
+        .require("invalid, unordered or duplicate target choices")?;
+        (positions.windows(2).all(|p| p[0].clock < p[1].clock)
+            && positions.iter().all(|r| {
+                valid(r.owner, r.action, r.target)
+                    && !r.values.is_empty()
+                    && r.values.len().is_multiple_of(2)
+            }))
+        .require("invalid or unordered positioning inputs")?;
+        Ok(identity)
+    }
+}
+
+impl Battle {
+    pub fn install_random_inputs(&mut self, origin: u32, recorded: RecordedInputs) -> Result<()> {
+        self.random_inputs
+            .is_none()
+            .require("random inputs already installed")?;
+        let (owner, action) = recorded.validate(self.actors.len())?;
         // The selected request must own the next allocation. Its source ordinal
         // stays independent of this native ID and any explicitly linked releases.
         self.random_inputs = Some(Inputs {
@@ -497,15 +409,7 @@ impl Battle {
             admission: ActionId(self.next_action),
             actions: BTreeSet::from([ActionId(self.next_action)]),
             admitted: false,
-            scatter: scatter.into(),
-            hammer_ring: hammer_ring.into(),
-            velocity: velocity.into(),
-            stun: stun.into(),
-            ailments: ailments.map(Into::into),
-            seals: seals.map(Into::into),
-            criticals: criticals.map(Into::into),
-            targets: targets.map(Into::into),
-            positioning: positioning.map(Into::into),
+            rows: recorded.into_queues(),
         });
         Ok(())
     }
@@ -526,8 +430,9 @@ impl Battle {
                 && sequence.age == 0
                 && matches!(
                     sequence.execution,
-                    crate::action::Execution::Attack(crate::attack::AttackRun::Starting)
-                        | crate::action::Execution::Casting(crate::casting::CastingRun::Starting)
+                    crate::action::Execution::Attack(crate::attack::AttackPhase::Opening {
+                        selected: false
+                    }) | crate::action::Execution::Casting(None)
                 ),
             "random input action has already dispatched"
         );
@@ -550,7 +455,8 @@ impl Battle {
                     && inputs.origin == self.ledger.elapsed_ticks
                     && inputs.owner == owner
                     && inputs.admission == action,
-                "random input action admission differs: expected tick {}, owner {}, action {:?}, admitted {}; got tick {}, owner {}, action {:?}",
+                "random input action admission differs: expected tick {}, owner {}, \
+                 action {:?}, admitted {}; got tick {}, owner {}, action {:?}",
                 inputs.origin,
                 inputs.owner.index(),
                 inputs.admission,
@@ -567,27 +473,7 @@ impl Battle {
     pub fn finish_random_inputs(&self) -> Result<()> {
         if let Some(inputs) = &self.random_inputs {
             ensure!(inputs.admitted, "random input action was not admitted");
-            ensure!(
-                inputs.scatter.is_empty()
-                    && inputs.hammer_ring.is_empty()
-                    && inputs.velocity.is_empty()
-                    && inputs.stun.is_empty()
-                    && inputs.ailments.as_ref().is_none_or(VecDeque::is_empty)
-                    && inputs.seals.as_ref().is_none_or(VecDeque::is_empty)
-                    && inputs.criticals.as_ref().is_none_or(VecDeque::is_empty)
-                    && inputs.targets.as_ref().is_none_or(VecDeque::is_empty)
-                    && inputs.positioning.as_ref().is_none_or(VecDeque::is_empty),
-                "unused random inputs: {} scatter, {} hammer ring, {} velocity, {} stun, {} ailment, {} seal, {} critical, {} target, {} positioning",
-                inputs.scatter.len(),
-                inputs.hammer_ring.len(),
-                inputs.velocity.len(),
-                inputs.stun.len(),
-                inputs.ailments.as_ref().map_or(0, VecDeque::len),
-                inputs.seals.as_ref().map_or(0, VecDeque::len),
-                inputs.criticals.as_ref().map_or(0, VecDeque::len),
-                inputs.targets.as_ref().map_or(0, VecDeque::len),
-                inputs.positioning.as_ref().map_or(0, VecDeque::len)
-            );
+            inputs.rows.finish()?;
         }
         Ok(())
     }

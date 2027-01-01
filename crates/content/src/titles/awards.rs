@@ -1,47 +1,27 @@
 use super::*;
 
-/// Saved equipment order; these are physical slots, not resource identities.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum Slot {
-    Weapon,
-    Body,
-    Head,
-    Accessory1,
-    Accessory2,
-    Arm,
-}
-impl Slot {
-    pub const ALL: [Self; 6] = [
-        Self::Weapon,
-        Self::Body,
-        Self::Head,
-        Self::Accessory1,
-        Self::Accessory2,
-        Self::Arm,
-    ];
+asset_choices! {
+    /// Saved equipment order; these are physical slots, not resource identities.
+    #[derive(PartialOrd, Ord)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Slot {
+        Weapon,
+        Body,
+        Head,
+        Accessory1,
+        Accessory2,
+        Arm,
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 // The schema closes this flattened record before Serde decodes its tagged condition.
 pub struct Award {
     pub order: i32,
     #[serde(flatten)]
     pub condition: Condition,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(sparse(manual, at_entry, check_leader), kind, strict, omit_none)]
 pub enum Condition {
     Level {
         minimum: u8,
@@ -50,16 +30,12 @@ pub enum Condition {
         minimum: u16,
     },
     Battle {
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         manual: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         at_entry: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         formation: Option<crate::battle_rules::FormationKey>,
         check: BattleCheck,
     },
     Equipment {
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         check_leader: bool,
         requirements: Vec<menu_data::EquipmentRequirement>,
     },
@@ -67,8 +43,7 @@ pub enum Condition {
 
 /// One condition on the recipient, party or encounter. Multiple awards on the
 /// same title are alternatives, including different qualifying party rosters.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict)]
 pub enum BattleCheck {
     WoodenBladeOnly,
     NoEscape,

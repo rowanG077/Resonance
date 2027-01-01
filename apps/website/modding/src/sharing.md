@@ -19,9 +19,10 @@ these checks.
 
 The first command checks English and each language supplied by an enabled
 mod. It reports the text and audio languages for each pass, including
-fallbacks. It checks metadata, media references and message tables. It
-also joins translated dialogue to new and replaced scripts and checks
-that script diffs apply.
+fallbacks. It checks metadata, media references and message tables, applies
+script diffs and joins translated dialogue to new and replaced scripts.
+It also checks required menus and builds a new party to catch broken
+starting rosters and equipment before you launch the game.
 
 The second command inspects one asset in the requested language. It reports
 the selected layers, replacements and changed properties on standard
@@ -142,8 +143,10 @@ orchard.zip
 │           └── item.jsonc
 ├── screenshots/
 │   └── pear.png
+├── shops/
+│   └── marble-s/
+│       └── shop.patch.jsonc
 ├── mod.jsonc
-├── overlay.sym
 └── README.md
 ```
 

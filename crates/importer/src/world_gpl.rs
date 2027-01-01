@@ -1,18 +1,17 @@
 //! Decode GameCube GPL models used by the effects mod.
-use crate::dol;
-use anyhow::{Context, Result, ensure};
-use resonance_asset_writer::gltf::{self, Attribute};
-use resonance_content::{SceneImage, SceneMaterial, ScenePart, TextureBinding, TextureWrap};
-use serde_json::{Value, json};
-use std::{borrow::Cow, collections::BTreeSet};
+use crate::model::glb::Scene;
+use crate::prelude::*;
+use resonance_content::animation::Transform;
+use resonance_content::{SceneImage, SceneMaterial, ScenePart, TextureBinding};
+use resonance_formats::gltf;
+use serde_json::json;
+use std::borrow::Cow;
 
 pub(crate) fn is_model(bytes: &[u8]) -> bool {
     bytes.get(32..36).is_some_and(|word| {
         word == 0x005b_bc61_u32.to_be_bytes() || word == 0x00b7_49e0_u32.to_be_bytes()
     })
 }
-
-pub(crate) use resonance_asset_writer::gltf::glb_json;
 
 pub(crate) fn opaque_untextured(part: &mut ScenePart) {
     for material in &mut part.materials {
@@ -77,23 +76,18 @@ struct Mesh {
     indices: Vec<u32>,
     primitives: Vec<(u8, std::ops::Range<usize>)>,
     mode: u32,
-    textures: Vec<u32>,
+    textures: [Option<u32>; 8],
+    vertex_blend: bool,
 }
 
 fn bytes(source: &[u8], at: usize, count: usize) -> Result<&[u8]> {
-    source
-        .get(at..at + count)
-        .context("GPL geometry range exceeds source")
+    lookup!(source[at..at + count] => "GPL geometry range exceeds source")
 }
 
 fn raw_label(source: &[u8], at: &mut usize) -> Result<String> {
-    let remaining = source.get(*at..).context("GPL label exceeds source")?;
-    let end = remaining
-        .iter()
-        .position(|&byte| byte == 0)
-        .context("unterminated GPL label")?;
-    *at += end + 1;
-    let original = &remaining[..end];
+    let remaining = lookup!(source[*at..] => "GPL label exceeds source")?;
+    let original = terminated(remaining, "unterminated GPL label")?;
+    *at += original.len() + 1;
     let (decoded, invalid) = encoding_rs::SHIFT_JIS.decode_without_bom_handling(original);
     if invalid || encoding_rs::SHIFT_JIS.encode(&decoded).0.as_ref() != original {
         return Ok(original.escape_ascii().to_string());
@@ -135,13 +129,7 @@ fn vector<const N: usize>(
     normal: bool,
 ) -> Result<[f32; N]> {
     let format = array.format >> 4;
-    ensure!(
-        format <= 4 && usize::from(array.components) == N && index < array.count,
-        "unsupported GPL vertex array: format {:#x}, components {}, expected {N}, index {index}/{}",
-        array.format,
-        array.components,
-        array.count
-    );
+    (format <= 4 && usize::from(array.components) == N && index < array.count).require_with(|| format!("unsupported GPL vertex array: format {:#x}, components {}, expected {N}, index {index}/{}", array.format, array.components, array.count))?;
     let width = match format {
         0 | 1 => 1,
         2 | 3 => 2,
@@ -156,24 +144,23 @@ fn vector<const N: usize>(
         array.format & 15
     };
     let scale = 2.0_f32.powi(-i32::from(fraction));
-    let mut result = [0.; N];
-    for (axis, value) in result.iter_mut().enumerate() {
-        *value = match format {
+    read_array(|axis| {
+        let value = match format {
             0 => f32::from(row[axis]),
             1 => f32::from(row[axis] as i8),
             2 => f32::from(dol::u16(row, axis * 2)?),
-            3 => f32::from(dol::u16(row, axis * 2)? as i16),
+            3 => f32::from(dol::signed(row, axis * 2)?),
             _ => f32::from_bits(dol::u32(row, axis * 4)?),
         } * scale;
-        ensure!(value.is_finite(), "non-finite GPL vertex");
-    }
-    Ok(result)
+        value.is_finite().require("non-finite GPL vertex")?;
+        Ok(value)
+    })
 }
 
 fn color(object: &[u8], array: &Array, index: usize) -> Result<[f32; 4]> {
-    ensure!(index < array.count, "GPL color index exceeds array");
+    (index < array.count).require("GPL color index exceeds array")?;
     let mut rgba = match array.format {
-        0 => crate::world_texture::rgb565(dol::u16(object, array.start + index * 2)?),
+        0 => resonance_formats::texture::block::rgb565(dol::u16(object, array.start + index * 2)?),
         16 | 32 => {
             let stride = if array.format == 16 { 3 } else { 4 };
             let rgb = bytes(object, array.start + index * stride, stride)?;
@@ -184,7 +171,7 @@ fn color(object: &[u8], array: &Array, index: usize) -> Result<[f32; 4]> {
             [12, 8, 4, 0].map(|shift| ((value >> shift) & 15) as u8 * 17)
         }
         80 => bytes(object, array.start + index * 4, 4)?.try_into()?,
-        _ => anyhow::bail!("unsupported GPL color format {}", array.format),
+        _ => bail!("unsupported GPL color format {}", array.format),
     };
     if array.count == 1 {
         // Native material constants retain the packed channel precision.
@@ -200,19 +187,17 @@ fn color(object: &[u8], array: &Array, index: usize) -> Result<[f32; 4]> {
     Ok(rgba.map(|value| f32::from(value) / 255.))
 }
 
-fn indexed(list: &[u8], cursor: &mut usize, kind: u8) -> Result<usize> {
-    let width = match kind {
-        0 => return Ok(0),
-        2 => 1,
-        3 => 2,
-        _ => anyhow::bail!("unsupported GPL vertex index kind {kind}"),
-    };
-    let value = bytes(list, *cursor, width)?;
-    *cursor += width;
-    Ok(if width == 1 {
-        usize::from(value[0])
-    } else {
-        usize::from(u16::from_be_bytes([value[0], value[1]]))
+/// Consume GX operands at their encoded widths. A missing index selects
+/// the first element (constant color or unindexed UV).
+fn index(list: &mut &[u8], kind: u8) -> Result<usize> {
+    let short = "GPL geometry range exceeds source";
+    Ok(match kind {
+        0 => 0,
+        2 => usize::from(*list.split_off_first().context(short)?),
+        3 => usize::from(u16::from_be_bytes(
+            list.split_off(..2).context(short)?.try_into()?,
+        )),
+        _ => bail!("unsupported GPL vertex index kind {kind}"),
     })
 }
 
@@ -225,49 +210,40 @@ struct Layout<'a> {
 }
 
 impl Layout<'_> {
-    fn display(&self, list: &[u8], vcd: u32, matrices: &[u32], mesh: &mut Mesh) -> Result<()> {
+    fn display(
+        &self,
+        mut list: &[u8],
+        vcd: u32,
+        matrices: &BTreeMap<usize, u16>,
+        mesh: &mut Mesh,
+    ) -> Result<()> {
         let object = self.object;
         let kind = |shift: u32| ((vcd >> shift) & 3) as u8;
-        ensure!(
-            vcd & !0x3fff == 0
+        (vcd & !0x3fff == 0
             && vcd & 2 == 0
             && matches!(kind(2), 2 | 3)
-            && matches!(kind(4), 0 | 2 | 3)
-            && matches!(kind(6), 0 | 2 | 3)
-            && matches!(kind(10), 0 | 2 | 3)
-            && matches!(kind(12), 0 | 2 | 3)
+            && [4, 6, 10, 12].into_iter().all(|shift| kind(shift) != 1)
             // A GPL object may declare a UV array that this draw does not use.
             && (kind(10) == 0 || !self.uvs.is_empty())
-            && (kind(12) == 0 || self.uvs.len() == 2),
-            "unsupported GPL vertex layout 0x{vcd:08x}"
-        );
+            && (kind(12) == 0 || self.uvs.len() == 2))
+            .require_with(|| format!("unsupported GPL vertex layout 0x{vcd:08x}"))?;
         let constant = self.color.as_ref().is_some_and(|array| array.count == 1);
-        let mut cursor = 0;
-        while cursor < list.len() {
-            let opcode = list[cursor];
-            cursor += 1;
+        while let Some(&opcode) = list.split_off_first() {
             if opcode == 0 {
                 continue;
             }
-            ensure!(
-                matches!(opcode, 0x80 | 0x90 | 0x98 | 0xa0 | 0xa8 | 0xb0 | 0xb8),
-                "unsupported GPL GX command 0x{opcode:02x}"
-            );
-            let count = u32::from(dol::u16(list, cursor)?);
-            cursor += 2;
+            matches!(opcode, 0x80 | 0x90 | 0x98 | 0xa0 | 0xa8 | 0xb0 | 0xb8)
+                .require_with(|| format!("unsupported GPL GX command 0x{opcode:02x}"))?;
+            let count = u32::from(dol::u16(list, 0)?);
+            list = &list[2..];
             let base = mesh.positions.len() as u32;
             for _ in 0..count {
                 if let Some(joints) = &mut mesh.joints {
-                    let slot = usize::from(bytes(list, cursor, 1)?[0]) / 3;
-                    cursor += 1;
-                    let joint = matrices
-                        .iter()
-                        .find(|value| (**value & 0xffff) as usize == slot)
-                        .with_context(|| format!("unbound joint matrix slot {slot}"))?;
-                    joints.push([(joint >> 16) as u16, 0, 0, 0]);
+                    let slot = index(&mut list, 2)? / 3;
+                    let joint = *lookup!(matrices[&slot] => "unbound joint matrix slot {slot}")?;
+                    joints.push([joint, 0, 0, 0]);
                 }
-                // An unindexed color constant or UV array uses element zero.
-                let mut index = |shift| indexed(list, &mut cursor, kind(shift));
+                let mut index = |shift| index(&mut list, kind(shift));
                 mesh.positions
                     .push(vector(object, &self.position, index(2)?, false)?);
                 if kind(4) != 0 {
@@ -278,6 +254,7 @@ impl Layout<'_> {
                 if kind(6) != 0 || constant {
                     let array = self.color.as_ref().context("unbound GPL color array")?;
                     let value = color(object, array, index(6)?)?;
+                    mesh.vertex_blend |= value[3] < 0.999;
                     mesh.colors.as_mut().unwrap().push(value);
                 }
                 mesh.uvs.push(match self.uvs.first() {
@@ -290,12 +267,18 @@ impl Layout<'_> {
                 }
             }
             let first = mesh.indices.len();
+            // glTF and GX front faces have opposite winding. A strip also
+            // alternates its local winding, including degenerate triangles.
             let mut triangle = |a, b, c| mesh.indices.extend([base + a, base + c, base + b]);
+            let mode = match opcode {
+                0xa8 | 0xb0 => 1,
+                0xb8 => 0,
+                _ => 4,
+            };
             match opcode {
                 0x80 | 0x90 => {
                     let size = if opcode == 0x80 { 4 } else { 3 };
-                    for i in 0..count / size {
-                        let a = i * size;
+                    for a in (0..count / size).map(|i| i * size) {
                         triangle(a, a + 1, a + 2);
                         if size == 4 {
                             triangle(a, a + 2, a + 3);
@@ -304,11 +287,8 @@ impl Layout<'_> {
                 }
                 0x98 => {
                     for i in 2..count {
-                        if i % 2 == 0 {
-                            triangle(i - 2, i - 1, i);
-                        } else {
-                            triangle(i - 1, i - 2, i);
-                        }
+                        let first = i - 2 + i % 2;
+                        triangle(first, i - 1 - i % 2, i);
                     }
                 }
                 0xa0 => {
@@ -317,19 +297,12 @@ impl Layout<'_> {
                     }
                 }
                 0xa8 => mesh.indices.extend(base..base + count / 2 * 2),
-                0xb0 => {
-                    for i in 1..count {
-                        mesh.indices.extend([base + i - 1, base + i]);
-                    }
-                }
+                0xb0 => mesh
+                    .indices
+                    .extend((1..count).flat_map(|i| [base + i - 1, base + i])),
                 0xb8 => mesh.indices.extend(base..base + count),
                 _ => unreachable!(),
             }
-            let mode = match opcode {
-                0xa8 | 0xb0 => 1,
-                0xb8 => 0,
-                _ => 4,
-            };
             let end = mesh.indices.len();
             if end > first {
                 if let Some((prior_mode, range)) = mesh.primitives.last_mut()
@@ -348,22 +321,14 @@ impl Layout<'_> {
 
 fn decode_meshes(resource: &[u8]) -> Result<Vec<Mesh>> {
     // Palette-free GPLs point straight from geometry to the model section.
-    let palette = dol::u32(resource, 0)? as usize;
-    let end = if palette == 0 {
-        dol::u32(resource, 4)? as usize
-    } else {
-        palette
-    };
-    ensure!(end >= 0x20, "GPL begins before resource header");
+    native!(be resource; offset { palette: 0, model: 4 });
+    let end = if palette == 0 { model } else { palette };
+    (end >= 0x20).require("GPL begins before resource header")?;
     let gpl = bytes(resource, 0x20, end - 0x20)?;
-    let revision = dol::u32(gpl, 0)?;
-    ensure!(
-        matches!(revision, 0x005b_bc61 | 0x00b7_49e0),
-        "unsupported GPL"
-    );
+    native!(be gpl; revision: u32 @ 0 =>
+        matches!(revision, 0x005b_bc61 | 0x00b7_49e0), "unsupported GPL");
     let modern = revision == 0x005b_bc61;
-    let count = dol::u32(gpl, 12)? as usize;
-    let table = dol::u32(gpl, 16)? as usize;
+    native!(be gpl; offset { count: 12, table: 16 });
     let mut meshes = Vec::new();
     for index in 0..count {
         let at = dol::u32(gpl, table + index * 8)? as usize;
@@ -372,47 +337,34 @@ fn decode_meshes(resource: &[u8]) -> Result<Vec<Mesh>> {
         } else {
             dol::u32(gpl, table + (index + 1) * 8)? as usize
         };
-        let object = bytes(gpl, at, next - at)?;
+        let object = lookup!(gpl[at..next] => "GPL geometry range exceeds source")?;
         let mut label = dol::u32(gpl, table + index * 8 + 4)? as usize;
         let name = joint_name(raw_label(gpl, &mut label)?);
-        let optional_array = |at| -> Result<Option<Array>> {
-            let offset = dol::u32(object, at)? as usize;
-            (offset != 0).then(|| array(object, offset)).transpose()
-        };
-        let position = array(object, dol::u32(object, 0)? as usize)?;
-        let color = optional_array(4)?;
-        let normal = optional_array(12)?;
-        let texture = dol::u32(object, 8)? as usize;
-        let uvs = (0..usize::from(object[20]))
-            .map(|slot| array(object, texture + slot * 16))
-            .collect::<Result<Vec<_>>>()?;
-        ensure!(uvs.len() <= 2, "unsupported GPL UV count");
+        native!(be object;
+            offset { position: 0, color: 4, texture: 8, normal: 12, material: 16 };
+            uv_count: size @ 20 => uv_count <= 2, "unsupported GPL UV count";
+            commands: offset @ material + 4;
+            command_count: index @ material + 8
+        );
+        let optional = |at| (at != 0).then(|| array(object, at)).transpose();
         let layout = Layout {
             object,
-            position,
-            normal,
-            color,
-            uvs,
+            position: array(object, position)?,
+            color: optional(color)?,
+            normal: optional(normal)?,
+            uvs: read_rows(0..uv_count, |slot| array(object, texture + slot * 16))?,
         };
-        let material = dol::u32(object, 16)? as usize;
-        let commands = dol::u32(object, material + 4)? as usize;
-        let command_count = usize::from(dol::u16(object, material + 8)?);
         let mut vcd = None;
         let mut mode = None;
-        let mut textures = Vec::<u32>::new();
-        let mut matrices = Vec::<u32>::new();
+        let mut textures = [None; 8];
+        let mut matrices = BTreeMap::new();
         let mut draw = 0;
         for command in 0..command_count {
             let at = commands + command * 16;
-            let kind = *object.get(at).context("truncated GPL render command")?;
+            let kind = *lookup!(object[at] => "truncated GPL render command")?;
             let value = dol::u32(object, at + 4)?;
             match (modern, kind) {
-                (_, 1) => {
-                    let stage = (value >> 13) & 7;
-                    textures.retain(|old| (old >> 13) & 7 != stage);
-                    textures.push(value);
-                    textures.sort_by_key(|word| (word >> 13) & 7);
-                }
+                (_, 1) => textures[((value >> 13) & 7) as usize] = Some(value),
                 (true, 2) | (false, 3) => vcd = Some(value),
                 (true, 3) => mode = Some(value),
                 (false, 4) => {
@@ -420,18 +372,16 @@ fn decode_meshes(resource: &[u8]) -> Result<Vec<Mesh>> {
                         0 | 1 | 3 => value + 1,
                         // Old vertex-color material has no implied translucency.
                         4 => 0x15,
-                        _ => anyhow::bail!("unsupported old GPL material {value}"),
+                        _ => bail!("unsupported old GPL material {value}"),
                     })
                 }
                 (true, 4) | (false, 5) => {
-                    matrices.retain(|old| (old & 0xffff) != (value & 0xffff));
-                    matrices.push(value);
+                    matrices.insert((value & 0xffff) as usize, (value >> 16) as u16);
                 }
                 _ if !modern => {}
-                _ => anyhow::bail!("unknown GPL render command {kind}"),
+                _ => bail!("unknown GPL render command {kind}"),
             }
-            let start = dol::u32(object, at + 8)? as usize;
-            let size = dol::u32(object, at + 12)? as usize;
+            native!(be object; offset { start: at + 8, size: at + 12 });
             if start == 0 || size == 0 {
                 continue;
             }
@@ -449,7 +399,7 @@ fn decode_meshes(resource: &[u8]) -> Result<Vec<Mesh>> {
                 colors: layout.color.as_ref().map(|_| Vec::new()),
                 joints: (vcd & 1 != 0).then(Vec::new),
                 mode: mode.context("GPL draw has no material mode")?,
-                textures: textures.clone(),
+                textures,
                 ..Mesh::default()
             };
             layout.display(list, vcd, &matrices, &mut mesh)?;
@@ -466,64 +416,57 @@ struct Node {
     object: u16,
     binding_id: u16,
     parent: Option<usize>,
-    position: [f32; 3],
-    rotation: [f32; 4],
-    scale: [f32; 3],
+    rest: Transform,
     camera_facing: bool,
     priority: u8,
 }
 
 fn model(resource: &[u8]) -> Result<Vec<Node>> {
-    let at = dol::u32(resource, 4)? as usize;
-    let size = dol::u32(resource, 8)? as usize;
+    native!(be resource; offset { at: 4, size: 8 });
     if at == 0 && size == 0 {
         return Ok(Vec::new());
     }
     let model = bytes(resource, at, size)?;
-    ensure!(dol::u32(model, 0)? == 0x007b_7960, "unsupported model");
-    let count = usize::from(dol::u16(model, 6)?);
-    let mut cursor = dol::u32(model, 28)? as usize;
-    let mut names = (0..count)
-        .map(|_| raw_label(model, &mut cursor))
-        .collect::<Result<Vec<_>>>()?
-        .into_iter();
+    native!(be model;
+        check dol::u32(model, 0)? == 0x007b_7960, "unsupported model";
+        count: index @ 6;
+        offset { root: 12, labels: 28 }
+    );
+    let mut cursor = labels;
+    let mut names = read_rows(0..count, |_| raw_label(model, &mut cursor))?.into_iter();
     let mut nodes = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut pending = vec![(dol::u32(model, 12)? as usize, None)];
+    let mut pending = vec![(root, None)];
     while let Some((at, parent)) = pending.pop() {
         if at == 0 {
             continue;
         }
-        ensure!(
-            at >= 0x20 && (at - 0x20) % 0x1c == 0 && seen.insert(at),
-            "invalid model hierarchy"
-        );
+        (at >= 0x20 && (at - 0x20) % 0x1c == 0 && seen.insert(at))
+            .require("invalid model hierarchy")?;
         let row = bytes(model, at, 0x1c)?;
-        let data_at = dol::u32(row, 0)? as usize;
+        native!(be row;
+            offset { data_at: 0, sibling: 8, child: 16 };
+            u16 { object: 20, binding_id: 22 }
+        );
         let flags = if data_at == 0 {
             0
         } else {
             dol::u32(model, data_at)? >> 24
         };
         let float = |word: usize| dol::u32(model, data_at + word * 4).map(f32::from_bits);
-        let position = if flags & 8 != 0 {
-            [float(8)?, float(9)?, float(10)?]
-        } else {
-            [0.; 3]
-        };
-        let rotation = if flags & 4 != 0 {
-            [float(4)?, float(5)?, float(6)?, float(7)?]
-        } else {
-            [0., 0., 0., 1.]
-        };
-        let scale = if flags & 1 != 0 {
-            [float(1)?, float(2)?, float(3)?]
-        } else {
-            [1.; 3]
-        };
+        let mut rest = Transform::default();
+        if flags & 8 != 0 {
+            rest.translation = read_array(|i| float(8 + i))?;
+        }
+        if flags & 4 != 0 {
+            rest.rotation = read_array(|i| float(4 + i))?;
+        }
+        if flags & 1 != 0 {
+            rest.scale = read_array(|i| float(1 + i))?;
+        }
         let index = nodes.len();
-        pending.push((dol::u32(row, 8)? as usize, parent));
-        pending.push((dol::u32(row, 16)? as usize, Some(index)));
+        pending.push((sibling, parent));
+        pending.push((child, Some(index)));
         let source_name = names
             .next()
             .filter(|name| !name.is_empty())
@@ -531,175 +474,206 @@ fn model(resource: &[u8]) -> Result<Vec<Node>> {
         nodes.push(Node {
             name: joint_name(source_name.clone()),
             source_name,
-            object: dol::u16(row, 20)?,
-            binding_id: dol::u16(row, 22)?,
+            object,
+            binding_id,
             parent,
-            position,
-            rotation,
-            scale,
-            camera_facing: dol::u16(row, 26)? >> 8 != 0,
+            rest,
+            camera_facing: row[26] != 0,
             priority: row[25],
         });
     }
-    ensure!(nodes.len() == count, "incomplete model hierarchy");
+    (nodes.len() == count).require("incomplete model hierarchy")?;
     crate::character_models::unique_joint_names(nodes.iter_mut().map(|node| &mut node.name));
     Ok(nodes)
 }
 
 pub fn animation_bindings(resource: &[u8]) -> Result<Vec<(u16, String)>> {
-    Ok(model(resource)?
-        .into_iter()
-        .map(|node| (node.binding_id, node.source_name))
-        .collect())
+    Ok(map_rows(model(resource)?, |node| {
+        (node.binding_id, node.source_name)
+    }))
 }
 
 /// Match native binding IDs to the editable joint labels emitted in the GLB.
 pub(crate) fn animation_target_bindings(bindings: Vec<(u16, String)>) -> Vec<(u16, String)> {
-    let mut names = bindings
-        .into_iter()
-        .map(|(id, source)| (id, joint_name(source)))
-        .collect::<Vec<_>>();
+    let mut names = map_rows(bindings, |(id, source)| (id, joint_name(source)));
     crate::character_models::unique_joint_names(names.iter_mut().map(|(_, name)| name));
     names
 }
 
-// Only material and attachment metadata survive geometry emission.
-struct Instance {
-    mode: u32,
-    textures: Vec<u32>,
-    vertex_blend: bool,
-    skinned: bool,
-    parent: Option<usize>,
-    detached: bool,
+fn binding(word: u32) -> Result<TextureBinding> {
+    let wrap = |value| crate::world_texture::wrap(value, "unsupported GPL texture wrap");
+    let min = (word >> 24) & 15;
+    native!(mag = word >> 28 =>
+        matches!(min, 0 | 1 | 5) && matches!(mag, 0 | 1),
+        "unsupported GPL texture filter min={min} mag={mag}");
+    Ok(TextureBinding {
+        texture: (word & 0x1fff) as usize,
+        wrap_u: wrap((word >> 16) & 15)?,
+        wrap_v: wrap((word >> 20) & 15)?,
+        nearest_min: min == 0,
+        nearest_mag: mag == 0,
+        mipmapped: min == 5,
+        scale: TextureBinding::unscaled(),
+    })
 }
 
-type DecodedModel = (Vec<u8>, Vec<Instance>, Vec<Node>);
+// Every draw using an image whose vertex colors blend must enable alpha,
+// even if its own vertices are opaque. Resolve this before emitting draws.
+fn material(mesh: &Mesh, alpha: &[bool]) -> Result<SceneMaterial> {
+    let count = match mesh.mode {
+        1 | 4 => 1,
+        0x11 | 0x14 => 2,
+        5 | 0x15 => 0,
+        _ => bail!("unsupported GPL material mode {}", mesh.mode),
+    };
+    let stage = |id: usize| -> Result<TextureBinding> {
+        let binding = binding(mesh.textures[id].context("missing GPL texture stage")?)?;
+        (binding.texture < alpha.len()).require("GPL texture exceeds TPL")?;
+        Ok(binding)
+    };
+    let color = (count != 0).then(|| stage(0)).transpose()?;
+    let multiply = (count == 2).then(|| stage(1)).transpose()?;
+    let color_has_alpha = color.as_ref().is_some_and(|color| alpha[color.texture]);
+    Ok(SceneMaterial {
+        image: SceneImage::Palette,
+        vertex_color: matches!(mesh.mode, 1 | 5 | 0x11 | 0x15),
+        additive_light: false,
+        additive: false,
+        blend: color_has_alpha
+                    || multiply.is_some()
+                    || mesh.vertex_blend
+                    // A color-only draw shares native material slot zero.
+                    || (count == 0 && alpha.first().copied().unwrap_or(false)),
+        depth_write: true,
+        alpha_cutoff: 1,
+        cull: Default::default(),
+        color,
+        multiply,
+        draw_order: 0,
+    })
+}
+
+pub(crate) struct Model {
+    pub geometry: Scene,
+    pub scene: ScenePart,
+    pub bindings: Vec<(u16, String)>,
+}
+
+impl Model {
+    pub fn finish(self) -> Result<(Vec<u8>, ScenePart)> {
+        Ok((
+            self.geometry.finish("resonance-importer", false)?,
+            self.scene,
+        ))
+    }
+}
+
+pub(crate) fn static_model(resource: &[u8], paths: Vec<String>, alpha: Vec<bool>) -> Result<Model> {
+    (paths.len() == alpha.len()).require("GPL texture metadata mismatch")?;
+    emit(resource, paths, Some(alpha))
+}
 
 /// Motion diagnostics only need the model and its skeleton.
-pub(crate) fn geometry(resource: &[u8]) -> Result<Vec<u8>> {
-    Ok(decode_resource(resource)?.0)
+pub(crate) fn geometry(resource: &[u8]) -> Result<Model> {
+    emit(resource, Vec::new(), None)
 }
 
-fn decode_resource(resource: &[u8]) -> Result<DecodedModel> {
+fn emit(resource: &[u8], paths: Vec<String>, mut alpha: Option<Vec<bool>>) -> Result<Model> {
     let source_meshes = decode_meshes(resource)?;
     let model = model(resource)?;
-    let mut buffer = Vec::new();
-    let mut views = Vec::<Value>::new();
-    let mut accessors = Vec::<Value>::new();
-    let mut meshes = Vec::new();
-    let mut nodes = model
-        .iter()
-        .enumerate()
-        .map(|(index, node)| {
-            let mut extras = json!({"resonance_bone":index});
-            if node.camera_facing {
-                extras["resonance_camera_facing"] = json!(true);
-            }
-            if !shadow_bounds_includes(&node.name) {
-                extras["shadow_bounds"] = json!(false);
-            }
-            json!({"name":node.name,"translation":node.position,"rotation":node.rotation,"scale":node.scale,"children":[],"extras":extras})
-        })
-        .collect::<Vec<_>>();
-    let mut roots = Vec::new();
+    let mut scene = Scene::default();
     for (index, node) in model.iter().enumerate() {
-        if let Some(parent) = node.parent {
-            nodes[parent]["children"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!(index));
-        } else {
-            roots.push(index);
+        let bone = scene.bone(&node.name, node.rest, node.camera_facing);
+        if !shadow_bounds_includes(&node.name) {
+            bone["extras"]["shadow_bounds"] = json!(false);
         }
+        scene.link(index, node.parent);
     }
-    let skins = if source_meshes.iter().any(|mesh| mesh.joints.is_some()) {
-        let offset = buffer.len();
+    if source_meshes.iter().any(|mesh| mesh.joints.is_some()) {
         // model() emits each parent before its children, so each global
         // transform is computed once in the original root-to-leaf order.
         let mut transforms = Vec::with_capacity(model.len());
-        for node in &model {
+        let matrices = read_rows(&model, |node| {
             let parent = node.parent.map_or(glam::Mat4::IDENTITY, |i| transforms[i]);
             let matrix = parent
                 * glam::Mat4::from_scale_rotation_translation(
-                    glam::Vec3::from_array(node.scale),
-                    glam::Quat::from_array(node.rotation),
-                    glam::Vec3::from_array(node.position),
+                    glam::Vec3::from_array(node.rest.scale),
+                    glam::Quat::from_array(node.rest.rotation),
+                    glam::Vec3::from_array(node.rest.translation),
                 );
             transforms.push(matrix);
             let inverse = matrix.inverse();
-            ensure!(inverse.is_finite(), "singular model bind transform");
-            gltf::append_floats(&mut buffer, inverse.to_cols_array());
-        }
-        views.push(json!({"buffer":0,"byteOffset":offset,"byteLength":model.len()*64}));
-        accessors
-            .push(json!({"bufferView":0,"componentType":5126,"count":model.len(),"type":"MAT4"}));
-        vec![json!({"joints":(0..model.len()).collect::<Vec<_>>(),"inverseBindMatrices":0})]
-    } else {
-        Vec::new()
+            inverse
+                .is_finite()
+                .require("singular model bind transform")?;
+            Ok(inverse.to_cols_array())
+        })?;
+        scene.skin(matrices.into_iter());
+    }
+    let mut part = ScenePart {
+        textures: paths,
+        ..Default::default()
     };
-    let mut instances = Vec::new();
+    let mut priority = Vec::new();
+    if let Some(alpha) = &mut alpha {
+        for mesh in &source_meshes {
+            if mesh.vertex_blend
+                && let Some(image) = mesh.textures.iter().flatten().next()
+                && let Some(blend) = alpha.get_mut((image & 0x1fff) as usize)
+            {
+                *blend = true;
+            }
+        }
+    }
+    let rigid = source_meshes.iter().any(|mesh| mesh.joints.is_none());
     for mesh in source_meshes {
         let skinned = mesh.joints.is_some();
         let root = skinned || model.is_empty();
-        let vertex_blend = mesh
-            .colors
+        let surface = alpha
             .as_ref()
-            .is_some_and(|colors| colors.iter().any(|color| color[3] < 0.999));
-        let mut extra = Vec::new();
-        if !mesh.second_uvs.is_empty() {
-            extra.push(("TEXCOORD_1".to_owned(), Attribute::Float2(&mesh.second_uvs)));
-        }
-        let weights;
-        if let Some(joints) = &mesh.joints {
-            weights = vec![[1., 0., 0., 0.]; joints.len()];
-            ensure!(
-                joints
-                    .iter()
-                    .all(|joint| usize::from(joint[0]) < model.len()),
-                "joint index exceeds model hierarchy"
-            );
-            extra.push(("JOINTS_0".to_owned(), Attribute::UnsignedShort4(joints)));
-            extra.push(("WEIGHTS_0".to_owned(), Attribute::Float4(&weights)));
-        }
-        let gltf_mesh = gltf::append_mesh(
-            &mut buffer,
-            &mut views,
-            &mut accessors,
-            gltf::Mesh {
-                name: "GPL object",
-                positions: &mesh.positions,
-                texcoords: &mesh.uvs,
-                colors: mesh.colors.as_deref(),
-                normals: mesh.normals.as_deref(),
-                attributes: &extra,
-                indices: &mesh.indices,
-                primitives: &mesh.primitives,
-            },
-        );
+            .map(|alpha| material(&mesh, alpha))
+            .transpose()?;
+        let weights = mesh
+            .joints
+            .as_ref()
+            .map(|joints| vec![[1., 0., 0., 0.]; joints.len()]);
+        mesh.joints
+            .iter()
+            .flatten()
+            .all(|joint| usize::from(joint[0]) < model.len())
+            .require("joint index exceeds model hierarchy")?;
+        let secondary = (!mesh.second_uvs.is_empty()).then_some(&mesh.second_uvs);
+        let gltf_mesh = scene.buffer.mesh(gltf::Mesh {
+            name: "GPL object",
+            positions: &mesh.positions,
+            texcoords: &mesh.uvs,
+            colors: mesh.colors.as_deref(),
+            normals: mesh.normals.as_deref(),
+            extra_uvs: secondary.map_or(&[][..], std::slice::from_ref),
+            skin: mesh.joints.as_deref().zip(weights.as_deref()),
+            indices: &mesh.indices,
+            primitives: &mesh.primitives,
+        });
         let mut instance = |parent: Option<usize>| {
-            let index = nodes.len();
-            let mut node = json!({"name":mesh.name,"mesh":meshes.len()});
-            if skinned {
-                node["skin"] = json!(0);
+            let index = scene.nodes.len();
+            scene.nodes.push(json!({"name":mesh.name}));
+            scene.draw(index, gltf_mesh.clone(), skinned);
+            if root || parent.is_some() {
+                scene.link(index, parent);
             }
-            nodes.push(node);
-            if let Some(parent) = parent {
-                nodes[parent]["children"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!(index));
-            } else if root {
-                roots.push(index);
+            if let Some(surface) = &surface {
+                let key = match parent {
+                    Some(i) => (1, model[i].priority, i),
+                    None if root => (0, 0, 0),
+                    None => (2, 0, 0),
+                };
+                priority.push((key, part.materials.len()));
+                part.materials.push(surface.clone());
+                if rigid {
+                    part.material_nodes
+                        .push(parent.map(|i| i as u16).into_iter().collect());
+                }
             }
-            meshes.push(gltf_mesh.clone());
-            instances.push(Instance {
-                mode: mesh.mode,
-                textures: mesh.textures.clone(),
-                vertex_blend,
-                skinned,
-                parent,
-                detached: !root && parent.is_none(),
-            });
         };
         let mut parents = model
             .iter()
@@ -715,136 +689,21 @@ fn decode_resource(resource: &[u8]) -> Result<DecodedModel> {
             }
         }
     }
-    let gltf = json!({"asset":{"version":"2.0","generator":"resonance-importer"},"scene":0,"scenes":[{"nodes":roots}],"nodes":nodes,"buffers":[{"byteLength":buffer.len()}],"bufferViews":views,"accessors":accessors,"meshes":meshes,"skins":skins});
-    Ok((gltf::pack_glb(&gltf, &buffer)?, instances, model))
-}
-
-fn binding(word: u32) -> Result<TextureBinding> {
-    let wrap = |value| -> Result<TextureWrap> {
-        Ok(match value {
-            0 => TextureWrap::Clamp,
-            1 => TextureWrap::Repeat,
-            2 => TextureWrap::Mirror,
-            _ => anyhow::bail!("unsupported GPL texture wrap {value}"),
-        })
-    };
-    let min = (word >> 24) & 15;
-    let mag = word >> 28;
-    ensure!(
-        matches!(min, 0 | 1 | 5) && matches!(mag, 0 | 1),
-        "unsupported GPL texture filter min={min} mag={mag}"
-    );
-    Ok(TextureBinding {
-        texture: (word & 0x1fff) as usize,
-        wrap_u: wrap((word >> 16) & 15)?,
-        wrap_v: wrap((word >> 20) & 15)?,
-        nearest_min: min == 0,
-        nearest_mag: mag == 0,
-        mipmapped: min == 5,
-        scale: TextureBinding::unscaled(),
+    // The node priority queue affects draw order, not the GLB and material slots.
+    priority.sort_by_key(|&(key, _)| key);
+    for (rank, (_, index)) in priority.into_iter().enumerate() {
+        part.materials[index].draw_order = rank as u32;
+    }
+    let mut bindings = Vec::with_capacity(model.len());
+    for node in model {
+        part.bone_names.push(node.name);
+        bindings.push((node.binding_id, node.source_name));
+    }
+    Ok(Model {
+        geometry: scene,
+        scene: part,
+        bindings,
     })
-}
-
-pub(crate) fn static_model(
-    resource: &[u8],
-    paths: Vec<String>,
-    mut alpha: Vec<bool>,
-) -> Result<(Vec<u8>, ScenePart)> {
-    let (glb, meshes, nodes) = decode_resource(resource)?;
-    ensure!(paths.len() == alpha.len(), "GPL texture metadata mismatch");
-    for mesh in &meshes {
-        if mesh.vertex_blend
-            && let Some(image) = mesh.textures.first()
-            && let Some(blend) = alpha.get_mut((image & 0x1fff) as usize)
-        {
-            *blend = true;
-        }
-    }
-    let mut draw_order = vec![0; meshes.len()];
-    let mut sorted: Vec<_> = (0..meshes.len()).collect();
-    // Skin/root geometry is drawn before the model-node priority queue.
-    sorted.sort_by_key(|&index| {
-        if meshes[index].detached {
-            (2, 0, 0)
-        } else {
-            meshes[index]
-                .parent
-                .map_or((0, 0, 0), |parent| (1, nodes[parent].priority, parent))
-        }
-    });
-    for (rank, index) in sorted.into_iter().enumerate() {
-        draw_order[index] = rank as u32;
-    }
-    let materials = meshes
-        .iter()
-        .enumerate()
-        .map(|(index, mesh)| {
-            let count = match mesh.mode {
-                1 | 4 => 1,
-                0x11 | 0x14 => 2,
-                5 | 0x15 => 0,
-                _ => anyhow::bail!("unsupported GPL material mode {}", mesh.mode),
-            };
-            let stage = |id| -> Result<TextureBinding> {
-                let word = mesh
-                    .textures
-                    .iter()
-                    .find(|word| ((**word >> 13) & 7) as usize == id)
-                    .context("missing GPL texture stage")?;
-                let binding = binding(*word)?;
-                ensure!(binding.texture < paths.len(), "GPL texture exceeds TPL");
-                Ok(binding)
-            };
-            let color = (count != 0).then(|| stage(0)).transpose()?;
-            let multiply = (count == 2).then(|| stage(1)).transpose()?;
-            let color_has_alpha = color.as_ref().is_some_and(|color| alpha[color.texture]);
-            Ok(SceneMaterial {
-                image: SceneImage::Palette,
-                vertex_color: matches!(mesh.mode, 1 | 5 | 0x11 | 0x15),
-                additive_light: false,
-                additive: false,
-                blend: color_has_alpha
-                    || multiply.is_some()
-                    || mesh.vertex_blend
-                    // A color-only draw shares native material slot zero.
-                    || (count == 0 && alpha.first().copied().unwrap_or(false)),
-                depth_write: true,
-                alpha_cutoff: 1,
-                cull: Default::default(),
-                color,
-                multiply,
-                draw_order: draw_order[index],
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok((
-        glb,
-        ScenePart {
-            resource: 0,
-            mesh: String::new(),
-            textures: paths,
-            materials,
-            appearance: None,
-            translation: [0.; 3],
-            clips: Vec::new(),
-            autoplay: false,
-            reset_pose: false,
-            texture_animations: Vec::new(),
-            prepared_motions: None,
-            prepared_geometry: None,
-            bone_names: nodes.into_iter().map(|node| node.name).collect(),
-            material_nodes: if meshes.iter().all(|mesh| mesh.skinned) {
-                Vec::new()
-            } else {
-                meshes
-                    .iter()
-                    .map(|mesh| mesh.parent.into_iter().map(|index| index as u16).collect())
-                    .collect()
-            },
-            outline_color: None,
-            secondary_motion: Default::default(),
-        },
-    ))
 }
 
 /// Resolve a layered GPL body and whether it supplies its own texture palette.
@@ -857,20 +716,11 @@ pub(crate) fn layered_model<'a>(primary: &[u8], layer: &'a [u8]) -> Result<(Cow<
 }
 
 pub(crate) fn with_primary_palette(primary: &[u8], secondary: &[u8]) -> Result<Vec<u8>> {
-    ensure!(
-        dol::u32(secondary, 0)? == 0,
-        "secondary model owns a palette"
-    );
-    let start = dol::u32(primary, 0)? as usize;
-    let end = dol::u32(primary, 4)? as usize;
-    let palette = primary
-        .get(start..end)
-        .context("primary palette exceeds model")?;
-    let insert = dol::u32(secondary, 4)? as usize;
-    ensure!(
-        insert <= secondary.len(),
-        "secondary model boundary exceeds source"
-    );
+    (dol::u32(secondary, 0)? == 0).require("secondary model owns a palette")?;
+    native!(be primary; offset { start: 0, end: 4 });
+    let palette = lookup!(primary[start..end] => "primary palette exceeds model")?;
+    native!(be secondary; insert: offset @ 4 =>
+        insert <= secondary.len(), "secondary model boundary exceeds source");
     let mut combined = secondary[..insert].to_vec();
     combined.extend_from_slice(palette);
     combined.extend_from_slice(&secondary[insert..]);

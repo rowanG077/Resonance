@@ -1108,10 +1108,10 @@ def props(root):
         core.write(out / f"{name}.glb", glass, glow)
         materials = [
             {
-                "meshes": [i],
+                "draw_order": i,
                 "cull": "none",
                 **(
-                    {"blend": True, "depth_write": False, "draw_order": [i]}
+                    {"blend": True, "depth_write": False}
                     if i
                     else {}
                 ),

@@ -3,7 +3,7 @@
 use super::*;
 use crate::{display, field_audio::preview as audio, new_game::PreparedSkit};
 use bevy::image::CompressedImageFormats;
-use resonance_content::{input_prompts, library::Library, skit::document::Key};
+use resonance_content::{Required, input_prompts, library::Library, skit::document::Key};
 use resonance_events::EventRuntime;
 use resonance_game::{
     clock::UPDATE_STEP,
@@ -23,55 +23,53 @@ struct Stage {
     playback: Playback,
     finished: bool,
     history: BTreeMap<u32, Input>,
-    font: BitmapFont,
-    spec: Arc<DialogueArt>,
+    skin: menu::Skin,
     dialogue: DialogueOverlay,
-    inputs: crate::input_icons::Prepared,
     art: Artwork,
 }
 
 impl Source {
-    fn load(&self, images: &mut Assets<Image>, materials: &mut Assets<Surface>) -> Result<Stage> {
+    fn load(&self, images: &mut Assets<Image>) -> Result<Stage> {
         let library = Library::open_paths(&self.root, &self.mods)?;
         let (prepared, files) = PreparedSkit::preview(&library, &self.key)?;
         let (parent, playback) = start(&prepared)?;
-        let (spec, font) = DialogueArt::select(&library, |path| files.read(path))?;
+        let (spec, font) = dialogue_art(&library, &|path| files.read(path))?;
         let formats = CompressedImageFormats::NONE;
-        let dialogue = DialogueOverlay::load(&spec, font, &files, materials, images, formats)?;
+        let dialogue = DialogueOverlay::load(&spec, &font, &files, images, formats)?;
         let atlas = files.document_arc::<input_prompts::Atlas>(input_prompts::MANIFEST_PATH)?;
-        let image = images.add(ui_image(
-            input_prompts::IMAGE_PATH,
-            atlas.size,
-            false,
-            formats,
-            &|path| Ok(files.read(path)?.to_vec()),
-        )?);
+        let mut load = |files: &Files, path: &str, size| -> Result<_> {
+            Ok(images.add(ui_image(path, size, false, formats, &|path| {
+                Ok(files.read(path)?.to_vec())
+            })?))
+        };
+        let image = load(&files, input_prompts::IMAGE_PATH, atlas.size)?;
         let inputs = crate::input_icons::Prepared { atlas, image };
-        let mut art = Artwork::new(materials, &dialogue.surfaces[FONT_ATLAS], images);
         // Own fresh handles on every reload, even when only a texture changed.
-        for (&id, pose) in &portrait_catalog(&playback)?.portraits {
-            let mut sources = Vec::new();
-            for cutout in &pose.images {
-                sources.push(images.add(ui_image(
-                    &cutout.image,
-                    cutout.size,
-                    false,
-                    formats,
-                    &|path| Ok(prepared.files.read(path)?.to_vec()),
-                )?));
-            }
-            art.images.insert(id, sources.into());
+        let mut portraits = BTreeMap::new();
+        let catalog = portrait_catalog(&playback)?;
+        for &id in catalog.portrait_scales.keys() {
+            let pose = catalog.portrait(id).context("portrait is not prepared")?;
+            let sources = pose
+                .images
+                .iter()
+                .map(|cutout| load(&prepared.files, &cutout.image, cutout.size))
+                .collect::<Result<Arc<[_]>>>()?;
+            portraits.insert(id, sources);
         }
+        let mut art = Artwork::new(inputs.image.clone());
+        art.images = portraits;
         Ok(Stage {
             prepared,
             parent,
             playback,
             finished: false,
             history: BTreeMap::new(),
-            font: font.clone(),
-            spec,
+            skin: menu::Skin {
+                font,
+                dialogue: spec,
+                inputs,
+            },
             dialogue,
-            inputs,
             art,
         })
     }
@@ -103,7 +101,9 @@ impl Stage {
         info!("{} · tick {}", self.playback.key, self.tick());
         for (slot, actor) in &scene.portraits {
             let key = catalog.portrait_catalogue.key(actor.resource as usize)?;
-            let pose = &catalog.portraits[&actor.resource];
+            let pose = catalog
+                .portrait(actor.resource)
+                .context("portrait is not prepared")?;
             let mut description = format!("Slot {slot} · {key} at {:?}", actor.drawn_position);
             if let Some(id) = actor.timeline {
                 description.push_str(&format!(" · recipe {id}"));
@@ -114,7 +114,7 @@ impl Stage {
             // Read the displayed canvas, including manual edits. Use logical
             // coordinates so these positions can go straight into layer().
             let runs = pixel_runs(
-                pose.size,
+                pose.size(),
                 &actor.tiles,
                 |i| pose.images.get(i).map(|p| p.size),
                 [1; 2],
@@ -151,38 +151,24 @@ impl Stage {
         let tick = self.tick();
         let input = self.history.get(&tick).copied().unwrap_or_default();
         self.finished = self.playback.step(&mut self.parent, input)?;
-        ensure!(
-            self.finished || self.tick() > tick,
-            "skit is waiting for a service outside the preview"
-        );
-        Ok(())
+        (self.finished || self.tick() > tick)
+            .require("skit is waiting for a service outside the preview")
     }
 
     fn draw_dialogue(
         &mut self,
         resolution: crate::Resolution,
         commands: &mut Commands,
-        materials: &mut Assets<Surface>,
     ) -> Result<()> {
         let d = &mut self.dialogue;
         if self.playback.dialogue.is_empty() {
             d.hide(commands);
             return Ok(());
         }
-        d.prepare(commands, materials);
+        d.prepare(commands);
         let world = &self.playback.events.world;
-        DialogueDraw {
-            resolution,
-            attached_positions: &BTreeMap::new(),
-            font: &self.font,
-            spec: &self.spec,
-            images: &d.images,
-            layers: &mut d.layers,
-            head_heights: &mut d.head_heights,
-            choice_trail: &mut d.choice_trail,
-            ui: DialogueUi::Standalone(&self.inputs),
-        }
-        .render(
+        DialogueDraw::new(world, resolution, &self.skin, None).render(
+            d,
             world,
             &self.playback.dialogue,
             DialogueCamera::field(world),
@@ -190,7 +176,6 @@ impl Stage {
             world.tick,
             &BTreeMap::new(),
             commands,
-            materials,
         )
     }
 
@@ -226,11 +211,7 @@ pub fn preview_skit(root: PathBuf, mods: Vec<PathBuf>, key: String, silent: bool
     let mut app = App::new();
     display::preview_window(&mut app);
     super::install(&mut app);
-    let stage = app
-        .world_mut()
-        .resource_scope(|world, mut images: Mut<Assets<Image>>| {
-            source.load(&mut images, &mut world.resource_mut::<Assets<Surface>>())
-        })?;
+    let stage = source.load(&mut app.world_mut().resource_mut())?;
     audio::install(&mut app, silent)?;
     app.insert_resource(Player {
         source,
@@ -246,8 +227,7 @@ pub fn preview_skit(root: PathBuf, mods: Vec<PathBuf>, key: String, silent: bool
         },
     )
     .add_systems(Update, play);
-    ensure!(app.run() == AppExit::Success, "skit preview stopped");
-    Ok(())
+    (app.run() == AppExit::Success).require("skit preview stopped")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -260,7 +240,6 @@ fn play(
     display: Res<display::Display>,
     server: Res<AssetServer>,
     mut images: ResMut<Assets<Image>>,
-    mut materials: ResMut<Assets<Surface>>,
     mut audio: ResMut<audio::Player>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -275,23 +254,24 @@ fn play(
     }
     let player = player.into_inner();
     let result = (|| -> Result<()> {
+        use KeyCode::*;
+        let pressed = |key| keys.just_pressed(key);
         let delta = if std::mem::take(&mut player.skip_delta) {
             Duration::ZERO
         } else {
             time.delta()
         };
-        if keys.just_pressed(KeyCode::Space) {
+        if pressed(Space) {
             player.paused = !player.paused;
         }
-        if keys.just_pressed(KeyCode::KeyI) {
+        if pressed(KeyI) {
             player.paused = true;
             player.stage.inspect()?;
         }
         let input = Input {
-            confirm: keys.just_pressed(KeyCode::Enter),
-            cancel: keys.just_pressed(KeyCode::Backspace),
-            direction: i8::from(keys.just_pressed(KeyCode::ArrowDown))
-                - i8::from(keys.just_pressed(KeyCode::ArrowUp)),
+            confirm: pressed(Enter),
+            cancel: pressed(Backspace),
+            direction: i8::from(pressed(ArrowDown)) - i8::from(pressed(ArrowUp)),
             ..default()
         };
         let decision = input.confirm || input.cancel || input.direction != 0;
@@ -301,42 +281,39 @@ fn play(
             let _ = player.stage.history.split_off(&tick);
             player.stage.history.insert(tick, input);
         }
-        if keys.just_pressed(KeyCode::KeyR) {
-            player.skip_delta = true;
+        let reload = pressed(KeyR);
+        let restart = pressed(Home);
+        let left = pressed(ArrowLeft);
+        let step = left || pressed(ArrowRight) || player.paused && decision;
+        if reload || restart || step {
             audio.stop();
-            let mut next = player.source.load(&mut images, &mut materials)?;
+        }
+        if reload {
+            player.skip_delta = true;
+            let mut next = player.source.load(&mut images)?;
             if player.paused {
                 next.history = player.stage.history.clone();
                 next.seek(player.stage.tick())?;
             }
-            for layer in player.stage.art.layers.iter().chain(&player.stage.art.warm) {
-                commands.entity(layer.entity).despawn();
-            }
-            for entity in player.stage.dialogue.entities() {
+            let portraits = player.stage.art.canvas.iter().map(|l| l.entity);
+            for entity in portraits.chain(player.stage.dialogue.entities()) {
                 commands.entity(entity).despawn();
             }
             player.stage = next;
             player.elapsed = Duration::ZERO;
-        } else if keys.just_pressed(KeyCode::Home) {
-            audio.stop();
+        } else if restart {
             player.stage.history.clear();
             player.stage.restart()?;
             player.elapsed = Duration::ZERO;
-        } else if keys.just_pressed(KeyCode::ArrowLeft)
-            || keys.just_pressed(KeyCode::ArrowRight)
-            || (player.paused && decision)
-        {
-            audio.stop();
+        } else if step {
             player.paused = true;
             player.elapsed = Duration::ZERO;
             let tick = player.stage.tick();
-            player
-                .stage
-                .seek(if keys.just_pressed(KeyCode::ArrowLeft) {
-                    tick.saturating_sub(1)
-                } else {
-                    tick + 1
-                })?;
+            player.stage.seek(if left {
+                tick.saturating_sub(1)
+            } else {
+                tick + 1
+            })?;
         } else if !player.paused {
             player.elapsed += delta;
             while player.elapsed >= UPDATE_STEP {
@@ -360,14 +337,14 @@ fn play(
         stage.art.render(
             Some(&stage.playback),
             None,
-            &stage.font,
+            &stage.skin.font,
             display.0,
             &mut commands,
             &mut images,
-            &mut materials,
+            stage.dialogue.font(),
             &server,
         )?;
-        stage.draw_dialogue(display.0, &mut commands, &mut materials)?;
+        stage.draw_dialogue(display.0, &mut commands)?;
         let status = if player.paused { "Paused" } else { "Playing" };
         window.title = format!(
             "{} · {status} · tick {} · Space pause · ←/→ step · R reload · I inspect · Home restart · ↑/↓ select · Enter confirm",

@@ -4,10 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+test-support = []
+compiler = ["dep:sha2"]
+
 [dependencies]
+sha2 = { workspace = true, optional = true }
 asset-schema-derive = { path = "../asset-schema-derive" }
 symphonia-constants = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 encoding_rs = "0.8"
+pastey = "0.2.3"

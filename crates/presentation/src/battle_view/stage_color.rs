@@ -168,6 +168,7 @@ fn approach(color: &mut [u8], target: [u8; 3], step: u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use resonance_content::observe;
 
     #[test]
     fn black_scenery_does_not_occlude_spell_backdrops() {
@@ -218,13 +219,11 @@ mod tests {
         state.advance(BattleClock::Running, &[Cue::StageTint(tint)]);
         assert_eq!(state.color(), [8, 64, 64, 127]);
         state.advance(BattleClock::Running, &[]);
-        assert_eq!(state.color(), [4, 60, 60, 127]);
-        assert_eq!(state.scene.unwrap().duration, 99);
+        observe!(state.color() => [4, 60, 60, 127], state.scene.unwrap().duration => 99);
         for _ in 0..TRANSITION_TICKS {
             state.advance(BattleClock::SpellTransition, &[]);
         }
-        assert_eq!(state.scene.unwrap().duration, 99);
-        assert_eq!(state.color(), [4, 8, 12, 127]);
+        observe!(state.scene.unwrap().duration => 99, state.color() => [4, 8, 12, 127]);
         state.advance(BattleClock::Held, &[]);
         assert_eq!(state.scene.unwrap().duration, 99);
         for _ in 0..98 {
@@ -232,8 +231,7 @@ mod tests {
         }
         assert_eq!(state.color(), [4, 8, 12, 127]);
         state.advance(BattleClock::Running, &[]);
-        assert!(state.scene.is_none());
-        assert_eq!(state.color(), [6, 10, 14, 127]);
+        observe!(state.scene.is_none(), state.color() => [6, 10, 14, 127]);
         for _ in 0..27 {
             state.advance(BattleClock::Running, &[]);
         }

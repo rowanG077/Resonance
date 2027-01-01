@@ -16,7 +16,7 @@ argon2 = "0.5"
 getrandom = "0.4"
 minijinja = "2"
 resonance-formats = { path = "../../crates/formats" }
-rusqlite = { version = "0.38", features = ["bundled"] }
+rusqlite = { version = "0.39", features = ["bundled"] }
 rustix = { version = "1", features = ["fs"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync"] }

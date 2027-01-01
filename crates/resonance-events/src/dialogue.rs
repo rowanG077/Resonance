@@ -1,4 +1,4 @@
-use crate::Operation;
+use crate::prelude::*;
 use symphonia_constants::MessageControl;
 
 /// Dialogue style and behavior bits supplied by script bindings.
@@ -20,9 +20,7 @@ pub mod flags {
     pub const PLACEMENT: u16 = AUTO_SIDE | ABOVE | BELOW;
 }
 pub const DIALOGUE_SLOTS: u8 = 3;
-use std::collections::BTreeMap;
 use symphonia_script::message::Message;
-use symphonia_script_vm::Memory;
 
 #[cfg(test)]
 use crate::menu_fixture as source;
@@ -54,21 +52,21 @@ fn editable_message_controls_resolve_saved_names_numbers_and_voice_cues() {
         .native_key::<resonance_content::characters::Entry>(1)
         .unwrap();
     let names = Names {
-        actors: [(1, "Traveler".into())].into(),
-        characters: [(owner.clone(), "Traveler".into())].into(),
-        owners: [(1, owner)].into(),
+        renamed: [(owner.clone(), "Traveler".into())].into(),
+        owners: [(1, owner), (2, source::character(99))].into(),
     };
-    let text =
-        resonance_content::session::GameText::load(&source::files(&library).unwrap()).unwrap();
     let resources = crate::ResourceLibrary {
-        library: Some(library),
-        text: std::sync::Arc::new(text),
+        content: library.into(),
         ..Default::default()
     };
     let mut evaluate = |expression: &_, memory: &mut Memory| {
-        symphonia_script_vm::message::evaluate_value(expression, memory)
+        symphonia_script::vm::message::evaluate_value(expression, memory)
             .map_err(|error| error.to_string())
     };
+    assert_eq!(
+        resolve(message, &mut memory, &names, &resources, 2, &mut evaluate).unwrap_err(),
+        "message character name is not cooked"
+    );
     let resolved = resolve(message, &mut memory, &names, &resources, 1, &mut evaluate).unwrap();
     let prose: String = resolved
         .tokens
@@ -79,43 +77,29 @@ fn editable_message_controls_resolve_saved_names_numbers_and_voice_cues() {
         })
         .collect();
     assert_eq!(prose, "Traveler: Apple Gel x5");
-    assert!(matches!(
-        resolved.tokens[5],
-        TextToken::Control {
-            opcode: 3,
-            value: 2
-        }
-    ));
-    assert!(matches!(
-        resolved.tokens[6],
-        TextToken::Control {
-            opcode: 9,
-            value: 1179693
-        }
-    ));
     let edited = resolve(edit, &mut memory, &names, &resources, 1, &mut evaluate).unwrap();
     assert!(matches!(&edited.tokens[0], TextToken::Text { text } if text == "Traveler"));
-    assert!(matches!(
-        edited.tokens[1],
-        TextToken::Control {
-            opcode: 3,
-            value: 4
-        }
-    ));
-    assert!(matches!(
-        edited.tokens[2],
-        TextToken::Control {
-            opcode: 9,
-            value: -1
-        }
-    ));
-    assert!(matches!(
-        resolved.tokens[6],
-        TextToken::Control { value: 1179693, .. }
-    ));
+    let controls = |tokens: &[TextToken], color, voice| {
+        assert_eq!(
+            tokens[0],
+            TextToken::Control {
+                opcode: 3,
+                value: color
+            }
+        );
+        assert_eq!(
+            tokens[1],
+            TextToken::Control {
+                opcode: 9,
+                value: voice
+            }
+        );
+    };
+    controls(&resolved.tokens[5..], 2, 1179693);
+    controls(&edited.tokens[1..], 4, -1);
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextToken {
     Text { text: String },
     Control { opcode: u8, value: i32 },
@@ -123,6 +107,13 @@ pub enum TextToken {
 #[derive(Debug, Clone)]
 pub struct ResolvedMessage {
     pub tokens: Vec<TextToken>,
+}
+impl From<String> for ResolvedMessage {
+    fn from(text: String) -> Self {
+        Self {
+            tokens: vec![TextToken::Text { text }],
+        }
+    }
 }
 impl ResolvedMessage {
     pub fn from_spans(spans: &[resonance_content::font::TextSpan]) -> Self {
@@ -158,35 +149,59 @@ impl crate::GameWorld {
         if first_line > last_line {
             return Err("invalid question line range".into());
         }
-        let notice = self.show_notice(body, 0)?;
-        let slot = self
-            .dialogue
-            .iter()
-            .find(|(_, d)| d.operation.id() == notice.id())
-            .unwrap()
-            .0;
-        let choice = self.operations.begin()?;
-        self.choices.insert(
-            *slot,
-            Choice {
-                operation: choice.clone(),
-                selection: Selection::Lines(LineSelection {
-                    script_offset: 0,
-                    first_line,
-                    last_line,
-                    selected_line: first_line,
-                }),
-                cancel_allowed: true,
-                confirmation: ChoiceConfirmation::Accept,
-                timeout_ticks: None,
+        let (slot, notice) = self.open_notice(body, 0)?;
+        let lines = LineSelection {
+            script_offset: 0,
+            first_line,
+            last_line,
+            selected_line: first_line,
+        };
+        Ok((notice, self.prompt(slot, Selection::Lines(lines), 0, 0)?))
+    }
+
+    pub(crate) fn prompt(
+        &mut self,
+        slot: u8,
+        selection: Selection,
+        flags: i32,
+        timeout: u16,
+    ) -> Result<Operation, String> {
+        let operation = self.operations.begin()?;
+        let choice = Choice {
+            operation: operation.clone(),
+            selection,
+            cancel_allowed: flags & choice_flags::DISABLE_CANCEL == 0,
+            confirmation: if flags & choice_flags::SHOULDER_CONFIRM != 0 {
+                ChoiceConfirmation::AcceptOrShoulder
+            } else {
+                ChoiceConfirmation::Accept
             },
-        );
-        Ok((notice, choice))
+            timeout_ticks: (timeout != 0).then_some(timeout),
+        };
+        if let Some(old) = self.choices.insert(slot, choice) {
+            old.operation.cancel();
+        }
+        Ok(operation)
+    }
+
+    pub(crate) fn cancel_choice(&mut self, slot: u8) {
+        if let Some(choice) = self.choices.remove(&slot) {
+            choice.operation.cancel();
+        }
     }
 
     /// Open a centered notice using the same renderer and cancellation lifetime
     /// as script dialogue. The owning game service controls player input.
     pub fn show_notice(&mut self, body: ResolvedMessage, flags: u16) -> Result<Operation, String> {
+        self.open_notice(body, flags)
+            .map(|(_, operation)| operation)
+    }
+
+    fn open_notice(
+        &mut self,
+        body: ResolvedMessage,
+        flags: u16,
+    ) -> Result<(u8, Operation), String> {
         let slot = (0..DIALOGUE_SLOTS)
             .find(|slot| {
                 self.dialogue
@@ -194,33 +209,51 @@ impl crate::GameWorld {
                     .is_none_or(|d| !d.operation.is_pending())
             })
             .ok_or("all dialogue slots are occupied")?;
-        let operation = self.operations.begin()?;
-        if let Some(choice) = self.choices.remove(&slot) {
-            choice.operation.cancel();
-        }
-        self.dialogue.insert(
-            slot,
-            Dialogue {
-                operation: operation.clone(),
-                status: DialogueStatus::Waiting,
-                speaker: ResolvedMessage { tokens: Vec::new() },
-                body,
-                anchor: DialogueAnchor::Screen([0., 0.]),
-                speaker_actor: None,
-                opening_actor: None,
-                flags,
-                dimensions: None,
-                height_offset: 0,
-            },
-        );
-        Ok(operation)
+        let notice = self.create_dialogue(slot, body, flags)?;
+        let operation = notice.operation.clone();
+        self.cancel_choice(slot);
+        self.dialogue.insert(slot, notice);
+        Ok((slot, operation))
+    }
+
+    pub(crate) fn create_dialogue(
+        &mut self,
+        slot: u8,
+        body: ResolvedMessage,
+        flags: u16,
+    ) -> Result<Dialogue, String> {
+        Ok(Dialogue {
+            operation: self.operations.begin()?,
+            // Prediction and replay open this slot on the same scene tick.
+            flash_seed: (u64::from(self.tick) << 8) | u64::from(slot),
+            status: DialogueStatus::Waiting,
+            speaker: ResolvedMessage { tokens: Vec::new() },
+            body,
+            anchor: DialogueAnchor::Screen([0., 0.]),
+            speaker_actor: None,
+            opening_actor: None,
+            flags,
+            dimensions: None,
+            height_offset: 0,
+        })
     }
 }
 /// A caption snapshot for one dialogue evaluation; renamed owners keep their full keys.
 pub(crate) struct Names {
-    pub actors: BTreeMap<i32, String>,
-    pub characters: BTreeMap<resonance_content::characters::Key, String>,
+    pub renamed: BTreeMap<resonance_content::characters::Key, String>,
     pub owners: BTreeMap<i32, resonance_content::characters::Key>,
+}
+impl Names {
+    pub fn character<'a>(
+        &'a self,
+        resources: &'a crate::ResourceLibrary,
+        key: &resonance_content::characters::Key,
+    ) -> Option<&'a str> {
+        self.renamed
+            .get(key)
+            .map(String::as_str)
+            .or_else(|| resources.character_name(key))
+    }
 }
 pub(crate) fn resolve(
     message: &Message,
@@ -231,112 +264,84 @@ pub(crate) fn resolve(
     evaluate: &mut impl FnMut(
         &symphonia_script::message::Expression,
         &mut Memory,
-    ) -> Result<symphonia_script_vm::NativeValue, String>,
+    ) -> Result<symphonia_script::vm::NativeValue, String>,
 ) -> Result<ResolvedMessage, String> {
     use symphonia_script::message::Token;
-    use symphonia_script_vm::{NativeAssetResolver, NativeValue};
+    use symphonia_script::vm::{NativeAssetResolver, NativeValue};
     let number = |value: &NativeValue| match value {
         NativeValue::Scalar(number) => Ok(*number),
         NativeValue::Asset(asset) => resources.project_native(asset),
     };
-    let mut tokens = Vec::new();
-    for token in &message.tokens {
-        match token {
-            Token::Text { text } => tokens.push(TextToken::Text { text: text.clone() }),
-            Token::Raw { value } => return Err(format!("undecoded message byte {value:#x}")),
-            Token::Control { opcode, expression } => {
-                let value = evaluate(expression, memory)?;
-                let label = match MessageControl::try_from(*opcode) {
-                    Ok(MessageControl::CharacterName) => {
-                        if let NativeValue::Scalar(id) = &value
-                            && let Some(name) = names.actors.get(&if *id == crate::CONTROLLED_ACTOR
-                            {
-                                controlled
-                            } else {
-                                *id
-                            })
-                        {
-                            Some(name.clone())
-                        } else {
-                            let key = if value == NativeValue::Scalar(crate::CONTROLLED_ACTOR) {
-                                names
-                                    .owners
-                                    .get(&controlled)
-                                    .cloned()
-                                    .ok_or("controlled actor has no character owner")?
-                            } else {
-                                resources.key::<resonance_content::characters::Entry>(&value)?
-                            };
-                            Some(
-                                names
-                                    .characters
-                                    .get(&key)
-                                    .ok_or("message character name is not cooked")?
-                                    .clone(),
-                            )
-                        }
-                    }
-                    Ok(MessageControl::ItemName) => {
-                        let key = resources.item(&value)?;
-                        Some(
-                            resources
-                                .text
-                                .items
-                                .get(&key)
-                                .ok_or("message item name is not cooked")?
-                                .clone(),
-                        )
-                    }
-                    Ok(MessageControl::TitleName) => {
-                        let key = resources.key::<resonance_content::titles::Entry>(&value)?;
-                        Some(
-                            resources
-                                .text
-                                .titles
-                                .get(&key)
-                                .ok_or("message title name is not cooked")?
-                                .clone(),
-                        )
-                    }
-                    Ok(MessageControl::TechniqueName) => {
-                        let key =
-                            resources.key::<resonance_content::arte::document::Entry>(&value)?;
-                        Some(
-                            resources
-                                .text
-                                .techniques
-                                .get(&key)
-                                .ok_or("message arte name is not cooked")?
-                                .clone(),
-                        )
-                    }
-                    Ok(MessageControl::Number) => Some(number(&value)?.to_string()),
-                    Ok(
-                        MessageControl::Delay
-                        | MessageControl::Color
-                        | MessageControl::Control7
-                        | MessageControl::NumberInput
-                        | MessageControl::InputGlyph
-                        | MessageControl::Voice,
-                    ) => {
-                        tokens.push(TextToken::Control {
-                            opcode: *opcode,
-                            value: number(&value)?,
-                        });
-                        None
-                    }
-                    Ok(MessageControl::Evaluate) => None,
-                    _ => {
-                        return Err(format!(
-                            "message substitution {opcode:#x} is not implemented"
-                        ));
-                    }
-                };
-                if let Some(text) = label {
-                    tokens.push(TextToken::Text { text });
-                }
+    use MessageControl::*;
+    use resonance_content::{arte, characters, titles};
+    let label = |name: Option<&str>, kind: &str| {
+        name.map(str::to_owned)
+            .ok_or_else(|| format!("message {kind} name is not cooked"))
+    };
+    let character_name = |value: &NativeValue| {
+        if let NativeValue::Scalar(id) = value {
+            let actor = if *id == crate::CONTROLLED_ACTOR {
+                controlled
+            } else {
+                *id
+            };
+            if let Some(name) = names
+                .owners
+                .get(&actor)
+                .and_then(|owner| names.character(resources, owner))
+                .or_else(|| resources.actor_names.get(&actor).map(String::as_str))
+            {
+                return Ok(name.to_owned());
             }
         }
+        let owner = if *value == NativeValue::Scalar(crate::CONTROLLED_ACTOR) {
+            names
+                .owners
+                .get(&controlled)
+                .cloned()
+                .ok_or("controlled actor has no character owner")?
+        } else {
+            resources.key::<characters::Entry>(value)?
+        };
+        label(names.character(resources, &owner), "character")
+    };
+    let mut tokens = Vec::with_capacity(message.tokens.len());
+    for token in &message.tokens {
+        let (opcode, value) = match token {
+            Token::Text { text } => {
+                tokens.push(TextToken::Text { text: text.clone() });
+                continue;
+            }
+            Token::Raw { value } => return Err(format!("undecoded message byte {value:#x}")),
+            Token::Control { opcode, expression } => (*opcode, evaluate(expression, memory)?),
+        };
+        let text = match MessageControl::try_from(opcode) {
+            Ok(CharacterName) => character_name(&value)?,
+            Ok(ItemName) => label(resources.caption_name(&resources.item(&value)?), "item")?,
+            Ok(TitleName) => {
+                let key = resources.key::<titles::Entry>(&value)?;
+                label(resources.caption_name(&key), "title")?
+            }
+            Ok(TechniqueName) => {
+                let key = resources.key::<arte::document::Entry>(&value)?;
+                label(resources.caption_name(&key), "arte")?
+            }
+            Ok(Number) => number(&value)?.to_string(),
+            Ok(Delay | Color | Control7 | NumberInput | InputGlyph | Voice) => {
+                tokens.push(TextToken::Control {
+                    opcode,
+                    value: number(&value)?,
+                });
+                continue;
+            }
+            Ok(Evaluate) => continue,
+            _ => {
+                return Err(format!(
+                    "message substitution {opcode:#x} is not implemented"
+                ));
+            }
+        };
+        tokens.push(TextToken::Text { text });
     }
     Ok(ResolvedMessage { tokens })
 }
@@ -352,6 +357,7 @@ pub enum DialogueAnchor {
 #[derive(Debug, Clone)]
 pub struct Dialogue {
     pub operation: Operation,
+    pub flash_seed: u64,
     pub status: DialogueStatus,
     pub speaker: ResolvedMessage,
     pub body: ResolvedMessage,
@@ -449,10 +455,11 @@ pub(crate) mod choice_flags {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
 pub enum ChoiceExit {
-    Confirm,
-    Cancel,
-    Timeout,
+    Confirm = 0,
+    Cancel = 1,
+    Timeout = 2,
 }
 
 impl TryFrom<u32> for ChoiceExit {
@@ -474,11 +481,7 @@ impl Choice {
         }
         // The completion position carries the reason to the native adapter.
         // The result itself remains a normal deferred VM value.
-        self.operation.advance(match reason {
-            ChoiceExit::Confirm => 0,
-            ChoiceExit::Cancel => 1,
-            ChoiceExit::Timeout => 2,
-        })?;
+        self.operation.advance(reason as u32)?;
         self.operation.complete(Some(self.selection.value()))
     }
 }

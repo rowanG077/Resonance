@@ -3,7 +3,7 @@ use super::*;
 #[test]
 #[ignore = "requires current Presea and Crimson Devastation publications; strict CPU preparation only"]
 fn crimson_devastation_prepares_the_current_axe_and_inventory_variants() -> Result<()> {
-    let mut fixture = crate::all_party_encounter::ColdEncounter::load()?;
+    let fixture = ColdEncounter::load()?;
     let axes: [resonance_content::items::Key; 2] = [
         native_key(&fixture.files, 242)?,
         native_key(&fixture.files, 243)?,
@@ -16,35 +16,35 @@ fn crimson_devastation_prepares_the_current_axe_and_inventory_variants() -> Resu
                 .change_item(&fixture.session, axe, 1)
                 .map_err(anyhow::Error::msg)?;
         }
-        let index = party
-            .member_index(&party.formation[0])
-            .map_err(anyhow::Error::msg)?;
+        let index = formation_index(&party, 0)?;
         let member = &mut party.members[index];
         member.equipment[0] = Some(equipped.clone());
-        member.techniques = [
+        member.training.techniques = [
             native_key(&fixture.files, 154)?,
             native_key(&fixture.files, 261)?,
         ]
         .into();
         member.disabled_techniques.clear();
-        member.unison_arte = None;
+        member.training.unison_arte = None;
         member.set_active_shortcuts(native_slots(&fixture.files, [154, 0, 0, 0])?);
         let (_, prepared) = fixture.prepare(&party)?;
         let owner = prepared.results.actors[0].0;
+        let body = prepared
+            .core
+            .models()
+            .and_then(|models| models.definition(owner))
+            .context("missing prepared party model")?;
         for item in &axes {
-            let weapons = prepared
-                .core
-                .models()
-                .context("missing prepared party models")?
-                .equipment_for_items(owner, [Some(fixture.menus.item_ui_handle(item)?), None]);
+            let weapons = &body.equipment[item];
             assert!(!weapons.is_empty(), "axe {item} was not prepared");
         }
         assert!(
             prepared
-                .effect_banks
+                .programs
+                .banks
                 .iter()
                 .any(|bank| bank.member(1).is_some_and(|member| member
-                    .particles
+                    .particles()
                     .values()
                     .filter(|particle| particle.model.is_some_and(|binding| binding.slot == 14))
                     .count()

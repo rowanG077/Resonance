@@ -1,0 +1,800 @@
+//! Checked SND readers adapted from the author's `tales-script-lang/src/snd.rs`.
+//! Pool IDs are scoped by object type, as in the original linked tables.
+use crate::cook::{dsp, read};
+pub use crate::sample::Sample;
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectKind {
+    Macro,
+    Table,
+    Keymap,
+    Layer,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, thiserror::Error)]
+#[error("{kind:?} {id} is missing")]
+pub struct MissingObject {
+    pub kind: ObjectKind,
+    pub id: u16,
+}
+
+read::records! {
+    #[derive(Clone, Copy, Debug, Serialize)]
+    pub struct Sound {
+        object: u16 = 2, priority: u8 = 5, max_voices: u8 = 4,
+        volume: u8 = 6, pan: u8 = 7, key: u8 = 8, volume_group: u8 = 9,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct Page {
+        object: u16 = 0, priority: u8 = 2, max_voices: u8 = 3,
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct Channel {
+        program: u8 = 0, volume: u8 = 1, pan: u8 = 2, reverb: u8 = 3, chorus: u8 = 4,
+    }
+}
+
+/// All tracks in a group share instrument pages. Only the sixteen initial
+/// channel settings vary by arrangement.
+pub struct MusicGroup {
+    pub id: u16,
+    pub normal: BTreeMap<u8, Page>,
+    pub drums: BTreeMap<u8, Page>,
+    pub(super) setups: BTreeMap<u16, [Channel; 16]>,
+}
+
+impl MusicGroup {
+    pub fn channels(&self, id: u16) -> Result<[Channel; 16]> {
+        self.setups
+            .get(&id)
+            .copied()
+            .with_context(|| format!("music setup {id} is missing in group {}", self.id))
+    }
+
+    pub fn page(&self, channel: u8, program: u8) -> Option<Page> {
+        if channel == 9 {
+            &self.drums
+        } else {
+            &self.normal
+        }
+        .get(&program)
+        .copied()
+    }
+}
+
+/// A table can be read beyond its declared row, but never beyond its own pool.
+/// Keep the row and its backing bytes together when inheriting resident objects.
+#[derive(Clone, Copy)]
+struct Object<'a> {
+    pool: &'a [u8],
+    size: usize,
+}
+
+impl<'a> Object<'a> {
+    fn bytes(self) -> &'a [u8] {
+        &self.pool[..self.size]
+    }
+}
+
+// Only the sentinel word is required after the last complete directory entry.
+fn next_sample<'a>(entries: &mut &'a [u8]) -> Result<Option<(u16, &'a [u8])>> {
+    if read::u32(entries, 0)? == u32::MAX {
+        return Ok(None);
+    }
+    let entry = read::slice(entries, 0, 32)?;
+    *entries = &entries[32..];
+    Ok(Some((read::u16(entry, 0)?, entry)))
+}
+
+#[cfg_attr(test, derive(Default))]
+pub struct Bank<'a> {
+    project: &'a [u8],
+    sample_banks: Vec<[&'a [u8]; 2]>,
+    objects: [BTreeMap<u16, Object<'a>>; 4],
+    sounds: BTreeMap<u16, Sound>,
+    music_groups: BTreeMap<u16, usize>,
+}
+
+impl<'a> Bank<'a> {
+    pub fn parse(data: &'a [u8]) -> Result<Self> {
+        ensure!(read::u32(data, 0)? == 4, "expected four SND sections");
+        let mut sections = [&[][..]; 4];
+        let mut ranges = Vec::new();
+        for (index, section) in sections.iter_mut().enumerate() {
+            let [start, size] = read::words(data, 4 + index * 8)?.map(|word| word as usize);
+            // Some archive bank descriptors omit the pool; their public IDs
+            // still exist, but instruments require separately loaded tables.
+            if index == 1 && start == 0 && size == 0 {
+                continue;
+            }
+            *section = read::slice(data, start, size)?;
+            let end = start + size;
+            ensure!(start >= 36 && size > 0, "invalid SND section {index}");
+            ensure!(
+                !ranges.iter().any(|&(a, b)| start < b && end > a),
+                "overlapping SND sections"
+            );
+            ranges.push((start, end));
+        }
+        Self::from_sections(sections)
+    }
+
+    /// The same bank tables can be embedded separately from their PCM payload.
+    pub fn from_sections(sections: [&'a [u8]; 4]) -> Result<Self> {
+        let [project, pool, directory, payload] = sections;
+        let mut objects: [BTreeMap<u16, Object<'a>>; 4] = Default::default();
+        for (kind, table) in objects.iter_mut().enumerate() {
+            if pool.is_empty() {
+                break;
+            }
+            let mut at = read::u32(pool, kind * 4)? as usize;
+            // An unused list has a zero head. Its descriptor registers no IDs;
+            // following zero would misread this directory and the macro list.
+            if at == 0 {
+                continue;
+            }
+            loop {
+                let stride = read::u32(pool, at)?;
+                if stride == u32::MAX {
+                    break;
+                }
+                ensure!(stride >= 8, "invalid SND pool stride");
+                let object = read::slice(pool, at, stride as usize)?;
+                let id = read::u16(object, 4)?;
+                let entry = Object {
+                    pool: &pool[at + 8..],
+                    size: object.len() - 8,
+                };
+                ensure!(
+                    table.insert(id, entry).is_none(),
+                    "duplicate pool ID {id} in kind {kind}"
+                );
+                at += stride as usize;
+            }
+        }
+        let mut sounds = BTreeMap::new();
+        let mut music_groups = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        let mut at = 0;
+        loop {
+            ensure!(seen.insert(at), "cyclic SND descriptor chain");
+            let next = read::u32(project, at)?;
+            if next == u32::MAX && at != 0 {
+                break;
+            }
+            let descriptor = read::slice(project, at, 32)?;
+            let kind = read::u16(descriptor, 6)?;
+            if kind == 0 {
+                let id = read::u16(descriptor, 4)?;
+                ensure!(
+                    music_groups.insert(id, at).is_none(),
+                    "duplicate music group {id}"
+                );
+            }
+            if kind == 1 {
+                let extra = read::u32(descriptor, 28)? as usize;
+                let count = usize::from(read::u16(project, extra)?);
+                let records = read::slice(project, extra + 4, count * 10)?;
+                for record in records.as_chunks::<10>().0 {
+                    let id = read::u16(record, 0)?;
+                    let sound = Sound::read(record)?;
+                    ensure!(
+                        sound.volume <= 127 && sound.pan <= 127 && sound.key <= 127,
+                        "invalid sound controls for {id}"
+                    );
+                    ensure!(
+                        sounds.insert(id, sound).is_none(),
+                        "ambiguous public sound ID {id}"
+                    );
+                }
+            }
+            if next == u32::MAX {
+                break;
+            }
+            at = next as usize;
+        }
+        Ok(Self {
+            project,
+            sample_banks: vec![[directory, payload]],
+            objects,
+            sounds,
+            music_groups,
+        })
+    }
+
+    pub fn sound(&self, id: u16) -> Result<Sound> {
+        self.sounds
+            .get(&id)
+            .copied()
+            .with_context(|| format!("sound {id} is missing"))
+    }
+
+    pub fn sound_ids(&self) -> impl Iterator<Item = u16> + '_ {
+        self.sounds.keys().copied()
+    }
+
+    pub fn object_ids(&self, kind: ObjectKind) -> impl Iterator<Item = u16> + '_ {
+        self.objects[kind as usize].keys().copied()
+    }
+
+    /// Event sound banks can reference envelope tables from the resident common
+    /// bank. Resolve those references offline, retaining local overrides.
+    pub fn inherit_tables(&mut self, common: &Bank<'a>) {
+        self.inherit_kind(common, ObjectKind::Table as usize);
+    }
+
+    fn inherit_kind(&mut self, resident: &Bank<'a>, kind: usize) {
+        for (&id, &object) in &resident.objects[kind] {
+            self.objects[kind].entry(id).or_insert(object);
+        }
+    }
+
+    /// Loaded instrument pools share their numeric namespace. Preserve local
+    /// overrides when adding the resident common and instrument banks.
+    pub fn inherit_objects(&mut self, resident: &Bank<'a>) {
+        for kind in 0..self.objects.len() {
+            self.inherit_kind(resident, kind);
+        }
+    }
+
+    /// Some physical banks omit their pool. Recover only definitions that are
+    /// identical across every available provider; conflicting IDs stay missing.
+    pub fn inherit_unique_objects(&mut self, residents: &[Bank<'a>]) {
+        for (kind, objects) in self.objects.iter_mut().enumerate() {
+            let local: BTreeSet<_> = objects.keys().copied().collect();
+            let mut ambiguous = BTreeSet::new();
+            for resident in residents {
+                for (&id, &object) in &resident.objects[kind] {
+                    if local.contains(&id) {
+                        continue;
+                    }
+                    if objects.get(&id).is_some_and(|old| {
+                        old.bytes() != object.bytes()
+                            || (kind == ObjectKind::Table as usize
+                                && old.pool.get(..128) != object.pool.get(..128))
+                    }) {
+                        ambiguous.insert(id);
+                    } else {
+                        objects.insert(id, object);
+                    }
+                }
+            }
+            for id in ambiguous {
+                objects.remove(&id);
+            }
+        }
+    }
+
+    /// Resident common and instrument samples are visible to event macros too.
+    /// Keep each directory paired with its own payload and retain local IDs.
+    pub fn inherit_samples(&mut self, resident: &Bank<'a>) {
+        self.sample_banks.extend_from_slice(&resident.sample_banks);
+    }
+
+    pub fn object(&self, kind: ObjectKind, id: u16) -> Result<&'a [u8]> {
+        Ok(self.entry(kind, id)?.bytes())
+    }
+
+    fn entry(&self, kind: ObjectKind, id: u16) -> Result<Object<'a>> {
+        self.objects[kind as usize]
+            .get(&id)
+            .copied()
+            .ok_or_else(|| MissingObject { kind, id }.into())
+    }
+
+    /// Pitch envelopes read twenty bytes from a table pointer even when the
+    /// authored row is shorter. Resolve that layout here, bounded by the pool;
+    /// only the decoded envelope parameters enter cooked assets.
+    pub fn pitch_envelope(&self, id: u16) -> Result<&'a [u8]> {
+        self.table_window(id, 20)
+            .with_context(|| format!("pitch envelope {id} exceeds its source pool"))
+    }
+
+    /// Curves consume 128 adjacent values even when the named object is an
+    /// envelope row. Preserve those authored lookups, bounded by its own pool.
+    pub fn volume_curve(&self, id: u16) -> Result<&'a [u8]> {
+        self.table_window(id, 128)
+            .with_context(|| format!("volume curve {id} exceeds its source pool"))
+    }
+
+    fn table_window(&self, id: u16, length: usize) -> Result<&'a [u8]> {
+        read::slice(self.entry(ObjectKind::Table, id)?.pool, 0, length)
+    }
+
+    pub fn music_group(&self, group: u16) -> Result<MusicGroup> {
+        let start = *self
+            .music_groups
+            .get(&group)
+            .with_context(|| format!("music group {group} is missing"))?;
+        let project = self.project;
+        let descriptor = read::slice(project, start, 40)?;
+        let mut at = read::u32(descriptor, 36)? as usize;
+        let pages = |offset| -> Result<_> {
+            let mut cursor = read::u32(descriptor, offset)? as usize;
+            let mut result = BTreeMap::new();
+            loop {
+                let entry = read::slice(project, cursor, 6)?;
+                let program = entry[4];
+                if program == 255 {
+                    return Ok(result);
+                }
+                ensure!(program < 128, "invalid instrument program");
+                ensure!(
+                    result.insert(program, Page::read(entry)?).is_none(),
+                    "duplicate instrument program {program}"
+                );
+                cursor += 6;
+            }
+        };
+        let mut music = MusicGroup {
+            id: group,
+            normal: pages(28)?,
+            drums: pages(32)?,
+            setups: BTreeMap::new(),
+        };
+        loop {
+            let id = read::u16(project, at)?;
+            if id == u16::MAX {
+                return Ok(music);
+            }
+            let record = read::slice(project, at, 84)?;
+            at += 84;
+            let mut channels = [Channel::default(); 16];
+            let controls = &record[4..];
+            ensure!(
+                controls.iter().all(|v| *v <= 127),
+                "invalid music setup control"
+            );
+            for (channel, bytes) in channels.iter_mut().zip(controls.as_chunks::<5>().0) {
+                *channel = Channel::read(bytes)?;
+            }
+            ensure!(
+                music.setups.insert(id, channels).is_none(),
+                "duplicate music setup {id}"
+            );
+        }
+    }
+
+    fn sample_entry(&self, id: u16) -> Result<(&'a [u8], &'a [u8], &'a [u8])> {
+        for &[directory, payload] in &self.sample_banks {
+            let mut entries = directory;
+            while let Some((key, entry)) = next_sample(&mut entries)? {
+                if key == id {
+                    return Ok((directory, payload, entry));
+                }
+            }
+        }
+        anyhow::bail!("sample {id} is missing")
+    }
+
+    pub fn sample_format(&self, id: u16) -> Result<u8> {
+        Ok((read::u32(self.sample_entry(id)?.2, 16)? >> 24) as u8)
+    }
+
+    pub fn sample(&self, id: u16) -> Result<Sample> {
+        let (directory, payload, entry) = self.sample_entry(id)?;
+        let [
+            _,
+            offset,
+            _,
+            rate_key,
+            format_count,
+            loop_start,
+            loop_length,
+            header,
+        ] = read::words(entry, 0)?;
+        ensure!(format_count >> 24 == 0, "sample {id}: unsupported encoding");
+        let count = format_count & 0x00ff_ffff;
+        let metadata = read::slice(directory, header as usize, 40)?;
+        let pairs = metadata[8..].as_chunks::<4>().0;
+        let coefficients = std::array::from_fn(|i| {
+            let [a, b, c, d] = pairs[i];
+            [i16::from_be_bytes([a, b]), i16::from_be_bytes([c, d])]
+        });
+        let payload = read::slice(payload, offset as usize, dsp::encoded_size(count))?;
+        ensure!(
+            u64::from(loop_start) + u64::from(loop_length) <= u64::from(count),
+            "sample loop exceeds payload"
+        );
+        let decode = |range, predictor_scale, history| {
+            let state = dsp::State {
+                predictor_scale,
+                history,
+            };
+            dsp::decode_range(payload, range, coefficients, state)
+        };
+        Ok(Sample {
+            key: (rate_key >> 24) as u8,
+            rate: rate_key as u16,
+            loop_start,
+            loop_length,
+            pcm: decode(0..count, metadata[2], [0; 2])?,
+            loop_pcm: if loop_length == 0 {
+                Vec::new()
+            } else {
+                let history = [
+                    read::u16(metadata, 6)? as i16,
+                    read::u16(metadata, 4)? as i16,
+                ];
+                decode(loop_start..loop_start + loop_length, metadata[3], history)?
+            },
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cook::parameters::test_sustains as sustains;
+
+    use crate::{
+        cook::tests::{big_endian, compile, sound_notes, sources},
+        data::{Command, Note},
+    };
+    use serde_json::json;
+
+    /// Macro 88 and table 88 occupy distinct namespaces. Point both unused
+    /// lists at the last sentinel and keep the sample directory outside the pool.
+    fn fixture(table: &[u32], following: &[u32], padding: u32) -> Vec<u8> {
+        let row = 8 + 4 * table.len() as u32;
+        let end = 32 + row + 4 * following.len() as u32;
+        let directory = 68 + end + padding;
+        let mut bytes = big_endian([
+            4,
+            36,
+            32,
+            68,
+            end + padding,
+            directory,
+            4,
+            directory + 4,
+            20,
+        ]);
+        bytes.extend(u32::MAX.to_be_bytes());
+        bytes.resize(68, 0);
+        // Pool headers, one macro, then the table under the same numeric ID.
+        bytes.extend(big_endian([16, 32, end - 4, end - 4]));
+        bytes.extend(big_endian([12, 88 << 16, 0x1234, u32::MAX]));
+        bytes.extend(big_endian([row, 88 << 16]));
+        bytes.extend(big_endian(table.iter().chain(following).copied()));
+        bytes.extend((0..padding).map(|i| i as u8));
+        bytes.extend(u32::MAX.to_be_bytes());
+        bytes.extend([0; 20]);
+        bytes
+    }
+
+    resonance_content::scenarios! {
+        setup { let mut bytes = fixture(&[], &[u32::MAX; 2], 0); }
+
+        preserves_pool_namespaces_and_rejects_bad_ranges {
+            let bank = Bank::parse(&bytes)?;
+            resonance_content::observe!(
+                bank.object(ObjectKind::Macro, 88)? => 0x1234u32.to_be_bytes(),
+                bank.object(ObjectKind::Table, 88)?.is_empty(),
+                bank.pitch_envelope(88).is_err(),
+                Bank::parse(&bytes[..139]).is_err(),
+            );
+            bytes[12..16].copy_from_slice(&36u32.to_be_bytes());
+        } => [Bank::parse(&bytes).is_err()];
+
+        zero_heads_do_not_alias_the_directory_and_macro_records {
+            bytes[72..84].fill(0);
+            let bank = Bank::parse(&bytes)?;
+            for kind in [ObjectKind::Table, ObjectKind::Keymap, ObjectKind::Layer] {
+                resonance_content::observe!(bank.object_ids(kind).count() => 0,
+                    bank.object(kind, 0).is_err(), bank.object(kind, 88).is_err());
+            }
+        } => [bank.object_ids(ObjectKind::Macro).collect::<Vec<_>>() => [88],
+              bank.volume_curve(88).is_err()];
+    }
+
+    #[test]
+    fn pitch_envelope_resolves_its_full_read_without_crossing_the_pool() -> Result<()> {
+        // A short table followed by another record. The pitch consumer reads
+        // twenty bytes, whereas ordinary table lookup keeps the declared size.
+        let bytes = fixture(
+            &[0xa703d308, 0x0000c800],
+            &[12, 89 << 16, 0x01020304, u32::MAX],
+            0,
+        );
+        let bank = Bank::parse(&bytes)?;
+        assert_eq!(bank.object(ObjectKind::Table, 88)?.len(), 8);
+        let data = bank.pitch_envelope(88)?;
+        assert_eq!(data, &bytes[108..128]);
+        let envelope = crate::cook::parameters::timing(data)?;
+        assert_eq!(envelope.release_ms, 3072);
+        assert_eq!(envelope.attack_velocity_scale, 89 << 8);
+        assert!(bank.pitch_envelope(89).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn volume_curve_reads_following_records_but_never_leaves_its_pool() -> Result<()> {
+        let mut bytes = fixture(&[0xb80b8813, 0x9909f401], &[u32::MAX], 132);
+        let bank = Bank::parse(&bytes)?;
+        assert_eq!(bank.object(ObjectKind::Table, 88)?.len(), 8);
+        assert_eq!(bank.volume_curve(88)?, &bytes[108..236]);
+        let mut inherited = Bank::default();
+        inherited.inherit_tables(&bank);
+        assert_eq!(inherited.volume_curve(88)?, &bytes[108..236]);
+        // Rows match, but the data consumed beyond the declared row differs.
+        let mut other = bytes.clone();
+        other[130] ^= 1;
+        let mut recovered = Bank::default();
+        recovered.inherit_unique_objects(&[bank, Bank::parse(&other)?]);
+        assert!(recovered.volume_curve(88).is_err());
+        assert!(recovered.object(ObjectKind::Macro, 88).is_ok());
+        bytes[16..20].copy_from_slice(&64u32.to_be_bytes());
+        assert!(Bank::parse(&bytes)?.volume_curve(88).is_err());
+        Ok(())
+    }
+
+    /// Compile each probe as a complete program and compare it with the
+    /// editable command, including defaults omitted by the author.
+    #[track_caller]
+    fn expect(a: u32, b: u32, document: serde_json::Value) {
+        let expected: Command = serde_json::from_value(document).unwrap();
+        assert_eq!(first(a, b).unwrap(), expected, "{a:08x} {b:08x}");
+    }
+
+    #[test]
+    fn variable_selectors_preserve_mixer_targets() {
+        for (opcode, target) in [
+            (0x46, "post_auxiliary_a"),
+            (0x47, "surround_pan"),
+            (0x4a, "pre_auxiliary_a"),
+            (0x4b, "pre_auxiliary_b"),
+            (0x4c, "post_auxiliary_b"),
+        ] {
+            let expected = json!({
+                "operation":"select_control", "target":target, "source":{"constant":0}, "scale":0
+            });
+            expect(0x1e00 | opcode, 0x100, expected);
+        }
+    }
+
+    impl<'a> Bank<'a> {
+        fn insert(&mut self, kind: ObjectKind, id: u16, bytes: &'a [u8]) {
+            self.objects[kind as usize].insert(
+                id,
+                Object {
+                    pool: bytes,
+                    size: bytes.len(),
+                },
+            );
+        }
+
+        fn voices(&self, object: u16, priority: u8, velocity: u8) -> Result<Vec<Note>> {
+            let page = Page {
+                object,
+                priority,
+                max_voices: 8,
+            };
+            crate::cook::instrument::resolve(self, page, 60, velocity, 64)
+        }
+    }
+
+    fn first(a: u32, b: u32) -> Result<Command> {
+        Ok(compile(436, &[(a, b), (0, 0)])?.programs[&436][0].clone())
+    }
+
+    #[test]
+    fn beat_wait_and_second_sweep_preserve_operands_and_reject_unimplemented_modes() {
+        for (ticks, encoded) in [(Some(384), 0x01800000), (None, 0xffff0000)] {
+            let mut beat = json!({"operation":"beat_wait","key_off":true,"sample_end":true});
+            if let Some(ticks) = ticks {
+                beat["ticks"] = ticks.into();
+            }
+            expect(0x01000104, encoded, beat);
+        }
+        let wait = json!({"operation":"wait","milliseconds":384,"from_start":true});
+        expect(4, 0x01800101, wait);
+        let sweep = json!({
+            "operation":"pitch_sweep","slot":"second","step_hz":-1000,"period":2,"wait_ms":10
+        });
+        expect(0xfc18021e, 0x000a0100, sweep);
+        for upper in [0, 2000, 65535] {
+            let wait = json!({"operation":"random_wait","upper_ms":upper,"key_off":true});
+            expect(0x00010107, upper << 16, wait);
+        }
+        // Resident cue288 disables vibrato with an ignored negative depth byte.
+        for b in [0, 0x100] {
+            let off = json!({"operation":"vibrato","period_ms":0,"depth_8":0});
+            expect(0x0000fe1c, b, off);
+        }
+        for (a, b) in [
+            (0x00010004, 0x01800000),
+            (0x00010007, 0x01800001),
+            (4, 0x01800001),
+            (0x1e, 0x000a0000),
+            (0x0000011c, 0x00640000),
+        ] {
+            assert!(first(a, b).is_err(), "unsupported macro {a:08x} {b:08x}");
+        }
+    }
+
+    #[test]
+    fn resident_samples_keep_their_own_payload_and_local_ids_take_priority() -> Result<()> {
+        fn directory(records: &[(u16, u32)]) -> Vec<u8> {
+            let metadata = records.len() as u32 * 32 + 4;
+            let rate_key = (60 << 24) | 32000;
+            let mut bytes = big_endian(records.iter().flat_map(|&(id, offset)| {
+                [u32::from(id) << 16, offset, 0, rate_key, 14, 0, 0, metadata]
+            }));
+            bytes.extend(u32::MAX.to_be_bytes());
+            bytes.extend([0; 40]);
+            bytes
+        }
+        let local_directory = directory(&[(7, 0)]);
+        let resident_directory = directory(&[(7, 0), (9, 8)]);
+        let local_payload = [0, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11];
+        let resident_payload = [
+            0, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff,
+        ];
+        let make = |directory, payload| Bank {
+            sample_banks: vec![[directory, payload]],
+            ..Default::default()
+        };
+        let mut local = make(&local_directory, &local_payload);
+        let resident = make(&resident_directory, &resident_payload);
+        assert!(local.sample(9).is_err());
+        local.inherit_samples(&resident);
+        assert_eq!(local.sample(7)?.pcm, vec![1; 14]);
+        let inherited = local.sample(9)?;
+        assert_eq!((inherited.key, inherited.rate), (60, 32000));
+        assert_eq!(inherited.pcm, vec![-1; 14]);
+        assert!(local.sample(10).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires locally extracted GQSEAF sound banks; no audio device"]
+    fn event_cue_425_uses_the_resident_common_sample() -> Result<()> {
+        let root = sources();
+        let common_bytes = std::fs::read(root.join("se.snd"))?;
+        let instrument_bytes = std::fs::read(root.join("inst.snd"))?;
+        let event_bytes = std::fs::read(root.join("se_ev00.snd"))?;
+        let common = Bank::parse(&common_bytes)?;
+        let instruments = Bank::parse(&instrument_bytes)?;
+        let mut event = Bank::parse(&event_bytes)?;
+        event.inherit_tables(&common);
+        event.inherit_tables(&instruments);
+        event.inherit_samples(&instruments);
+        let layers = sound_notes(&event, 425, Some((64, 255)))?;
+        let roots = || layers.iter().map(|layer| layer.macro_id);
+        let compile = |bank: &Bank<'_>| crate::cook::compile::programs(bank, roots(), &sustains());
+        crate::fixtures::expect_error(compile(&event), "sample 135 is missing");
+        event.inherit_samples(&common);
+        let resources = compile(&event)?;
+        let actual = &resources.samples[&135];
+        let expected = common.sample(135)?;
+        assert_eq!(event.sample_format(135)?, 0);
+        for mode in [0, 1, 2, 255] {
+            let op = mode << 24 | 135 << 8 | 0x10;
+            let actual = crate::cook::decode::command(&event, op, u32::MAX, &sustains())?;
+            assert_eq!(actual, Command::StartSample { sample: 135 });
+        }
+        assert_eq!(**actual, expected);
+        assert!(actual.pcm.iter().any(|&sample| sample != 0));
+        Ok(())
+    }
+
+    #[test]
+    fn music_pages_and_sixteen_channel_setup_are_bounded() -> Result<()> {
+        let mut project = big_endian([u32::MAX, 0, 0, 0, 0, 0, 0, 40, 52, 64]);
+        for page in [[0, 7, 10, 8, 31, 0], [0, 8, 20, 4, 0, 0]] {
+            project.extend(page);
+            project.extend([255, 255, 0, 0, 255, 0]);
+        }
+        project.extend([0, 1, 0, 0]);
+        project.extend([31, 127, 64, 25, 0].repeat(16));
+        project.extend([0, 0, 0, 0]);
+        project.extend([12, 0, 64, 0, 0].repeat(16));
+        project.extend(u16::MAX.to_be_bytes());
+        let bank = Bank::from_sections([&project, &[], &[], &[]])?;
+        let group = bank.music_group(0)?;
+        assert_eq!(group.page(0, 31).unwrap().object, 7);
+        assert_eq!(group.page(9, 0).unwrap().object, 8);
+        assert!(group.page(0, 0).is_none());
+        assert!(
+            group
+                .channels(1)?
+                .iter()
+                .all(|c| (c.program, c.volume, c.pan, c.reverb, c.chorus) == (31, 127, 64, 25, 0))
+        );
+        assert_eq!(group.channels(0)?[15].program, 12);
+        assert!(group.channels(2).is_err());
+        assert!(bank.music_group(1).is_err());
+        drop(bank);
+        project[69] = 128;
+        let bank = Bank::from_sections([&project, &[], &[], &[]])?;
+        assert!(bank.music_group(0).is_err());
+        project[69] = 127;
+        project[65] = 0;
+        let bank = Bank::from_sections([&project, &[], &[], &[]])?;
+        crate::fixtures::expect_error(bank.music_group(0), "duplicate music setup 0");
+        Ok(())
+    }
+
+    #[test]
+    fn layered_instruments_transform_controls_and_reject_cycles() -> Result<()> {
+        let mut layers = vec![0, 0, 0, 2];
+        layers.extend([0, 1, 0, 127, 192, 64, 0, 10, 127, 0, 0, 0]);
+        layers.extend([0, 2, 0, 127, 127, 127, 255, 236, 0, 0, 0, 0]);
+        let first_keymap = [0x40, 1, 2, 64, 0, 5, 0, 0].repeat(128);
+        let second_keymap = [0, 1, 253, 64, 255, 246, 0, 0].repeat(128);
+        let cyclic_keymap = [0x40, 0, 0, 64, 0, 0, 0, 0].repeat(128);
+        let mut bank = Bank::default();
+        bank.insert(ObjectKind::Macro, 1, &[0; 8]);
+        bank.insert(ObjectKind::Macro, 2, &[0; 8]);
+        bank.insert(ObjectKind::Layer, 0x8000, &layers);
+        let voices = bank.voices(0x8000, 100, 100)?;
+        let layers = voices
+            .iter()
+            .map(|v| (v.macro_id, v.key, v.velocity, v.pan, v.priority));
+        assert_eq!(
+            layers.collect::<Vec<_>>(),
+            [(1, 0, 50, 127, 110), (2, 127, 100, 0, 90)]
+        );
+        bank.insert(ObjectKind::Keymap, 0x4000, &first_keymap);
+        bank.insert(ObjectKind::Keymap, 0x4001, &second_keymap);
+        let voices = bank.voices(0x4000, 100, 100)?;
+        let keys = voices.iter().map(|v| (v.macro_id, v.key, v.priority));
+        assert_eq!(keys.collect::<Vec<_>>(), [(1, 59, 95)]);
+        bank.insert(ObjectKind::Keymap, 0x4001, &cyclic_keymap);
+        assert!(bank.voices(0x4000, 100, 100).is_err());
+        let cycle = [0, 0, 0, 1, 128, 1, 0, 127, 0, 127, 0, 0, 64, 0, 0, 0];
+        bank.insert(ObjectKind::Layer, 0x8001, &cycle);
+        assert!(bank.voices(0x8001, 100, 100).is_err());
+        Ok(())
+    }
+
+    resonance_content::scenarios! {
+        layered_instruments_saturate_priority_monotonically(
+            bank = Bank::default();
+            (delta, expected) in [(i16::MIN, 0), (-201, 0), (-200, 0), (-1, 199), (0, 200),
+                                  (1, 201), (55, 255), (56, 255), (i16::MAX, 255)]
+        ) {
+            {
+                let mut keymap = [0, 1, 0, 64, 0, 0, 0, 0].repeat(128);
+                keymap[60 * 8 + 4..60 * 8 + 6].copy_from_slice(&delta.to_be_bytes());
+                let mut layer = [0, 0, 0, 1, 0, 1, 0, 127, 0, 127, 0, 0, 64, 0, 0, 0];
+                layer[10..12].copy_from_slice(&delta.to_be_bytes());
+                bank.insert(ObjectKind::Macro, 1, &[0; 8]);
+                bank.insert(ObjectKind::Keymap, 0x4000, &keymap);
+                bank.insert(ObjectKind::Layer, 0x8000, &layer);
+            } => [
+                bank.voices(0x4000, 200, 100)?[0].priority => expected,
+                bank.voices(0x8000, 200, 100)?[0].priority => expected,
+            ];
+        }
+    }
+
+    #[test]
+    fn layered_instruments_saturate_velocity_without_wrapping() {
+        let layer = [0, 0, 0, 1, 0, 1, 0, 127, 0, 255, 0, 0, 64, 0, 0, 0];
+        let nested = [0, 0, 0, 1, 128, 0, 0, 127, 0, 255, 0, 0, 64, 0, 0, 0];
+        let mut bank = Bank::default();
+        bank.insert(ObjectKind::Macro, 1, &[0; 8]);
+        bank.insert(ObjectKind::Layer, 0x8000, &layer);
+        bank.insert(ObjectKind::Layer, 0x8001, &nested);
+        for (object, expected) in [
+            (0x8000, [0, 2, 64, 127, 127, 127]),
+            (0x8001, [0, 4, 127, 127, 127, 127]),
+        ] {
+            let velocities = [0, 1, 32, 64, 100, 127].map(|velocity| {
+                let voices = bank.voices(object, 100, velocity).unwrap();
+                assert_eq!(voices.len(), 1);
+                voices[0].velocity
+            });
+            assert_eq!(velocities, expected);
+        }
+    }
+}

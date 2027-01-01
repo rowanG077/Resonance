@@ -1,6 +1,5 @@
 use super::*;
 use resonance_content::battle_effect::ParticleBirth;
-use std::collections::BTreeSet;
 
 /// Observed random inputs and allocation identity for one authored emission.
 #[derive(Clone)]
@@ -30,11 +29,11 @@ impl Births {
         particle: u8,
         birth: &ParticleBirth,
     ) -> Result<Option<FixtureEffectBirth>> {
-        let owner = active.actor;
-        let appearance = active.appearance;
+        let owner = active.request.owner;
+        let appearance = active.request.appearance;
         let spawn = active.spawned.len();
         let first_draw = active.samples.len();
-        let heading = active.heading;
+        let heading = active.request.heading;
         if !self.scopes.contains(&(owner, appearance, particle)) {
             return Ok(None);
         }
@@ -52,10 +51,8 @@ impl Births {
             })
             .context("extra recorded effect birth")?;
         let input = self.pending.swap_remove(index);
-        ensure!(
-            input.first_draw == first_draw && &input.birth == birth,
-            "recorded effect birth identity or authored distribution differs"
-        );
+        (input.first_draw == first_draw && &input.birth == birth)
+            .require("recorded effect birth identity or authored distribution differs")?;
         Ok(Some(input))
     }
 }
@@ -65,18 +62,13 @@ impl Effects {
         &mut self,
         scopes: &[(ActorId, EffectAppearance, u8)],
     ) -> Result<()> {
-        ensure!(
-            self.recorded_births.scopes.is_empty(),
-            "effect inputs already installed"
-        );
+        self.recorded_births
+            .scopes
+            .is_empty()
+            .require("effect inputs already installed")?;
         for &(owner, appearance, particle) in scopes {
-            ensure!(
-                self.banks
-                    .get(&appearance.resource)
-                    .and_then(|bank| bank.member(appearance.member))
-                    .is_some(),
-                "recorded effect program is not prepared"
-            );
+            self.program(appearance)
+                .context("recorded effect program is not prepared")?;
             self.recorded_births
                 .scopes
                 .insert((owner, appearance, particle));
@@ -87,27 +79,24 @@ impl Effects {
     pub fn fixture_birth_inputs(&mut self, inputs: Vec<FixtureEffectBirth>) -> Result<()> {
         self.finish_fixture_birth_inputs()?;
         for input in &inputs {
-            ensure!(
-                input.model_ordinal.is_none_or(|ordinal| ordinal > 0)
-                    && input.heading.is_none_or(f32::is_finite)
-                    && input.samples.len() == input.birth.random_draws as usize
-                    && input
-                        .samples
-                        .iter()
-                        .all(|value| value.is_finite() && (0. ..1.).contains(value)),
-                "invalid recorded effect samples"
-            );
+            (input.model_ordinal.is_none_or(|ordinal| ordinal > 0)
+                && input.heading.is_none_or(f32::is_finite)
+                && input.samples.len() == input.birth.random_draws as usize
+                && input
+                    .samples
+                    .iter()
+                    .all(|value| value.is_finite() && (0. ..1.).contains(value)))
+            .require("invalid recorded effect samples")?;
         }
         self.recorded_births.pending = inputs;
         Ok(())
     }
 
     pub fn finish_fixture_birth_inputs(&self) -> Result<()> {
-        ensure!(
-            self.recorded_births.pending.is_empty(),
-            "unconsumed recorded effect births"
-        );
-        Ok(())
+        self.recorded_births
+            .pending
+            .is_empty()
+            .require("unconsumed recorded effect births")
     }
 
     pub fn fixture_model_ordinal(&self, particle: ParticleId) -> Option<usize> {

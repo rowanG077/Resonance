@@ -1,23 +1,17 @@
 //! Prepared presentation tracks use the world scene's 60 Hz clock.
+use crate::prelude::*;
 use crate::{ScenePart, TextureAnimation};
-use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(sparse(initial_audio, audio, end_audio), omit_none)]
 #[serde(deny_unknown_fields, bound(deserialize = "A: Deserialize<'de>"))]
 #[derive(symphonia_script::TryMap)]
 pub struct CinematicPresentation<A = crate::sound::Key> {
     /// Override the selected sky's horizon color for this scene.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fog_color: Option<[u8; 3]>,
     pub fade: CinematicFade,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub initial_audio: Vec<CinematicAudio<A>>,
     /// Stable source order is retained for simultaneous events, including duplicates.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio: Vec<CinematicAudioEvent<A>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub end_audio: Vec<CinematicAudio<A>>,
     #[serde(default, skip_serializing_if = "no_actor_overrides")]
     pub actors: BTreeMap<u8, CinematicActor>,
@@ -26,20 +20,15 @@ pub struct CinematicPresentation<A = crate::sound::Key> {
 fn no_actor_overrides(actors: &BTreeMap<u8, CinematicActor>) -> bool {
     actors.values().all(CinematicActor::is_empty)
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse(white, flashes), omit_none, strict)]
 pub struct CinematicFade {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub white: bool,
     pub end_rate: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intro_rate: Option<u8>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flashes: Vec<CinematicFlash>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct CinematicFlash {
     pub start: u32,
     pub white: bool,
@@ -74,38 +63,30 @@ impl CinematicFade {
     }
 
     fn validate(&self) -> Result<()> {
-        ensure!(
-            self.end_rate != 0 && self.intro_rate != Some(0),
-            "zero cinematic fade rate"
-        );
+        (self.end_rate != 0 && self.intro_rate != Some(0)).require("zero cinematic fade rate")?;
         let mut end = 0;
         for flash in &self.flashes {
-            ensure!(
-                flash.start >= end
-                    && flash.start <= 36000
-                    && !flash.alpha.is_empty()
-                    && flash.alpha.len() <= 36000,
-                "invalid or overlapping cinematic flash"
-            );
+            (flash.start >= end
+                && flash.start <= 36000
+                && !flash.alpha.is_empty()
+                && flash.alpha.len() <= 36000)
+                .require("invalid or overlapping cinematic flash")?;
             end = flash.start + flash.alpha.len() as u32;
-            ensure!(end <= 36000, "cinematic flash exceeds track bounds");
+            (end <= 36000).require("cinematic flash exceeds track bounds")?;
         }
         Ok(())
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse(before_dialogue), strict)]
 #[derive(symphonia_script::TryMap)]
 pub struct CinematicAudioEvent<A = crate::sound::Key> {
     pub tick: u32,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub before_dialogue: bool,
     pub action: CinematicAudio<A>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict)]
 #[derive(symphonia_script::TryMap)]
 pub enum CinematicAudio<A = crate::sound::Key> {
     Sound {
@@ -141,39 +122,30 @@ impl<A> CinematicAudio<A> {
                 repeat,
                 ..
             } => {
-                ensure!(
-                    *pan <= 127
-                        && *volume <= 127
-                        && slot.is_none_or(|s| s <= 15)
-                        && (!*repeat || slot.is_some()),
-                    "invalid cinematic sound"
-                );
+                (*pan <= 127
+                    && *volume <= 127
+                    && slot.is_none_or(|s| s <= 15)
+                    && (!*repeat || slot.is_some()))
+                .require("invalid cinematic sound")?;
             }
-            Self::Volume { slot, volume } => ensure!(
-                *slot <= 15 && *volume <= 127,
-                "invalid cinematic sound volume"
-            ),
-            Self::Stop { slot } => ensure!(*slot <= 15, "invalid cinematic sound stop"),
+            Self::Volume { slot, volume } => {
+                (*slot <= 15 && *volume <= 127).require("invalid cinematic sound volume")?
+            }
+            Self::Stop { slot } => (*slot <= 15).require("invalid cinematic sound stop")?,
         }
         Ok(())
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(sparse, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct CinematicActor {
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub background: bool,
     /// None preserves the model's own material setting.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub depth_write: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub depth_test: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub blend: Option<CinematicBlend>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub opacity: Option<CinematicOpacity>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub uv: Vec<CinematicUv>,
 }
 
@@ -188,16 +160,14 @@ impl CinematicActor {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy)]
 pub enum CinematicClock {
     Scene,
     /// Original scrolling controllers sample VI's continuous retrace counter.
     Presentation,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct CinematicUv {
     pub clock: CinematicClock,
     #[serde(flatten)]
@@ -214,15 +184,13 @@ impl CinematicUv {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy)]
 pub enum CinematicBlend {
     Alpha,
     Additive,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy)]
 pub struct CinematicOpacity {
     pub begin: u32,
     pub end: u32,
@@ -263,25 +231,19 @@ impl<A> CinematicPresentation<A> {
 
     pub fn validate_tracks(&self) -> Result<()> {
         self.fade.validate()?;
-        ensure!(
-            self.audio.len() <= 4096
-                && self.initial_audio.len() <= 32
-                && self.end_audio.len() <= 32,
-            "too many cinematic audio events"
-        );
-        ensure!(
-            self.audio
-                .windows(2)
-                .all(|events| (events[0].tick, !events[0].before_dialogue)
-                    <= (events[1].tick, !events[1].before_dialogue)),
-            "unordered cinematic audio events"
-        );
-        ensure!(
-            self.audio
-                .iter()
-                .all(|event| (1..=36000).contains(&event.tick)),
-            "invalid cinematic audio tick"
-        );
+        (self.audio.len() <= 4096 && self.initial_audio.len() <= 32 && self.end_audio.len() <= 32)
+            .require("too many cinematic audio events")?;
+        self.audio
+            .windows(2)
+            .all(|events| {
+                (events[0].tick, !events[0].before_dialogue)
+                    <= (events[1].tick, !events[1].before_dialogue)
+            })
+            .require("unordered cinematic audio events")?;
+        self.audio
+            .iter()
+            .all(|event| (1..=36000).contains(&event.tick))
+            .require("invalid cinematic audio tick")?;
         for action in self.actions() {
             action.validate()?;
         }
@@ -290,29 +252,25 @@ impl<A> CinematicPresentation<A> {
 
     pub fn validate(&self, actors: &BTreeMap<u8, Vec<ScenePart>>) -> Result<()> {
         self.validate_tracks()?;
-        ensure!(
-            self.actors.keys().all(|id| actors.contains_key(id)),
-            "cinematic settings refer to an absent actor"
-        );
+        self.actors
+            .keys()
+            .all(|id| actors.contains_key(id))
+            .require("cinematic settings refer to an absent actor")?;
         for (&id, track) in &self.actors {
             if let Some(opacity) = track.opacity {
-                ensure!(
-                    opacity.begin < opacity.end && opacity.end <= 36000,
-                    "invalid cinematic opacity window"
-                );
+                (opacity.begin < opacity.end && opacity.end <= 36000)
+                    .require("invalid cinematic opacity window")?;
             }
             let mut textures = BTreeSet::new();
             for uv in &track.uv {
                 let uv = &uv.animation;
                 uv.validate()?;
-                ensure!(
-                    uv.delay_ticks <= 36000
-                        && textures.insert(uv.texture)
-                        && actors[&id]
-                            .iter()
-                            .any(|part| uv.texture < part.textures.len()),
-                    "invalid or duplicate cinematic UV binding"
-                );
+                (uv.delay_ticks <= 36000
+                    && textures.insert(uv.texture)
+                    && actors[&id]
+                        .iter()
+                        .any(|part| uv.texture < part.textures.len()))
+                .require("invalid or duplicate cinematic UV binding")?;
             }
         }
         Ok(())
@@ -327,13 +285,12 @@ mod tests {
     fn uv_clock_selection_preserves_continuous_phase_across_scene_entries() {
         let mut uv = CinematicUv {
             clock: CinematicClock::Presentation,
-            animation: TextureAnimation {
-                interpolation: crate::TextureInterpolation::Step,
-                texture: 0,
-                delay_ticks: 0,
-                loop_start: 0,
-                offsets: vec![[0., 0.], [0.25, 0.], [0.5, 0.], [0.75, 0.]],
-            },
+            animation: crate::check::stepped(
+                0,
+                0,
+                crate::TextureSequence::sampled([0., 0.25, 0.5, 0.75].map(|x| [x, 0.]).into())
+                    .unwrap(),
+            ),
         };
         assert_eq!(uv.offset(0, 7), [0.75, 0.]);
         assert_eq!(uv.offset(120, 7), [0.75, 0.]);
@@ -341,8 +298,7 @@ mod tests {
         uv.clock = CinematicClock::Scene;
         assert_eq!(uv.offset(1, 8), [0.25, 0.]);
         uv.animation.delay_ticks = 1;
-        assert_eq!(uv.offset(1, 8), [0., 0.]);
-        assert_eq!(uv.offset(2, 8), [0.25, 0.]);
+        crate::observe!(uv.offset(1, 8) => [0., 0.], uv.offset(2, 8) => [0.25, 0.]);
     }
 
     #[test]
@@ -367,30 +323,29 @@ mod tests {
             }],
         };
         fade.validate()?;
-        assert_eq!(
-            [298, 299, 300, 301, 302, 303].map(|tick| fade.sample(tick, 420)),
-            [
-                (0, false),
-                (127, true),
-                (255, true),
-                (255, true),
-                (127, true),
-                (0, false)
-            ]
-        );
-        assert_eq!(fade.sample(420, 420), (0, false));
-        assert_eq!(fade.sample(421, 420), (8, false));
-        assert_eq!(fade.sample(451, 420), (248, false));
-        assert_eq!(fade.sample(452, 420), (255, false));
+        // A four-frame white flash and the final black fade use the same timeline.
+        for (tick, alpha, white) in [
+            (298, 0, false),
+            (299, 127, true),
+            (300, 255, true),
+            (301, 255, true),
+            (302, 127, true),
+            (303, 0, false),
+            (420, 0, false),
+            (421, 8, false),
+            (451, 248, false),
+            (452, 255, false),
+        ] {
+            assert_eq!(fade.sample(tick, 420), (alpha, white), "tick {tick}");
+        }
         assert_eq!(fade.end_ticks(), 32);
         fade.white = true;
         fade.intro_rate = Some(4);
         fade.end_rate = 4;
-        assert_eq!(
-            [0, 1, 63, 64].map(|tick| fade.sample(tick, 1660)),
-            [(255, true), (251, true), (3, true), (0, true)]
+        crate::observe!("cinematic fade";
+            [0, 1, 63, 64].map(|tick| fade.sample(tick, 1660)) => [(255, true), (251, true), (3, true), (0, true)];
+            fade.end_ticks() => 64;
         );
-        assert_eq!(fade.end_ticks(), 64);
         fade.flashes.push(CinematicFlash {
             start: 302,
             white: false,
@@ -405,16 +360,17 @@ mod tests {
 
     #[test]
     fn audio_validation_retains_duplicates_but_rejects_ambiguous_order_and_slots() -> Result<()> {
+        let sound = |sound, repeat| CinematicAudio::Sound {
+            sound,
+            pan: 64,
+            volume: 127,
+            slot: None,
+            repeat,
+        };
         let event: CinematicAudioEvent<u16> = CinematicAudioEvent {
             tick: 50,
             before_dialogue: false,
-            action: CinematicAudio::Sound {
-                sound: 282,
-                pan: 64,
-                volume: 127,
-                slot: None,
-                repeat: false,
-            },
+            action: sound(282, false),
         };
         let mut presentation = CinematicPresentation {
             fog_color: None,
@@ -430,30 +386,24 @@ mod tests {
             actors: Default::default(),
         };
         presentation.validate(&BTreeMap::new())?;
-        assert_eq!(
-            presentation
-                .actions()
-                .filter_map(CinematicAudio::sound)
-                .copied()
-                .collect::<Vec<_>>(),
-            [282, 282]
-        );
-        presentation.audio[1].before_dialogue = true;
-        assert!(presentation.validate(&BTreeMap::new()).is_err());
-        presentation.audio[1].before_dialogue = false;
-        presentation.audio[1].tick = 49;
-        assert!(presentation.validate(&BTreeMap::new()).is_err());
+        let sounds = presentation
+            .actions()
+            .filter_map(CinematicAudio::sound)
+            .copied();
+        assert_eq!(sounds.collect::<Vec<_>>(), [282, 282]);
+        for (tick, before) in [(50, true), (49, false)] {
+            presentation.audio[1].before_dialogue = before;
+            presentation.audio[1].tick = tick;
+            assert!(
+                presentation.validate(&BTreeMap::new()).is_err(),
+                "tick {tick}, before {before}"
+            );
+        }
         presentation.audio[1].tick = 50;
-        presentation.initial_audio.push(CinematicAudio::Sound {
-            sound: 1,
-            pan: 64,
-            volume: 127,
-            slot: None,
-            repeat: true,
-        });
-        assert!(presentation.validate(&BTreeMap::new()).is_err());
-        presentation.initial_audio = vec![CinematicAudio::Stop { slot: 16 }];
-        assert!(presentation.validate(&BTreeMap::new()).is_err());
+        for action in [sound(1, true), CinematicAudio::Stop { slot: 16 }] {
+            presentation.initial_audio = vec![action];
+            assert!(presentation.validate(&BTreeMap::new()).is_err());
+        }
         Ok(())
     }
 }

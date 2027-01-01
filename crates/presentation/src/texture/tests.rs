@@ -1,6 +1,6 @@
 use super::*;
 use bevy::render::render_resource::TextureFormat;
-use resonance_asset_writer::{gpu, ktx2, texture};
+use resonance_formats::{gpu, ktx2, texture};
 
 #[test]
 fn bc7_upload_keeps_the_declared_transfer_and_mip_sizes() -> Result<()> {

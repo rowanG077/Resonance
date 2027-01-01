@@ -1,5 +1,6 @@
 //! Fixed battle bindings and real renderer pipeline preparation at boot.
 use super::*;
+use resonance_content::Required;
 use std::{collections::VecDeque, time::Instant};
 
 use crate::gpu_prepare::Shared;
@@ -42,41 +43,31 @@ impl Warm {
             .get_handle::<Image>(resonance_content::model_preview::document::TOON_RAMP)
             .context("common toon image missing")?;
         // Finish fallible discovery before allocating preparation entities.
+        let loader = Loader::new(world.resource(), world.resource(), common.files.clone());
         let effects = common
             .render_effects()
             .into_iter()
             // Missing optional pages were already diagnosed by CPU capture.
             // Do not request uncaptured files just to populate a warm cache.
             .filter(|bank| {
-                bank.textures
-                    .values()
-                    .flatten()
-                    .flat_map(|texture| &texture.images)
-                    .all(|image| common.files.contains_key(&image.path))
+                bank.members.is_empty()
+                    || bank
+                        .source
+                        .textures()
+                        .values()
+                        .flatten()
+                        .flat_map(|texture| &texture.images)
+                        .all(|image| common.files.contains_key(&image.path))
             })
-            .map(|bank| {
-                effects::Effects::load(
-                    vec![bank],
-                    None,
-                    world.resource::<AssetServer>(),
-                    Some(&common),
-                    Diagnostics::default(),
-                )
-            })
+            .map(|bank| effects::Effects::load(vec![bank], None, &loader, Diagnostics::default()))
             .collect::<Result<_>>()?;
         let styles = common
             .effect_banks()
             .flat_map(|bank| &bank.actors)
             .filter_map(|declaration| declaration.model_visual().ok())
-            .filter(|visual| usize::from(visual.blend) < Blend::ALL.len())
-            .flat_map(|visual| {
-                [
-                    ModelStyle::new(visual, false),
-                    ModelStyle::new(visual, true),
-                ]
-            })
+            .flat_map(ModelStyle::variants)
             .collect();
-        let mut warm = Self {
+        let warm = Self {
             next: 0,
             effects,
             styles,
@@ -84,56 +75,15 @@ impl Warm {
             shared,
             since: Instant::now(),
         };
-        let mesh = world.resource::<crate::materials::GeometryMesh>().0.clone();
         for recipe in effects::startup_surfaces(common.effect_banks().map(Arc::as_ref), &toon) {
-            warm.draw(world, &mesh, recipe, false, true);
+            warm.shared.0.lock().unwrap().battle(None, &recipe);
         }
         // Sprite particles, weapon ribbons and ropes share the streamed layout.
-        for (blend, depth_write) in [
-            (Blend::Alpha, false),
-            (Blend::Additive, false),
-            (Blend::Alpha, true),
-        ] {
-            warm.draw(
-                world,
-                &mesh,
-                TitleSurface {
-                    blend: Some(blend),
-                    depth_write,
-                    depth_equal: true,
-                    cull: resonance_content::CullFace::None,
-                    ..default()
-                },
-                false,
-                true,
-            );
+        for (additive, depth) in [(false, false), (true, false), (false, true)] {
+            let recipe = trails::trail_surface(additive, depth, None);
+            warm.shared.0.lock().unwrap().battle(None, &recipe);
         }
         Ok(Some(warm))
-    }
-
-    fn draw(
-        &mut self,
-        world: &mut World,
-        mesh: &Handle<Mesh>,
-        recipe: TitleSurface,
-        resident: bool,
-        streamed: bool,
-    ) {
-        if resident {
-            world.resource_scope(|world, pool: Mut<ResidentModels>| {
-                pool.warm(
-                    recipe.clone(),
-                    &mut world.resource_mut::<Assets<TitleSurface>>(),
-                );
-            });
-        }
-        self.shared.0.lock().unwrap().prepare(
-            crate::gpu_prepare::View::Battle,
-            mesh.id(),
-            &recipe,
-            streamed,
-            None,
-        );
     }
 
     fn model(
@@ -143,60 +93,56 @@ impl Warm {
         additive: bool,
         kind: CommonModelKind,
     ) -> Result<()> {
-        let layout = part.layout.as_ref().context("unresolved common model")?;
-        let mut recipes = vec![Vec::new(); part.spec.materials.len()];
-        let styles = match kind {
-            CommonModelKind::Body | CommonModelKind::Particle => vec![(true, None)],
-            CommonModelKind::Wings => vec![(false, None)],
-            CommonModelKind::Weapon => [false, true]
-                .into_iter()
-                .flat_map(|toon| {
-                    [false, true].map(move |additive| {
-                        (
-                            true,
-                            Some(WeaponStyle {
+        let plan = part.plan.as_ref().context("unresolved common model")?;
+        // A material slot has one resident binding even when multiple
+        // primitives draw it with different layouts or skinning.
+        let mut slots = vec![Vec::new(); part.spec.materials.len()];
+        for draw in &plan.layout.draws {
+            let slot = draw.slot.index(slots.len())?;
+            slots[slot].push(draw);
+        }
+        let pool = world.resource::<ResidentModels>().clone();
+        let mut surfaces = world.resource_mut::<Assets<TitleSurface>>();
+        let mut report = self.shared.0.lock().unwrap();
+        let toon = (!matches!(kind, CommonModelKind::Wings)).then_some(&self.toon);
+        for (slot, material, base) in plan.surfaces(&part.spec) {
+            if slots[slot].is_empty() {
+                continue;
+            }
+            let mut prepare = |surface: TitleSurface| {
+                let key = SurfaceKey::from(&surface);
+                let body = matches!(kind, CommonModelKind::Body | CommonModelKind::Wings);
+                for key in body.then(|| key.faded()).into_iter().chain([key]) {
+                    for draw in &slots[slot] {
+                        report.battle_model(draw, key);
+                    }
+                }
+                if !matches!(kind, CommonModelKind::Particle) {
+                    pool.warm(surface, &mut surfaces);
+                }
+            };
+            let surface = model_surface(&part.spec, material, base, toon, None, additive, [0.; 4]);
+            match kind {
+                CommonModelKind::Particle => {
+                    for style in &self.styles {
+                        prepare(style.surface(&surface, &self.toon));
+                    }
+                }
+                CommonModelKind::Weapon => {
+                    for toon in [false, true] {
+                        for additive in [false, true] {
+                            let mut weapon = surface.clone();
+                            let style = WeaponStyle {
                                 toon,
                                 additive,
-                                before_body: false,
-                            }),
-                        )
-                    })
-                })
-                .collect(),
-        };
-        let body = matches!(kind, CommonModelKind::Body | CommonModelKind::Wings);
-        let particle = matches!(kind, CommonModelKind::Particle);
-        for (lit, weapon) in styles {
-            for (slot, surface) in surface_recipes_from_views(
-                &part.spec,
-                part.materials
-                    .iter()
-                    .map(|material| material.sampled.clone()),
-                &self.toon,
-                lit,
-                weapon,
-                additive,
-                &[],
-            )
-            .into_iter()
-            .enumerate()
-            {
-                if particle {
-                    recipes[slot].extend(
-                        self.styles
-                            .iter()
-                            .map(|style| (style.surface(surface.clone(), &self.toon), false)),
-                    );
-                } else {
-                    let (surface, faded) = model_surface_variants(surface, body);
-                    recipes[slot].extend(faded.into_iter().chain([surface]).map(|s| (s, true)));
+                                ..default()
+                            };
+                            apply_weapon_style(&mut weapon, Some(style));
+                            prepare(weapon);
+                        }
+                    }
                 }
-            }
-        }
-        for draw in layout.nodes.iter().filter_map(|node| node.draw.as_ref()) {
-            let slot = draw.slot.index(recipes.len())?;
-            for (recipe, resident) in &recipes[slot] {
-                self.draw(world, &draw.mesh, recipe.clone(), *resident, false);
+                CommonModelKind::Body | CommonModelKind::Wings => prepare(surface),
             }
         }
         Ok(())
@@ -217,10 +163,8 @@ impl Warm {
                 return Ok(true);
             }
         }
-        ensure!(
-            self.since.elapsed().as_secs() < 120,
-            "common battle GPU preparation timed out"
-        );
+        (self.since.elapsed().as_secs() < 120)
+            .require("common battle GPU preparation timed out")?;
         // Materials referencing a rejected image never acquire a GPU binding.
         // Surface the loader error instead of waiting for the submission timeout.
         if !crate::field_view::image_ready(
@@ -270,7 +214,7 @@ impl Warm {
                 break;
             };
             if let Some(part) = &model.part {
-                if part.layout.is_none() {
+                if part.plan.is_none() {
                     break;
                 }
                 if let Err(error) = self.model(world, part, model.additive, model.kind) {
@@ -316,9 +260,7 @@ impl Warm {
 pub(crate) fn check_reuse(world: &World) -> Result<()> {
     let models = world.resource::<ResidentModels>();
     let effects = world.resource::<ResidentBindings>();
-    ensure!(
-        models.hits() > 0 && effects.textured_hits() > 0 && effects.hits() > 0,
-        "battle did not reuse common GPU bindings"
-    );
+    (models.hits() > 0 && effects.textured_hits() > 0 && effects.hits() > 0)
+        .require("battle did not reuse common GPU bindings")?;
     ResidentBindings::check_retained(world)
 }

@@ -1,141 +1,83 @@
 use super::*;
-use crate::native::{MeshMaterial2d, MeshMaterial3d};
+use crate::native::MeshMaterial2d;
+use crate::test_support::gpu;
+use crate::test_support::prelude::*;
 
 /// SMAA (or S2x) on the native frame: a white quad over a red clear, a green
 /// UI glyph that SMAA must not filter, a resize and three simultaneous target
 /// sizes retaining their GPU resources. Returns false when the adapter does
 /// not support `mode`.
 fn render_native_scene(mode: AntiAliasing) -> anyhow::Result<bool> {
-    use bevy::camera::{RenderTarget, visibility::RenderLayers};
+    use bevy::camera::visibility::RenderLayers;
     const SIZE: u32 = 96;
-    let mut app = App::new();
-    app.add_plugins(crate::test_support::render_plugins_with_features(
-        wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
-    ))
-    .add_plugins(super::super::AntiAliasingPlugin);
-    let target = app
-        .world_mut()
-        .resource_mut::<Assets<Image>>()
-        .add(Image::new_target_texture(
-            SIZE,
-            SIZE,
-            crate::renderer::SCENE_COLOR_FORMAT,
-            None,
-        ));
-    crate::test_support::native_scene(&mut app, target.clone());
+    let mut app = gpu::app(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+    app.add_plugins(super::super::AntiAliasingPlugin);
+    let target = gpu::scene(&mut app, SIZE, SIZE);
     crate::test_support::finish_app(&mut app)?;
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::ZERO,
     ));
     app.update();
-    let caps = app
-        .world()
-        .resource::<super::super::AntiAliasingCapabilities>();
+    let caps = app.read_resource::<super::super::AntiAliasingCapabilities>();
     if !caps.supports(mode) {
         return Ok(false);
     }
-    app.world_mut()
-        .resource_mut::<super::super::AntiAliasingSettings>()
-        .0 = mode;
-    let white = app
-        .world_mut()
-        .resource_mut::<Assets<Image>>()
-        .add(Image::new_fill(
-            Extent3d::default(),
-            TextureDimension::D2,
-            &[255; 4],
-            TextureFormat::Rgba8Unorm,
-            default(),
-        ));
-    app.world_mut().spawn((
+    app.edit_resource::<super::super::AntiAliasingSettings>().0 = mode;
+    let white = gpu::white(&mut app);
+    app.spawn_node((
         Camera3d::default(),
-        RenderTarget::Image(target.clone().into()),
-        Camera {
-            clear_color: Color::srgb(1., 0., 0.).into(),
-            ..default()
-        },
+        gpu::view(&target, 0, Color::srgb(1., 0., 0.).into()),
     ));
     // Preview and reflection cameras can keep sizes different from the scene
     // after a live resolution change. Both remain active under the menu.
     let offscreen_sizes = [UVec2::new(80, 64), UVec2::splat(48)];
     for (index, size) in offscreen_sizes.into_iter().enumerate() {
-        let image = app
-            .world_mut()
-            .resource_mut::<Assets<Image>>()
-            .add(Image::new_target_texture(
-                size.x,
-                size.y,
-                crate::renderer::SCENE_COLOR_FORMAT,
-                None,
-            ));
-        app.world_mut().spawn((
+        let image = gpu::target(&mut app, size.x, size.y);
+        app.spawn_node((
             Camera3d::default(),
-            RenderTarget::Image(image.into()),
+            gpu::view(&image, -10 + index as isize, default()),
             crate::native::Offscreen,
-            Camera {
-                order: -10 + index as isize,
-                ..default()
-            },
         ));
     }
-    let mesh = app
-        .world_mut()
-        .resource_mut::<Assets<Mesh>>()
-        .add(Rectangle::new(1., 1.));
-    // The glow material draws its texture with a fourfold gain: white.
-    let material = app
-        .world_mut()
-        .resource_mut::<Assets<crate::glow::GlowMaterial>>()
-        .add(crate::glow::GlowMaterial {
-            texture: white.clone(),
-        });
-    app.world_mut().spawn((
-        Mesh3d(mesh),
-        MeshMaterial3d(material),
-        Transform::from_xyz(0., 0., -2.).with_rotation(Quat::from_rotation_z(0.31)),
-    ));
-    let glyph = app
-        .world_mut()
-        .resource_mut::<Assets<Mesh>>()
-        .add(Rectangle::new(12., 12.));
-    let green = app
-        .world_mut()
-        .resource_mut::<Assets<crate::menu_backdrop::Material>>()
-        .add(crate::menu_backdrop::Material::visible(white).with_cover(Vec4::new(0., 1., 0., 1.)));
+    // The title particles draw their texture with a fourfold gain: white.
+    let mut glow = crate::glow::stream(white.clone());
+    glow.pose = Transform::from_xyz(0., 0., -2.)
+        .with_rotation(Quat::from_rotation_z(0.31))
+        .into();
+    let mut vertices = crate::weapon_geometry::Vertices::default();
+    vertices.billboard(
+        [
+            [-0.5, 0.5, 0.],
+            [0.5, 0.5, 0.],
+            [0.5, -0.5, 0.],
+            [-0.5, -0.5, 0.],
+        ],
+        [0., 0., 1., 1.],
+        [1.; 4],
+    );
+    glow.draws()[0].update(&mut vertices);
+    app.spawn_node(glow);
+    let glyph = gpu::square(&mut app, 12.);
+    let green = app.add_asset(
+        crate::menu_backdrop::Material::visible(white).with_cover(Vec4::new(0., 1., 0., 1.)),
+    );
     let ui_layer = RenderLayers::layer(1);
-    app.world_mut().spawn((
+    app.spawn_node((
         Mesh2d(glyph),
         MeshMaterial2d(green),
         Transform::from_xyz(-32., 32., 0.),
         ui_layer.clone(),
     ));
-    app.world_mut().spawn((
+    app.spawn_node((
         Camera2d,
         Msaa::Off,
-        RenderTarget::Image(target.clone().into()),
+        gpu::view(&target, 1, ClearColorConfig::None),
         ui_layer,
-        Camera {
-            order: 1,
-            clear_color: ClearColorConfig::None,
-            ..default()
-        },
     ));
     for size in [UVec2::splat(SIZE), UVec2::new(128, 80)] {
-        app.world_mut()
-            .resource_mut::<Assets<Image>>()
-            .get_mut(&target)
-            .unwrap()
-            .resize(size.to_extents());
-        for _ in 0..40 {
-            app.update();
-            crate::playthrough::check_exit(&app)?;
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        crate::test_support::render_until(
-            &mut app,
-            "SMAA render resources were not prepared",
-            |app| crate::native::render::smaa_ready(app, mode, size),
-        )?;
+        gpu::resize(&mut app, &target, size);
+        gpu::advance(&mut app, 40, 2)?;
+        gpu::wait_for_smaa(&mut app, mode, size)?;
         let textures = |app: &App| {
             crate::native::render::smaa(app)
                 .unwrap()
@@ -145,9 +87,9 @@ fn render_native_scene(mode: AntiAliasing) -> anyhow::Result<bool> {
                     (
                         view.size,
                         [
-                            view.edges.texture.id(),
-                            view.stencil.texture.id(),
-                            view.weights.texture.id(),
+                            view.passes.edges.texture().clone(),
+                            view.passes.stencil.texture().clone(),
+                            view.passes.weights.texture().clone(),
                         ],
                     )
                 })
@@ -155,48 +97,47 @@ fn render_native_scene(mode: AntiAliasing) -> anyhow::Result<bool> {
         };
         let retained = textures(&app);
         for expected in offscreen_sizes.into_iter().chain([size]) {
-            anyhow::ensure!(
-                retained.iter().any(|(size, _)| *size == expected),
-                "{mode:?}: simultaneous SMAA target {expected:?} was evicted"
-            );
+            retained
+                .iter()
+                .any(|(size, _)| *size == expected)
+                .require_with(|| {
+                    format!("{mode:?}: simultaneous SMAA target {expected:?} was evicted")
+                })?;
         }
         for _ in 0..8 {
             app.update();
             crate::playthrough::check_exit(&app)?;
-            anyhow::ensure!(
-                textures(&app) == retained,
-                "{mode:?}: SMAA textures changed while all three target sizes stayed active"
-            );
+            (textures(&app) == retained).require_with(|| {
+                format!(
+                    "{mode:?}: SMAA textures changed while all three target sizes stayed active"
+                )
+            })?;
         }
-        let image = crate::test_support::capture_image(&mut app, target.clone())?
-            .try_into_dynamic()?
-            .to_rgba8();
-        anyhow::ensure!(image.dimensions() == (size.x, size.y), "resize failed");
-        anyhow::ensure!(
-            image
-                .get_pixel(size.x / 2, size.y / 2)
-                .0
-                .iter()
-                .all(|channel| *channel >= 254),
-            "{mode:?} {size:?}: failed to render opaque geometry: {:?}",
-            image.get_pixel(size.x / 2, size.y / 2).0
-        );
-        anyhow::ensure!(
-            image
-                .enumerate_pixels()
-                // Keep the UI square out of the scene-edge check. Filtering
-                // that square must not masquerade as smoothing the geometry.
-                .filter(|(x, y, p)| {
-                    (*x > size.x / 2 - 24 || *y > size.y / 2 - 24) && p.0[1] > 1 && p.0[1] < 254
-                })
-                .count()
-                > 10,
-            "{mode:?}: SMAA did not smooth the scene edge"
-        );
-        anyhow::ensure!(
-            image.get_pixel(0, 0).0 == [255, 0, 0, 255],
-            "{mode:?}: lost the scene clear color"
-        );
+        let image = gpu::capture(&mut app, &target)?;
+        (image.dimensions() == (size.x, size.y)).require("resize failed")?;
+        image
+            .get_pixel(size.x / 2, size.y / 2)
+            .0
+            .iter()
+            .all(|channel| *channel >= 254)
+            .require_with(|| {
+                format!(
+                    "{mode:?} {size:?}: failed to render opaque geometry: {:?}",
+                    image.get_pixel(size.x / 2, size.y / 2).0
+                )
+            })?;
+        (image
+            .enumerate_pixels()
+            // Keep the UI square out of the scene-edge check. Filtering
+            // that square must not masquerade as smoothing the geometry.
+            .filter(|(x, y, p)| {
+                (*x > size.x / 2 - 24 || *y > size.y / 2 - 24) && p.0[1] > 1 && p.0[1] < 254
+            })
+            .count()
+            > 10)
+            .require_with(|| format!("{mode:?}: SMAA did not smooth the scene edge"))?;
+        (image.get_pixel(0, 0).0 == [255, 0, 0, 255])
+            .require_with(|| format!("{mode:?}: lost the scene clear color"))?;
         let glyph_center = UVec2::new(size.x / 2 - 32, size.y / 2 - 32);
         for y in glyph_center.y - 7..=glyph_center.y + 6 {
             for x in glyph_center.x - 7..=glyph_center.x + 6 {
@@ -207,22 +148,22 @@ fn render_native_scene(mode: AntiAliasing) -> anyhow::Result<bool> {
                 } else {
                     [255, 0, 0, 255]
                 };
-                anyhow::ensure!(
-                    image.get_pixel(x, y).0 == expected,
-                    "{mode:?}: UI edge ({x}, {y}) was filtered: {:?}, expected {expected:?}",
-                    image.get_pixel(x, y).0
-                );
+                (image.get_pixel(x, y).0 == expected).require_with(|| {
+                    format!(
+                        "{mode:?}: UI edge ({x}, {y}) was filtered: {:?}, expected {expected:?}",
+                        image.get_pixel(x, y).0
+                    )
+                })?;
             }
         }
     }
-    app.world_mut()
-        .resource_mut::<super::super::AntiAliasingSettings>()
-        .0 = AntiAliasing::Off;
+    app.edit_resource::<super::super::AntiAliasingSettings>().0 = AntiAliasing::Off;
     app.update();
-    anyhow::ensure!(
-        crate::native::render::smaa(&app).unwrap().0.is_empty(),
-        "{mode:?}: disabling SMAA retained its render textures"
-    );
+    crate::native::render::smaa(&app)
+        .unwrap()
+        .0
+        .is_empty()
+        .require_with(|| format!("{mode:?}: disabling SMAA retained its render textures"))?;
     Ok(true)
 }
 #[test]
@@ -234,7 +175,7 @@ fn native_smaa_smooths_the_scene_and_keeps_ui() -> anyhow::Result<()> {
         AntiAliasing::SmaaHigh,
         AntiAliasing::SmaaUltra,
     ] {
-        anyhow::ensure!(render_native_scene(mode)?, "{mode:?} must be supported");
+        render_native_scene(mode)?.require_with(|| format!("{mode:?} must be supported"))?;
     }
     // S2x needs two-sample MSAA, which software adapters may lack.
     if !render_native_scene(AntiAliasing::SmaaS2x)? {
@@ -244,16 +185,8 @@ fn native_smaa_smooths_the_scene_and_keeps_ui() -> anyhow::Result<()> {
 }
 #[test]
 fn all_spatial_shader_variants_validate() {
-    use bevy::shader::ShaderCache;
-    let mut cache = ShaderCache::new((), crate::test_support::validate_shader);
-    let mut shaders = Assets::<Shader>::default();
-    for source in [
-        include_str!("../smaa.wesl"),
-        include_str!("../spatial_io.wesl"),
-    ] {
-        let shader = Shader::from_wesl(source, "s2x shader validation.wesl");
-        let handle = shaders.add(shader.clone());
-        cache.set_shader(handle.id(), shader);
+    let (shaders, mut cache) = crate::FrameShaders::validation();
+    for handle in [&shaders.smaa, &shaders.spatial_io] {
         for mode in [
             AntiAliasing::SmaaLow,
             AntiAliasing::SmaaMedium,

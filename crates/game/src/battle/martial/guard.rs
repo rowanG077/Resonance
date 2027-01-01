@@ -21,16 +21,12 @@ impl Guard {
             Event::InitializedEffect {
                 appearance: resources
                     .prepared
-                    .effect_member(&resources.techniques, guard.effect)?,
+                    .effect_member(resources.techniques, guard.effect)?,
                 origin: AttackOrigin::ActorAim,
             },
             Event::sound((resources.sound)(sound)?),
         ];
-        if let Some(sound) = resources.voices.absolute_keyed(
-            source.clone(),
-            guard.voice.as_ref(),
-            &mut resources.sound,
-        )? {
+        if let Some(sound) = resources.voice(source, guard.voice.as_ref())? {
             events.push(Event::Voice {
                 sound,
                 priority: VoicePriority::Action,

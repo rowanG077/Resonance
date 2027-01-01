@@ -1,5 +1,4 @@
 use super::*;
-use crate::Random;
 use std::sync::Arc;
 
 fn definition() -> Arc<ProjectileDefinition> {
@@ -15,26 +14,6 @@ fn definition() -> Arc<ProjectileDefinition> {
     })
 }
 
-fn projectile(definition: Arc<ProjectileDefinition>, heading: f32) -> Projectile {
-    Projectile::new(
-        definition,
-        ActionId(1),
-        ProjectileFrame {
-            id: ProjectileId(1),
-            owner: ActorId(0),
-            target: ActorId(1),
-            position: [0.; 3],
-            velocity: [0.; 3],
-            heading,
-            age: 0,
-            contact_active: false,
-            disarmed: false,
-            shadow: None,
-        },
-        2,
-    )
-}
-
 #[test]
 fn jitter_is_quantized_without_activating_subunit_axes() {
     let mut definition = definition();
@@ -43,11 +22,8 @@ fn jitter_is_quantized_without_activating_subunit_axes() {
     value.motion.velocity_jitter = [0.25, -1.5, 1.];
     let mut samples = vec![];
     for seed in [1, 7, 31] {
-        let mut first = projectile(definition.clone(), 0.);
-        let mut first_random = Random::new(seed);
-        first
-            .initialize(&mut vec![], |_, _| Ok(first_random.next_u16()), None)
-            .unwrap();
+        let mut first = Projectile::fixture(definition.clone(), [0.; 3], 0., 2);
+        first.initialize_seeded(seed).unwrap();
         assert_eq!(first.velocity[0], 0.);
         for (axis, base, maximum) in [(1, 0., 1.4), (2, 7., 0.9)] {
             let delta = first.velocity[axis] - base;
@@ -62,13 +38,10 @@ fn jitter_is_quantized_without_activating_subunit_axes() {
 
 #[test]
 fn jitter_rotates_with_the_projectile() {
-    let mut local = projectile(definition(), 0.);
-    let mut rotated = projectile(definition(), 90.);
+    let mut local = Projectile::fixture(definition(), [0.; 3], 0., 2);
+    let mut rotated = Projectile::fixture(definition(), [0.; 3], 90., 2);
     for instance in [&mut local, &mut rotated] {
-        let mut random = Random::new(7);
-        instance
-            .initialize(&mut vec![], |_, _| Ok(random.next_u16()), None)
-            .unwrap();
+        instance.initialize_seeded(7).unwrap();
     }
     crate::tests::assert_vector_close(rotated.velocity, rotate(local.velocity, 90.), 0.0001);
 }

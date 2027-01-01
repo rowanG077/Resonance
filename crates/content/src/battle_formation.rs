@@ -1,8 +1,7 @@
 //! Active encounter participants and their resource dependencies.
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use crate::prelude::*;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq, Eq)]
 pub struct WeightedFormation<F = u16> {
     pub formation: F,
     pub weight: u16,
@@ -27,7 +26,7 @@ pub fn select<F: Clone>(entries: &[WeightedFormation<F>], random: u32) -> Result
             .checked_add(u32::from(entry.weight))
             .context("encounter weights overflow")
     })?;
-    ensure!(total > 0, "empty encounter pool");
+    (total > 0).require("empty encounter pool")?;
     let mut choice = random % total;
     for entry in entries {
         if choice < u32::from(entry.weight) {

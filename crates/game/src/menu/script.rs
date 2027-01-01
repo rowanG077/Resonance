@@ -2,12 +2,13 @@
 //! The renderer sees the last completed display list, never a live VM.
 use super::{Input, Menu, MenuAction, Mode, Page, ServiceCue};
 use crate::field::FieldInput;
-use anyhow::{Context, ensure};
-use resonance_content::{
-    library::Library,
-    menu_screen::{Access as Service, Key},
+use crate::prelude::*;
+use resonance_content::menu_screen::{Access as Service, Key};
+use resonance_events::ScriptResult;
+use symphonia_script::vm::{
+    AuthoredBindings as NativeBindings, Host as VmHost, Memory, NativeResult, NativeValue,
+    RunEvent, Vm,
 };
-use std::sync::Arc;
 use symphonia_script::{
     Program,
     authored::{
@@ -17,65 +18,269 @@ use symphonia_script::{
     },
     stdlib::TEXT,
 };
-use symphonia_script_vm::{
-    AuthoredBindings as NativeBindings, Host as VmHost, Memory, NativeResult, NativeValue,
-    RunEvent, Vm,
-};
+
+// A rejected gameplay choice returns false. Malformed input instead ends
+// the pass before any further writes or drawing, with a specific diagnostic.
+// The VM supplies the operation name and source location.
+macro_rules! reject {
+    ($condition:expr) => {
+        if $condition {
+            return $crate::menu::script::scalar(false);
+        }
+    };
+    ($condition:expr, $message:expr) => {
+        if $condition {
+            return Err($message.into());
+        }
+    };
+}
 
 // Declare parameter names and types once for both the compiler and the VM.
 // As in the paint API, unannotated parameters are i32. Resource operands
 // use the value handler so the VM retains their identity.
 macro_rules! menu_api {
-    (@suspends) => { false };
-    (@suspends suspends) => { true };
-    (@type) => { I32 };
-    (@type $ty:expr) => { $ty };
-    (@result) => { None };
-    (@result $ty:expr) => { Some($ty) };
-    (@add $api:ident [] $($args:expr),*) => { $api.named_function($($args),*) };
-    (@add $api:ident [values] $($args:expr),*) => { $api.named_function_values($($args),*) };
-    (@register $api:ident;
-        $($(#[$suspends:ident])?
-          $module:ident :: $name:ident ($($param:ident $(: $ty:expr)?),*)
-          $(-> $result:expr)? => $($values:ident)? |$host:tt, $args:tt| $body:expr;)*
-    ) => {{
-        $(
-            let $api = menu_api!(@add $api [$($values)?]
-                concat!("game::", stringify!($module), "::", stringify!($name)),
-                &[$(stringify!($param)),*],
-                &[$(menu_api!(@type $($ty)?)),*],
-                menu_api!(@result $($result)?),
-                menu_api!(@suspends $($suspends)?),
-                |$host, $args, _| $body
-            );
-        )*
-        $api
-    }};
-    (@$($bad:tt)*) => { compile_error!("invalid menu binding") };
     ($($items:tt)*) => {
         pub(super) const fn bind(api: NativeBindings<Host<'_>>) -> NativeBindings<Host<'_>> {
-            menu_api!(@register api; $($items)*)
+            menu_calls!(update api; $($items)*)
         }
     };
 }
 
+// The VM validates each argument against its declared type. Bind it here in
+// declaration order, so handlers never count preceding fields or enum padding.
+// An optional host binding such as |menu = page(Page::Items)| runs the named
+// admission method first. A chained projection (vendor().shop()) checks
+// each boundary in order. Only the final borrow is visible to the handler.
+// usize denotes a script i32 used for indexing (negative indices miss). Brackets
+// borrow all the slots of one compound operand, including any resource keys.
+macro_rules! menu_calls {
+    (@suspends) => { false };
+    (@suspends suspends) => { true };
+    (@result) => { None };
+    (@result $ty:expr) => { Some($ty) };
+    (@handler [values] $body:expr) => { symphonia_script::vm::NativeHandler::Values($body) };
+    (@handler $kind:tt $body:expr) => { symphonia_script::vm::NativeHandler::Scalar($body) };
+    (@type usize) => { I32 };
+    (@type Bits) => { Type::F32 };
+    (@type ($ty:expr)) => { $ty };
+    (@type [$ty:path; $size:expr]) => { const { array(&$ty, $size) } };
+    (@type [$ty:path]) => { $ty };
+    (@type) => { I32 };
+    (@type $ty:expr) => { $ty };
+    (@take $rest:ident $kind:tt [$ty:path]) => { $rest.split_off(..$ty.slots()).unwrap() };
+    (@take $rest:ident [] Bits) => { menu_calls!(@take $rest []) };
+    (@take $rest:ident [] ($ty:expr)) => { menu_calls!(@take $rest [] $ty) };
+    (@take $rest:ident [] usize) => { menu_calls!(@take $rest []) as usize };
+    (@take $rest:ident [] Bool) => { menu_calls!(@take $rest []) != 0 };
+    (@take $rest:ident [] F32) => { f32::from_bits(menu_calls!(@take $rest []) as u32) };
+    (@take $rest:ident [] $($ty:expr)?) => {{
+        $(const { assert!($ty.slots() == 1) };)?
+        *$rest.split_off_first().unwrap()
+    }};
+    (@take $rest:ident [values]) => { $rest.split_off_first().unwrap().as_scalar()? };
+    (@take $rest:ident [values] $ty:expr) => {{
+        const { assert!($ty.slots() == 1) };
+        $rest.split_off_first().unwrap()
+    }};
+    // A render command whose destination is itself a flat buffer can take
+    // the validated packet directly, without unpacking and rebuilding it.
+    (@invoke [packed] update $reader:ident $args:ident
+        |$host:tt, $packet:tt| { $($body:tt)* }; $($decl:tt)*) => {{
+        let ($host, $packet) = ($reader, $args);
+        $($body)*
+    }};
+    (@invoke $kind:tt $mode:ident $reader:ident $args:ident
+        |$host:tt $(= $($query:ident $params:tt).+)? $(, $texts:tt)?|
+        { $($body:tt)* } $(-> $module:ident::$reply:ident $fields:tt)?;
+        $($param:ident $(: $ty:tt $(::$part:ident)?)?),*) => {{
+        let rest = &mut &$args[..];
+        $(let $param = menu_calls!(@take rest $kind $($ty $(::$part)?)?);)*
+        debug_assert!(rest.is_empty());
+        menu_calls!(@charge $mode $reader);
+        menu_calls!(@borrow $reader |sample $(, $texts)?| {
+            let $host = sample $( $(.$query $params?)+ )?;
+            let output = {
+                // Check early replies (empty or missing rows) against the same layout.
+                $(type $reply = [i32; menu_record!(@type $module::$reply $fields).slots()];)?
+                $($body)*
+                $(menu_record!(@write $reply $fields))?
+            };
+            $crate::menu::script::IntoReply::reply(output)
+        })
+    }};
+    (@charge update $reader:ident) => {};
+    (@charge read $reader:ident) => { $reader.charge_read()? };
+    (@borrow $reader:ident |$sample:ident| $body:block) => {{
+        let $sample = $reader;
+        $body
+    }};
+    (@borrow $reader:ident |$sample:ident, $texts:tt| $body:block) => {
+        read::with_text($reader, |$sample, $texts| $body)
+    };
+    ($mode:ident $api:ident;
+        $($(#[$suspends:ident])?
+          $module:ident :: $name:ident ($($param:ident $(: $ty:tt $(::$part:ident)?)?),*)
+          $(-> $result:expr)? => $($values:ident)?
+          |$host:tt $(= $($query:ident $params:tt).+)? $(, $texts:tt)?| $body:tt
+          $(-> $reply:ident $fields:tt)?;)*
+    ) => {{
+        $(
+            let $api = $api.function(
+                concat!("game::", stringify!($module), "::", stringify!($name)),
+                Some(&[$(stringify!($param)),*]),
+                &[$(menu_calls!(@type $($ty $(::$part)?)?)),*],
+                menu_calls!(@result $($result)? $(menu_record!(@type $module::$reply $fields))?),
+                menu_calls!(@suspends $($suspends)?),
+                menu_calls!(@handler [$($values)?] |reader, args, _| menu_calls!(@invoke [$($values)?] $mode reader args
+                    |$host $(= $($query $params).+)? $(, $texts)?| $body
+                    $(-> $module::$reply $fields)?;
+                    $($param $(: $ty $(::$part)?)?),*))
+            );
+        )*
+        $api
+    }};
+}
+
 // Shared queries have no access to the controller's mutation API.
 macro_rules! menu_reads {
-    (@call $reader:ident, $host:tt, $body:expr) => {{ let $host = $reader; $body }};
-    (@call $reader:ident, $host:tt, $body:expr, $texts:tt) => {
-        read::with_text($reader, |$host, $texts| $body)
-    };
-    ($($module:ident :: $name:ident ($($params:tt)*) $(-> $result:expr)?
-        => $($values:ident)? |$host:tt, $args:tt $(, $texts:tt)?| $body:expr;)*) => {
+    ($($items:tt)*) => {
         pub(in crate::menu::script) const fn reads<H: read::Read>(api: NativeBindings<H>) -> NativeBindings<H> {
-            menu_api! { @register api;
-                $($module::$name($($params)*) $(-> $result)? => $($values)? |reader, $args| {
-                    reader.charge_read()?;
-                    menu_reads!(@call reader, $host, $body $(, $texts)?)
-                };)*
-            }
+            menu_calls!(read api; $($items)*)
         }
     };
+}
+
+// Paint and gameplay use the same fixed layouts. Every field has a
+// compile-time width, including nested records and arrays.
+trait WriteSlots: Sized {
+    const WIDTH: usize = 1;
+
+    fn write(self, dest: &mut &mut [impl From<i32>]);
+
+    fn result(self) -> NativeResult {
+        let mut words = vec![0.into(); Self::WIDTH];
+        self.write(&mut words.as_mut_slice());
+        NativeResult::Values(words)
+    }
+}
+
+// A scalar occupies the same word whether returned directly or nested.
+macro_rules! scalar_slots {
+    ($($ty:ty => $encode:expr),+ $(,)?) => {
+        $(impl WriteSlots for $ty {
+            fn write(self, dest: &mut &mut [impl From<i32>]) {
+                *dest.split_off_first_mut().unwrap() = ($encode)(self).into();
+            }
+            fn result(self) -> NativeResult { NativeResult::value(($encode)(self)) }
+        })+
+    };
+}
+scalar_slots! {
+    bool => i32::from, i8 => i32::from, i16 => i32::from,
+    u8 => i32::from, u16 => i32::from, i32 => i32::from,
+    f32 => |v: f32| v.to_bits() as i32,
+}
+
+impl<T: WriteSlots, const N: usize> WriteSlots for [T; N] {
+    const WIDTH: usize = T::WIDTH * N;
+    fn write(self, dest: &mut &mut [impl From<i32>]) {
+        for element in self {
+            element.write(dest);
+        }
+    }
+}
+
+fn write_field<const N: usize, T: WriteSlots>(value: T, dest: &mut &mut [impl From<i32>]) {
+    const { assert!(N == T::WIDTH, "wrong menu result field width") }
+    value.write(dest);
+}
+
+// Declare each field with the expression that supplies it. Inline replies
+// write directly into the VM result. A reused or nested record gets a
+// fixed-size constructor so embedding it needs no intermediate allocation.
+macro_rules! menu_record {
+    (@value $field:ident) => { $field };
+    (@value $field:ident = $value:expr) => { $value };
+    (@type $module:ident::$name:ident {
+        $($field:ident $(: $ty:tt $(::$part:ident)?)? $(= $value:expr)?),+ $(,)?
+    }) => {
+        const { record!(concat!("game::", stringify!($module), "::", stringify!($name)),
+            $($field: menu_calls!(@type $($ty $(::$part)?)?)),+) }
+    };
+    (@fill $words:ident {
+        $($field:ident $(: $ty:tt $(::$part:ident)?)? $(= $value:expr)?),+ $(,)?
+    }) => {{
+        let mut tail = $words.as_mut_slice();
+        $( $crate::menu::script::write_field::<{menu_calls!(@type $($ty $(::$part)?)?).slots()}, _>(
+            menu_record!(@value $field $(= $value)?), &mut tail
+        );)+
+    }};
+    (@write $name:ident $fields:tt) => {{
+        let mut words = vec![0.into(); <$name as $crate::menu::script::WriteSlots>::WIDTH];
+        menu_record!(@fill words $fields);
+        Ok($crate::menu::script::NativeResult::Values(words))
+    }};
+    ($vis:vis $kind:ident = $module:ident::$name:ident;
+        fn $function:ident($($args:tt)*) { $($setup:tt)* } -> $fields:tt
+    ) => {
+        $vis const $kind: Type = menu_record!(@type $module::$name $fields);
+        $vis fn $function($($args)*) -> Result<[i32; $kind.slots()], String> {
+            $($setup)*
+            let mut words = [0; $kind.slots()];
+            menu_record!(@fill words $fields);
+            Ok(words)
+        }
+    };
+}
+
+fn map_array<T, U: Copy + Default, const N: usize>(
+    input: [T; N],
+    mut f: impl FnMut(T) -> Reply<U>,
+) -> Result<[U; N], String> {
+    let mut output = [U::default(); N];
+    for (slot, value) in output.iter_mut().zip(input) {
+        *slot = f(value)?;
+    }
+    Ok(output)
+}
+
+// A failed lookup must leave the pass cache empty so a later valid query
+// can retry it. Entries borrow the same immutable sample until an edit.
+fn cached<K: Ord, V>(
+    map: &mut std::collections::BTreeMap<K, V>,
+    key: K,
+    load: impl FnOnce() -> Reply<V>,
+) -> Reply<&V> {
+    use std::collections::btree_map::Entry;
+    Ok(match map.entry(key) {
+        Entry::Occupied(e) => e.into_mut(),
+        Entry::Vacant(e) => e.insert(load()?),
+    })
+}
+
+// A missing row is always -1, even when the key is outside a battle roster.
+fn index_of<T: PartialEq>(rows: &[T], key: &T) -> i32 {
+    rows.iter()
+        .position(|item| item == key)
+        .map_or(-1, |i| i as i32)
+}
+
+fn indexed<const N: usize, T: Copy + Default>(
+    f: impl FnMut(usize) -> Reply<T>,
+) -> Result<[T; N], String> {
+    map_array(std::array::from_fn(|i| i), f)
+}
+
+fn values(words: impl IntoIterator<Item = i32>) -> Reply {
+    Ok(NativeResult::words(words))
+}
+
+const fn array(element: &'static Type, len: usize) -> Type {
+    assert!(len <= u16::MAX as usize);
+    Type::Array {
+        element,
+        len: len as u16,
+    }
 }
 
 macro_rules! record {
@@ -83,7 +288,7 @@ macro_rules! record {
         Type::Record {
             name: $name,
             fields: &[$(symphonia_script::authored::NativeField {
-                name: stringify!($field), ty: menu_api!(@type $($ty)?)
+                name: stringify!($field), ty: menu_calls!(@type $($ty)?)
             }),+],
         }
     };
@@ -105,115 +310,231 @@ macro_rules! variants {
 
 // For menu-only enums, define the Rust discriminants and script tags together.
 macro_rules! menu_enum {
-    ($vis:vis $id:ident, $name:literal, $ty:ident { $($case:ident),+ $(,)? }) => {
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum $ty { $($case),+ }
-        $vis const $id: Type = variants!($name, $ty, $($case),+);
+    ($vis:vis $id:ident = $module:ident::$name:ident as $ty:ident { $($case:ident),+ $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        $vis enum $ty { $($case),+ }
+        impl $ty {
+            $vis const ALL: [Self; [$(Self::$case),+].len()] = [$(Self::$case),+];
+        }
+        impl TryFrom<i32> for $ty {
+            type Error = ();
+            fn try_from(tag: i32) -> Result<Self, ()> {
+                Self::ALL.get(tag as usize).copied().ok_or(())
+            }
+        }
+        $vis const $id: Type = variants!(
+            concat!("game::", stringify!($module), "::", stringify!($name)), $ty, $($case),+
+        );
     };
 }
 
-type Reply = Result<NativeResult, String>;
+type Reply<T = NativeResult> = Result<T, String>;
 const DONE: NativeResult = NativeResult::Continue(None);
 
-fn scalar(value: impl Into<i32>) -> Reply {
-    Ok(NativeResult::Continue(Some(value.into())))
+// Ordinary services produce Rust values. Only early exits, suspension,
+// resources and externally dispatched operations need to name VM outcomes.
+trait IntoReply {
+    fn reply(self) -> Reply;
+}
+impl IntoReply for () {
+    fn reply(self) -> Reply {
+        Ok(DONE)
+    }
+}
+impl IntoReply for Reply {
+    fn reply(self) -> Reply {
+        self
+    }
+}
+impl<T: WriteSlots> IntoReply for T {
+    fn reply(self) -> Reply {
+        Ok(self.result())
+    }
 }
 
-mod battle;
+fn scalar(value: impl Into<i32>) -> Reply {
+    Ok(NativeResult::value(NativeValue::Scalar(value.into())))
+}
+
+// Both embedded VMs use the same library resolution and expose their
+// declarations directly from the handlers used at runtime.
+macro_rules! menu_vm {
+    ($host:ident |$h:ident| { ui: $ui:expr, assets: $assets:expr, texts: $texts:expr }
+     $($methods:item)*) => {
+        pub fn native_declarations() -> Vec<NativeDeclaration> {
+            $host::AUTHORED_NATIVES.declarations().collect()
+        }
+        impl VmHost for $host<'_> {
+            fn text_store(&mut self) -> Option<&mut symphonia_script::stdlib::TextStore> {
+                let $h = self;
+                $texts
+            }
+            fn load_menu_state(&self, slot: &State) -> Reply<Option<i32>> {
+                let $h = self;
+                Ok($ui.read(slot))
+            }
+            fn resolve_asset(&self, decl: &AssetDeclaration) -> Reply<AssetReference> {
+                let $h = self;
+                $assets.resolve(decl)
+            }
+            fn validate_asset(&self, value: &AssetReference, kind: &str) -> Reply<()> {
+                let $h = self;
+                $assets.validate(value, kind)
+            }
+            $($methods)*
+        }
+    };
+}
+
+// Each row names the expected diagnostic and supplies a typed script fixture.
+// Keep setup errors separate from the failure the test is exercising.
+#[cfg(test)]
+macro_rules! script_faults {
+    (|$case:pat_param, $why:ident| $verify:block $($message:expr => $input:expr;)+) => {{
+        for ($case, $why) in [$(($input, $message)),+] {
+            let check = (|| -> anyhow::Result<()> { $verify Ok(()) })();
+            anyhow::Context::with_context(check, || format!("preparing case for {:?}", $why))?;
+        }
+    }};
+}
+
+// The fixture describes a screen and its modules by resource key. Exercise
+// discovery through real paths in the same namespace as non-menu resources.
+#[cfg(test)]
+macro_rules! menu_pack {
+    (@row screen $key:expr, $controller:expr $(,$paint:expr)?) => {
+        (concat!("menus/", $key, "/screen.jsonc"), concat!(
+            r#"{"module":""#, $controller, '"', $(r#","paint":""#, $paint, '"',)? '}'
+        ))
+    };
+    (@row manifest $key:expr, $doc:expr) => {
+        (concat!("menus/", $key, "/screen.jsonc"), $doc)
+    };
+    (@row script $module:expr, $source:expr) => {
+        (concat!("scripts/", $module, ".sym"), $source)
+    };
+    (@row file $path:expr, $source:expr) => { ($path, $source) };
+    ($($kind:ident $key:expr => $body:expr $(, $paint:expr)?;)+) => {
+        [$(menu_pack!(@row $kind $key, $body $(, $paint)?)),+]
+    };
+}
+
+use paint::read;
+// Each shared service declares its pass cache next to the read binding.
+// Both VMs install these queries first, in exactly the same order. Only
+// a controller installs the additional operations that can change the game.
+macro_rules! menu_hosts {
+    (shared { $($module:ident $(: $cache:ident)?),+ $(,)? }
+     controller { $($update:ident),+ $(,)? }
+    ) => {
+        $(mod $module;)+
+
+        #[derive(Default)]
+        struct QueryCache { $($($cache: $module::Cache,)?)+ }
+
+        const fn queries<H: read::Read>() -> NativeBindings<H> {
+            let api = NativeBindings::new();
+            $(let api = $module::reads(api);)+
+            api
+        }
+        const fn controller_bindings<'a>() -> NativeBindings<Host<'a>> {
+            let api = queries();
+            $(let api = $update::bind(api);)+
+            api
+        }
+    };
+}
+
+menu_hosts! {
+    shared {
+        equip: equipment, gameplay, slots, ui, items: items, status: status, rename,
+        tech: tech, unison, strategy, customize, ex_skill: ex, cooking: cooking,
+        grade_shop, catalogue: catalogue, collection: collection, manual,
+        world_map: world_map, synopsis, service, shop, crafting, casino
+    }
+    controller {
+        controls, page, ui, gameplay, painting, service, navigation, slots,
+        items, tech, status, ex_skill, cooking, unison, strategy, rename,
+        customize, catalogue, synopsis, grade_shop, crafting, shop, casino, title, battle, equip
+    }
+}
+
+pub(crate) mod battle;
 #[cfg(test)]
 mod battle_links_tests;
-mod casino;
 mod catalog;
-mod catalogue;
-mod collection;
-mod controls;
-mod cooking;
-mod crafting;
-mod customize;
+pub(super) mod controls;
 mod draw;
 mod editor;
-mod equip;
-mod ex_skill;
 mod external;
-mod gameplay;
-use gameplay::PartyRead;
-mod grade_shop;
-mod items;
-mod manual;
 mod navigation;
 mod page;
 pub mod paint;
 mod painting;
-mod read;
-mod rename;
 mod runtime;
-mod service;
-mod shop;
-mod slots;
 #[cfg(test)]
 mod stack_tests;
-mod status;
-mod strategy;
-mod synopsis;
-mod tech;
 mod title;
-mod ui;
-pub use ui::UiState;
-mod unison;
-mod world_map;
 #[cfg(test)]
 pub(crate) use catalog::tests::controller as test_controller;
-pub use catalog::{Catalog, check};
+pub use catalog::{Catalog, InstalledScreen};
 pub use draw::*;
-pub use external::{External, ExternalStep};
-pub(crate) use runtime::EditorVisit;
+use gameplay::game_key;
 pub(super) use runtime::Runtime;
-pub use service::ServiceView;
-pub use title::TitleController;
-
-pub fn native_declarations() -> Vec<NativeDeclaration> {
-    Host::AUTHORED_NATIVES.declarations().collect()
-}
-
-pub fn native_reference() -> String {
-    symphonia_script_compiler::native_reference_with_parameters(Host::AUTHORED_NATIVES.signatures())
-}
+use runtime::Tick;
+pub use runtime::Visit;
+use service::Vendor;
+pub use ui::UiState;
 
 #[cfg(test)]
-fn field_menu(
-    page: Page,
-    (session, data, party): (
-        Arc<resonance_content::session::SessionData>,
-        resonance_content::menu_data::MenuData,
-        resonance_events::party::Party,
-    ),
-    scripts: Option<Arc<Catalog>>,
-) -> Menu {
-    let mut checkpoint = crate::field::FieldCheckpoint::fixture();
-    checkpoint.progress.party = party;
-    let mut menu = Menu::new(page, Some(crate::Checkpoint::Field(checkpoint)), false);
-    menu.resources = Some(Arc::new(super::Resources {
-        session,
-        data: Arc::new(data),
-        files: Default::default(),
-        scripts,
-    }));
-    menu
-}
-
-#[cfg(test)]
-fn press(button: resonance_events::input::Button) -> FieldInput {
-    FieldInput {
-        pressed_buttons: [button].into(),
-        ..Default::default()
-    }
-}
+pub(super) use crate::menu_fixture::{tap as press, with_scripts as field_menu};
 
 #[cfg(test)]
 #[track_caller]
-fn tap(menu: &mut Menu, button: resonance_events::input::Button, cue: Option<i16>) {
-    assert_eq!(menu.step(press(button)), cue, "{button:?}");
-    assert!(!menu.closed, "{:?}", menu.notice);
+fn tap(menu: &mut Menu, button: resonance_events::input::Button) -> Option<i16> {
+    let cue = menu.step(press(button));
+    assert!(
+        !menu.closed,
+        "{button:?} returned {cue:?}: {:?}",
+        menu.notice
+    );
+    cue
+}
+
+#[cfg(test)]
+impl Menu {
+    #[track_caller]
+    fn expect_fault(&mut self, reason: &str) {
+        let error = self
+            .take_failure()
+            .unwrap_or_else(|| panic!("expected menu failure containing {reason:?}"));
+        assert!(
+            format!("{error:#}").contains(reason),
+            "expected {reason:?} in {error:#}"
+        );
+    }
+
+    fn settle_for(&mut self, ticks: usize) {
+        for _ in 0..ticks {
+            assert_eq!(self.step(Default::default()), None);
+        }
+    }
+}
+
+// A root replaces the scene. Activated entries resume without a reply, and
+// an explicit push suspends the caller until its result is available.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    Root(catalog::Caller),
+    Push,
+    Activate,
+    /// A successful Main request replaces the character picker.
+    Picker,
+    /// The caller already validated a scene subview, a destination before a
+    /// slide, or an editor on the battle command strip.
+    Subview(Option<Page>),
+    Pending(Page),
+    Battle(Page),
 }
 
 /// The active task requests one stack transition per yield.
@@ -221,15 +542,8 @@ fn tap(menu: &mut Menu, button: resonance_events::input::Button, cue: Option<i16
 enum Transition {
     #[default]
     Stay,
-    Push(Key, Option<ScreenRequest>),
-    Open {
-        key: Key,
-        /// A successful Main request replaces the character picker.
-        finish_picker: bool,
-    },
+    Visit(Key, Entry, Option<ScreenRequest>),
     Leave,
-    /// Enter a validated subview, preserving the caller's VM.
-    Show(Key, Option<Page>),
     /// Restore the caller. A standalone scene can provide its own parent.
     Back {
         fallback: Page,
@@ -248,40 +562,19 @@ enum Pass {
     Layout,
 }
 
-#[derive(Clone)]
-struct PartySnapshot {
-    party: resonance_events::party::Party,
-    random: Option<resonance_events::GameplayRandom>,
-    changed: bool,
-}
-
-impl PartySnapshot {
-    fn restore(self, menu: &mut Menu) {
-        *menu.party_mut() = self.party;
-        if let Some(random) = self.random {
-            menu.checkpoint
-                .as_mut()
-                .unwrap()
-                .progress_mut()
-                .gameplay_random = random;
-        }
-        menu.party_changed = self.changed;
-    }
-}
-
 struct Host<'a> {
+    effects: &'a mut Visit,
     access: Option<Page>,
-    locals: ui::Slots,
-    cache: read::Cache,
+    cache: QueryCache,
     pass: Pass,
     root: bool,
     entering: bool,
-    combat: Option<super::techniques::Context<'a>>,
+    combat: Option<super::techniques::Combat<'a>>,
     slot_confirmation: Option<usize>,
-    service: Option<ServiceView<'a>>,
-    program: &'a Program,
+    service: Option<Vendor<'a>>,
+    screen: &'a InstalledScreen,
     menu: &'a mut Menu,
-    catalog: &'a Arc<Catalog>,
+    catalog: &'a Catalog,
     key: &'a Key,
     frame: Frame,
     panel: bool,
@@ -305,7 +598,7 @@ struct Assets<'a> {
 }
 
 impl Assets<'_> {
-    fn library(&self, kind: &str) -> Result<&Library, String> {
+    fn library(&self, kind: &str) -> Reply<&Library> {
         if kind == SCREEN_KIND {
             self.menus.or(self.session)
         } else {
@@ -314,26 +607,57 @@ impl Assets<'_> {
         .ok_or_else(|| "no menu library".to_owned())
     }
 
-    fn resolve(&self, declaration: &AssetDeclaration) -> Result<AssetReference, String> {
+    fn resolve(&self, declaration: &AssetDeclaration) -> Reply<AssetReference> {
         self.library(&declaration.kind)?
             .asset_reference(&declaration.kind, &declaration.path)
-            .map_err(|e| e.to_string())
+            .script()
     }
 
-    fn validate(&self, reference: &AssetReference, kind: &str) -> Result<(), String> {
+    fn validate(&self, reference: &AssetReference, kind: &str) -> Reply<()> {
         self.library(kind)?
             .validate_asset_type(kind, reference)
-            .map_err(|e| e.to_string())
+            .script()
     }
 }
 
+/// Both controller and paint tasks run with the same instruction budget
+/// and report the authored call chain through any imported libraries.
+fn run_vm(
+    vm: &mut Vm,
+    host: &mut impl VmHost,
+    memory: &mut Memory,
+    context: impl std::fmt::Display,
+) -> anyhow::Result<RunEvent> {
+    use std::fmt::Write;
+    vm.run(host, memory, 100_000)
+        .map(|result| result.event)
+        .map_err(|error| {
+            let mut message = format!("{context}: {error}");
+            for frame in vm.source_trace(error.pc) {
+                write!(message, "\n  in {}", frame.function).unwrap();
+                if let Some(at) = frame.location {
+                    write!(message, " ({}:{}:{})", at.file, at.line, at.column).unwrap();
+                }
+            }
+            anyhow::Error::msg(message)
+        })
+}
+
+fn literal(program: &Program, index: i32) -> Reply<&str> {
+    let source = program
+        .authored()
+        .and_then(|a| a.strings.get(index as usize));
+    source
+        .map(String::as_str)
+        .ok_or_else(|| "invalid string operand".into())
+}
+
 impl<'a> Host<'a> {
-    fn string(&self, v: &NativeValue) -> Result<&'a str, String> {
-        self.program
-            .authored()
-            .and_then(|a| a.strings.get(v.as_scalar().ok()? as usize))
-            .map(String::as_str)
-            .ok_or_else(|| "invalid string operand".into())
+    fn string(&self, value: &NativeValue) -> Reply<&'a str> {
+        literal(
+            &self.screen.program,
+            value.as_scalar().map_err(|_| "invalid string operand")?,
+        )
     }
 
     fn assets(&self) -> Assets<'_> {
@@ -343,40 +667,39 @@ impl<'a> Host<'a> {
                 .menu
                 .resources
                 .as_ref()
-                .and_then(|r| r.files.library().or(r.session.namespace.as_ref())),
+                .map(|r| r.files.library().unwrap_or(&r.session.namespace)),
         }
     }
 
-    fn navigate(&mut self, transition: Transition) -> Result<(), String> {
-        self.require_writable()?;
-        if !matches!(self.transition, Transition::Stay) {
-            return Err("multiple menu transitions in one pass".into());
-        }
+    fn navigate(&mut self, transition: Transition) -> Reply<()> {
+        self.writable()?;
+        reject!(
+            !matches!(self.transition, Transition::Stay),
+            "multiple menu transitions in one pass"
+        );
         self.transition = transition;
         Ok(())
     }
 
-    fn require_plain_screen(&self) -> Result<(), String> {
-        if self
-            .program
-            .authored()
-            .is_some_and(|module| module.screen.is_some())
-        {
-            return Err("typed screens return their result from run()".into());
-        }
+    fn require_plain_screen(&self) -> Reply<()> {
+        reject!(
+            catalog::interface(&self.screen.program).is_some(),
+            "typed screens return their result from run()"
+        );
         Ok(())
     }
 
-    fn require_writable(&mut self) -> Result<(), String> {
-        if self.menu.busy || self.pass == Pass::Layout {
-            return Err("menu changes outside an input update".into());
-        }
+    fn writable(&mut self) -> Reply<&mut Self> {
+        reject!(
+            self.menu.busy || self.pass == Pass::Layout,
+            "menu changes outside an input update"
+        );
         // A task mutating gameplay before its first yield has chosen the
         // standalone lifecycle. It cannot retroactively declare a layout.
         if self.pass == Pass::Start {
             self.pass = Pass::Inline;
         }
-        Ok(())
+        Ok(self)
     }
 
     fn service_available(&self, service: Service) -> bool {
@@ -385,7 +708,7 @@ impl<'a> Host<'a> {
             && self.menu.supports_service(service, self.combat)
     }
 
-    fn require_service(&self, service: Service) -> Result<(), String> {
+    fn require_service(&self, service: Service) -> Reply<()> {
         self.service_available(service)
             .then_some(())
             .ok_or_else(|| format!("{service:?} service unavailable on {}", self.key))
@@ -393,33 +716,31 @@ impl<'a> Host<'a> {
 
     // Field scripts can edit in one pass. Battle must finish layout before
     // accepting a draft or committing its effects to the encounter.
-    fn require_edit(&mut self) -> Result<(), String> {
+    fn editing(&mut self) -> Reply<&mut Self> {
         if self.menu.in_battle() {
-            self.require_update()?;
+            self.updating()?;
         }
-        self.require_writable()
+        self.writable()
     }
 
-    fn stage_service(&mut self, service: Service) -> Result<(), String> {
+    fn stage_service(&mut self, service: Service) -> Reply<&mut Menu> {
         self.require_service(service)?;
         if self.menu.in_battle() {
-            self.require_update()?;
-            if self.menu.scripts.edited_service.is_some() {
-                return Err("only one battle transaction per update".into());
-            }
-            self.menu.scripts.edited_service = Some(service);
+            self.updating()?;
+            reject!(
+                self.effects.service.is_some(),
+                "only one battle transaction per update"
+            );
+            self.effects.service = Some(service);
         }
         self.stage_party()
     }
 
-    fn stage_party(&mut self) -> Result<(), String> {
-        self.require_writable()?;
+    fn stage_party(&mut self) -> Reply<&mut Menu> {
+        self.writable()?;
         self.cache = Default::default();
-        if !self.menu.has_party() {
-            return Err("no menu party".into());
-        }
-        self.menu.stage_party();
-        Ok(())
+        reject!(!self.menu.has_party(), "no menu party");
+        Ok(self.menu)
     }
 }
 
@@ -429,13 +750,13 @@ impl Menu {
     pub fn supports_service(
         &self,
         service: Service,
-        combat: Option<super::techniques::Context<'_>>,
+        combat: Option<super::techniques::Combat<'_>>,
     ) -> bool {
         if self.resources.is_none() {
             return false;
         }
         if let Some(commands) = &self.scripts.battle {
-            let Some(super::techniques::Context::Battle { battle, actors, .. }) = combat else {
+            let Some(super::techniques::Combat { battle, actors, .. }) = combat else {
                 return false;
             };
             return !actors.is_empty()
@@ -462,78 +783,22 @@ impl Menu {
             _ => self.resources.is_some() && self.checkpoint.is_some(),
         }
     }
-
-    pub(super) fn stage_party(&mut self) {
-        if self.scripts.pending_edit.is_none() {
-            self.scripts.pending_edit = Some(Box::new(PartySnapshot {
-                party: self.party().clone(),
-                random: self
-                    .checkpoint
-                    .as_ref()
-                    .map(|c| c.progress().gameplay_random),
-                changed: self.party_changed,
-            }));
-        }
-    }
 }
 
-macro_rules! menu_modules {
-    ($api:ident; $($module:ident),*) => {{
-        $(let $api = $module::bind($api);)*
-        $api
-    }};
-}
+menu_vm! { Host |h| { ui: h.frame.ui, assets: h.assets(), texts: Some(&mut h.texts) }
+    const AUTHORED_NATIVES: NativeBindings<Self> = controller_bindings();
 
-impl VmHost for Host<'_> {
-    fn text_store(&mut self) -> Option<&mut symphonia_script::stdlib::TextStore> {
-        Some(&mut self.texts)
+    fn call_screen(&mut self, screen: &AssetReference, request: ScreenRequest) -> Reply<()> {
+        let key = Key::new(&screen.key).script()?;
+        self.navigate(Transition::Visit(key, Entry::Push, Some(request)))
     }
 
-    const AUTHORED_NATIVES: NativeBindings<Self> = {
-        let api = read::bindings();
-        menu_modules!(api;
-            controls, page, ui, gameplay, painting, service, navigation, slots,
-            items, tech, status, ex_skill, cooking, unison, strategy, rename,
-            customize, catalogue, synopsis, grade_shop,
-            crafting, shop, casino, title, battle, equip
-        )
-    };
-
-    fn load_menu_state(&self, slot: &State) -> Result<Option<i32>, String> {
-        Ok(if slot.scope == StateScope::Instance {
-            self.locals.read(slot)
-        } else {
-            self.menu.ui.read(slot)
-        })
-    }
-
-    fn call_screen(
-        &mut self,
-        screen: &AssetReference,
-        request: ScreenRequest,
-    ) -> Result<(), String> {
-        let key = Key::new(&screen.key).map_err(|error| error.to_string())?;
-        self.navigate(Transition::Push(key, Some(request)))
-    }
-
-    fn store_menu_state(&mut self, slot: &State, value: i32) -> Result<(), String> {
+    fn store_menu_state(&mut self, slot: &State, value: i32) -> Reply<()> {
         self.store_slot(slot, value)
     }
 
-    fn load_state(&self, name: &str) -> Result<Option<NativeValue>, String> {
-        Ok(self
-            .menu
-            .checkpoint
-            .as_ref()
-            .and_then(|cp| cp.progress().script_state.get(name))
-            .cloned())
-    }
-
-    fn resolve_asset(&self, declaration: &AssetDeclaration) -> Result<AssetReference, String> {
-        self.assets().resolve(declaration)
-    }
-
-    fn validate_asset(&self, reference: &AssetReference, kind: &str) -> Result<(), String> {
-        self.assets().validate(reference, kind)
+    fn load_state(&self, name: &str) -> Reply<Option<NativeValue>> {
+        let saved = self.menu.progress();
+        Ok(saved.and_then(|p| p.script_state.get(name)).cloned())
     }
 }

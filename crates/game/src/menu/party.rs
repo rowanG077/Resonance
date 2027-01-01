@@ -1,18 +1,64 @@
 use super::*;
+use resonance_content::session::SessionData;
+use resonance_events::{SavedProgress, party::Party};
 
 impl Menu {
-    pub fn party(&self) -> &resonance_events::party::Party {
-        self.scripts
-            .draft
-            .as_deref()
-            .unwrap_or_else(|| &self.checkpoint.as_ref().unwrap().progress().party)
+    pub(super) fn progress(&self) -> Option<&SavedProgress> {
+        self.checkpoint.as_ref().map(Checkpoint::progress)
     }
 
-    pub(crate) fn party_mut(&mut self) -> &mut resonance_events::party::Party {
+    /// Field unlocks are always evaluated against the checkpoint. A battle
+    /// roster is a draft and cannot grant access to new field services.
+    pub(super) fn field_state(&self) -> Option<(&SavedProgress, &menu_data::MenuData)> {
+        Some((self.progress()?, &self.resources.as_ref()?.session.rules))
+    }
+
+    pub(super) fn data(&self) -> &menu_data::MenuData {
+        &self.resources.as_ref().unwrap().session.rules
+    }
+
+    pub fn party(&self) -> &Party {
         self.scripts
             .draft
-            .as_deref_mut()
+            .as_ref()
+            .unwrap_or_else(|| &self.progress().unwrap().party)
+    }
+
+    pub(crate) fn party_mut(&mut self) -> &mut Party {
+        self.scripts
+            .draft
+            .as_mut()
             .unwrap_or_else(|| &mut self.checkpoint.as_mut().unwrap().progress_mut().party)
+    }
+
+    /// Only accepted edits dirty the draft. The immutable session and the
+    /// active party always belong to the same admitted screen.
+    pub(super) fn edit_party(
+        &mut self,
+        edit: impl FnOnce(&mut Party, &SessionData) -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        let session = self.resources.as_ref().unwrap().session.clone();
+        let changed = edit(self.party_mut(), &session)?;
+        self.party_changed |= changed;
+        Ok(changed)
+    }
+
+    /// Both field casts and inventory actions report a sound on success.
+    /// A rejected choice keeps the menu live, including an optional notice.
+    pub(super) fn field_action(
+        &mut self,
+        action: impl FnOnce(&mut Party, &SessionData) -> Result<Option<ServiceCue>, String>,
+    ) -> i16 {
+        let mut cue = ServiceCue::Error;
+        let result = self.edit_party(|party, session| {
+            let sound = action(party, session)?;
+            cue = sound.unwrap_or(ServiceCue::Error);
+            Ok(sound.is_some())
+        });
+        if let Err(message) = result {
+            self.notice = Some(message);
+        }
+        cue.raw()
     }
 
     pub(crate) fn has_party(&self) -> bool {
@@ -24,15 +70,9 @@ impl Menu {
     }
 
     pub(super) fn clamp_party_view(&mut self) {
-        if let Some(checkpoint) = &self.checkpoint {
-            self.character = self.character.min(
-                checkpoint
-                    .progress()
-                    .party
-                    .formation
-                    .len()
-                    .saturating_sub(1),
-            );
+        if let Some(progress) = self.progress() {
+            let count = progress.party.formation.len();
+            self.character = self.character.min(count.saturating_sub(1));
         }
     }
 }

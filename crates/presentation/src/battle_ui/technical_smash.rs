@@ -47,24 +47,18 @@ impl Notice {
             } else {
                 heading
             };
-            text::italic(
-                batch,
+            batch.caption(
                 font,
                 &captions.technical_smash,
                 [x + offset[0], 40. + offset[1]],
-                [16., 22.],
-                13.,
-                10.,
+                ([16., 22.], 13., 10.),
                 colors,
             )?;
-            text::italic(
-                batch,
+            batch.caption(
                 font,
                 &format!("{total}%"),
                 [x + 160. + offset[0], 60. + offset[1]],
-                [20., 28.],
-                18.,
-                10.,
+                ([20., 28.], 18., 10.),
                 colors,
             )?;
         }
@@ -85,14 +79,11 @@ impl Notice {
             }
             let scale = text::fit_columns(label, 10);
             for (offset, colors) in [(2., [[0, 0, 64, alpha / 2]; 2]), (0., detail)] {
-                text::italic(
-                    batch,
+                batch.caption(
                     font,
                     label,
                     [x + 16. + offset, y + offset],
-                    [14. * scale, 18.],
-                    13. * scale,
-                    8.,
+                    ([14. * scale, 18.], 13. * scale, 8.),
                     colors,
                 )?;
             }

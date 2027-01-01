@@ -59,21 +59,14 @@ impl Bounds {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use resonance_content::observe;
 
     fn bounds(names: &[&str], excluded: &[usize]) -> Bounds {
-        Bounds::prepare(&Skeleton {
-            bones: names
-                .iter()
-                .enumerate()
-                .map(|(index, name)| resonance_content::animation::Bone {
-                    shadow_bounds: !excluded.contains(&index),
-                    name: (*name).into(),
-                    parent: None,
-                    parent_transform: None,
-                    bind: Default::default(),
-                })
-                .collect(),
-        })
+        let mut rig = Skeleton::roots(names.iter().copied());
+        for &index in excluded {
+            rig.bones_mut()[index].shadow_bounds = false;
+        }
+        Bounds::prepare(&rig)
     }
 
     fn point(x: f32, y: f32, z: f32) -> Matrix {
@@ -143,13 +136,12 @@ mod tests {
         let world =
             Mat4::from_translation(Vec3::new(100., 0., -20.)) * Mat4::from_scale(Vec3::splat(2.));
         let (position, radius) = bounds.sample(world, &bones, 0.75, 1.1).unwrap();
-        assert_eq!(position, [100., 1.1, -20.]);
-        assert_eq!(bounds.center(world, &bones), Some([100., 6., -20.]));
-        assert_eq!(radius, 16.);
-        assert_eq!(bounds.sample(world, &bones, 0., 1.1).unwrap().1, 10.);
-        assert_eq!(
-            bounds.sample(Mat4::IDENTITY, &[point(0., 0., 0.); 3], 1., 1.1),
-            None
+        observe!("scaled body above the floor";
+            position => [100., 1.1, -20.];
+            bounds.center(world, &bones) => Some([100., 6., -20.]);
+            radius => 16.;
+            bounds.sample(world, &bones, 0., 1.1).unwrap().1 => 10.;
+            bounds.sample(Mat4::IDENTITY, &[point(0., 0., 0.); 3], 1., 1.1) => None;
         );
     }
 }

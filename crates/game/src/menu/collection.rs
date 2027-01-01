@@ -3,7 +3,7 @@ use super::*;
 impl Menu {
     fn collection_entries(&self, category: usize) -> impl Iterator<Item = (usize, bool)> {
         let party = self.party();
-        let data = &self.resources.as_ref().unwrap().data;
+        let data = self.data();
         data.items
             .iter()
             .enumerate()
@@ -31,7 +31,7 @@ impl Menu {
                 items.push(menu_data::ui_handle(id).expect("admitted item table"));
             }
         }
-        self.sort_items(&mut items, category);
+        self.sort_inventory(&mut items, Some(category));
         (items, total)
     }
 }

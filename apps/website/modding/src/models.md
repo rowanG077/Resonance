@@ -58,11 +58,19 @@ Model textures also accept names such as `paint#coat`. Put the whole image
 in `media/paint/coat.ktx2` and use `"paint#coat"` in the model's `textures`
 list. A sprite region from an effect sheet cannot serve as a model texture.
 
-Check each part's own settings as well as `shared`. A part can replace
-the whole shared list of `textures`, `clips`
-or `secondary_motion`. An explicit `[]` clears an inherited list.
+Each part has its own lists of `textures`, `clips` and `secondary_motion`.
+Omitted lists start empty. To change the same setting on a body and its
+outline, edit both entries or loop over the parts in a script patch.
 Preserve slot and part order where an attachment or animation addresses
 a numbered part.
+
+The native selector table in `bindings/field-models.jsonc` distinguishes
+resident actors from standalone archive slots. A standalone slot below 53
+uses `0x24000000 + slot` in that table. For example, Noishe keeps selector
+`32` and the separate object in slot 32 has selector `603979808`. Refer to
+each model by its own name in a script, for example
+`library.field_models["models/field/unidentified/standalone-model-32"]`.
+A field-local slot still takes priority when the original script requests it.
 
 ## Bind a greeting
 
@@ -127,8 +135,8 @@ Traveller, or keep the dedicated save and mod together.
 ## Parts and visibility
 
 A field's `actors.jsonc` lists individual model keys, reusable groups and
-local entries in `models`. Check `native_models` and `local_resources`
-when a field overrides a shared selector. A local entry like this one
+local entries in `models`. An entry can include a numeric `selector`
+to override a shared route. Check `local_resources` for field-only IDs. A local entry like this one
 starts with all geometry visible.
 
 ```json
@@ -155,15 +163,15 @@ if it needs different geometry.
 
 ## Materials and draw order
 
-Open the Nobleman model and find this entry in the first part's
-`materials`. It applies texture 0 from `shared.textures` to four meshes.
+The position of each entry in `materials` is the GLB mesh index. Each
+mesh has one entry and each entry needs a `draw_order`. For example,
+the fourth entry in the first part of the Nobleman model selects texture
+0 from the part's `textures` list for mesh 3.
 
 ```json
-{"blend":true,"color":{"texture":0},"draw_order":[7,8,9,10],"meshes":[3,4,5,6]}
+{"blend":true,"color":{"texture":0},"draw_order":7}
 ```
 
-Assign every GLB mesh index exactly once. Each `draw_order` value pairs
-with a mesh in the same position and defaults to that mesh's index.
 Lower numbers draw first. Preserve Steam's draw groups when changing
 materials. A translucent foreground that writes depth can hide a layer
 drawn later. If an editor rearranges meshes, update the assignments and
@@ -184,7 +192,9 @@ Some imported repeating textures have expanded edges. Keep their per-axis
 `scale` fractions when [repainting](interface.md#textures-and-palettes).
 The mesh already includes the adjustment and animated offsets follow it.
 
-Physical geometry uses grouped `draws`. A `node` names a joint. Each
+Physical geometry has one row per draw in `draws`. Give the row an explicit
+`draw_order` and a GLB `mesh` index. Omit `mesh` for an empty draw that
+only sets material state. A `node` names a joint. Each
 `recipe` runs in order from vertex color and can multiply, replace,
 decal, blend, add or subtract textures, apply a default-view texture or
 multiply by vertex color again. Omit the recipe for vertex color alone.
@@ -222,7 +232,20 @@ determines whether its model attaches as a weapon or shield. Omit
 
 One UV unit spans the image. A scene part or preview's
 `texture_animations` can pair a `texture` with a `sequence` of offsets.
-Use one segment or a list of segments. The selected clock supplies ticks.
+Write the sequence as a list, even for one segment. The selected clock
+supplies ticks. For example, this layer holds its first offset for twenty
+ticks before starting to scroll.
+
+```json
+{
+  "texture": 0,
+  "interpolation": "scroll",
+  "sequence": [
+    {"kind":"hold","ticks":20},
+    {"kind":"scroll","ticks":1000,"step":[0.001,0.001]}
+  ]
+}
+```
 
 | Segment | Result |
 | --- | --- |

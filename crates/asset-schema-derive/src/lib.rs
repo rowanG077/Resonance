@@ -347,6 +347,27 @@ pub fn asset_schema(input: TokenStream) -> TokenStream {
         .into()
 }
 
+mod asset;
+
+/// Declare one editable asset type for both Serde and the script schema.
+///
+/// Alongside extra derives, `strict` rejects unknown fields, `snake_case`
+/// names enum variants, and `kind` tags snake-case variants by kind.
+/// `omit_none` omits absent Option fields. `sparse(a, b)` omits empty or
+/// default values and supplies defaults on input. Bare `sparse` applies
+/// that rule to all named fields except `#[required]` and fields with explicit
+/// Serde annotations. For settings structs, `overrides` uses each field's
+/// value in the default struct for both missing input and output omission.
+/// Use `#[initial(value)]` to give an individual field a nonzero default.
+/// `defaults` implements Rust Default from those same field initializers,
+/// without requiring Default for unused generic parameters.
+#[proc_macro_attribute]
+pub fn asset(attr: TokenStream, input: TokenStream) -> TokenStream {
+    asset::expand(attr.into(), input.into())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
 mod try_map;
 
 #[proc_macro_derive(TryMap)]
@@ -356,22 +377,14 @@ pub fn try_map(input: TokenStream) -> TokenStream {
         .into()
 }
 
-mod native_abi;
+mod catalogue;
 
-/// Define the retail native dispatch IDs and script-visible procedure signatures together.
-#[proc_macro_attribute]
-pub fn native_abi(attr: TokenStream, input: TokenStream) -> TokenStream {
-    parse_macro_input!(attr as syn::parse::Nothing);
-    native_abi::expand(parse_macro_input!(input as syn::ItemTrait))
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
-}
-
-mod known_id;
-
-#[proc_macro_derive(KnownId, attributes(resource, index_base, index_lookup))]
-pub fn known_id(input: TokenStream) -> TokenStream {
-    known_id::expand(parse_macro_input!(input as DeriveInput))
+/// Define anchored runs of game IDs with a shared resource naming rule.
+/// A star expands the base name once per ID with a four-digit suffix.
+/// Individual publication names can override the rule with `= "path"`.
+#[proc_macro]
+pub fn catalogue(input: TokenStream) -> TokenStream {
+    catalogue::expand(input.into())
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }

@@ -1,6 +1,6 @@
 //! Disposable preview animation and dynamics, after the committed solver step.
 use super::*;
-use crate::sparse_animation::affine::{Helper, Locals, PoseEndpoint, apply_poses};
+use crate::sparse_animation::affine::{ActorFrame, PoseEndpoint, Poses};
 
 #[derive(Default)]
 pub(super) struct Cache {
@@ -8,17 +8,16 @@ pub(super) struct Cache {
     poses: Vec<PoseEndpoint>,
 }
 
-#[allow(clippy::type_complexity)]
 pub(super) fn present(
-    state: State,
+    state: Option<Res<crate::new_game::Session>>,
     mut viewer: ResMut<Viewer>,
     mut prediction: Option<ResMut<crate::field_view::Prediction>>,
     rigs: Query<&crate::secondary_motion::Rig>,
-    mut workspace: Local<crate::sparse_animation::affine::PoseWorkspace>,
-    mut transforms: ParamSet<(Helper, (Query<&mut Transform>, ResMut<Locals>))>,
+    mut poses: Poses,
     mut surfaces: ResMut<Assets<Surface>>,
+    batches: Query<&Batch>,
 ) {
-    let Some(menu) = state.menu() else {
+    let Some(menu) = state.as_deref().and_then(|s| s.menu()) else {
         return;
     };
     let Some(current) = menu.preview() else {
@@ -39,93 +38,57 @@ pub(super) fn present(
     };
     let (a, b) = (preview_camera(current), preview_camera(next));
     let alpha = prediction.alpha;
-    let camera = Transform {
-        translation: a.translation.lerp(b.translation, alpha),
-        rotation: a.rotation.slerp(b.rotation, alpha),
-        ..a
-    };
+    let camera = crate::sparse_animation::affine::interpolate(a, b, alpha);
     let opacity = (f32::from(current.opacity)
         + (f32::from(next.opacity) - f32::from(current.opacity)) * alpha)
         / 255.;
-    let Some(root) = viewer.parts.first().and_then(|part| part.root) else {
+    let Some(root) = viewer.parts().first().and_then(Part::root) else {
         return;
     };
     // A rebuilt preview has new entities even if the simulation endpoint is unchanged.
     let key = (prediction.counts()[0], root);
     if viewer.prediction.key != Some(key) {
-        let helper = transforms.p0();
+        let helper = poses.actors.p0();
         let result = prediction.scratch_scene(|scene, _| -> Result<Vec<PoseEndpoint>> {
             let menu = scene.menu().context("preview prediction lost its menu")?;
             let next = menu
                 .preview()
                 .context("preview prediction lost its model")?;
             let overrides = evaluate_behavior(viewer.behavior.as_ref(), menu)?;
-            let model = &viewer
+            let model = viewer
                 .record
                 .as_ref()
-                .context("preview has no prepared model")?
-                .preview;
-            let mut locals = BTreeMap::new();
-            let authored = Locals::default();
+                .context("preview has no prepared model")?;
+            let mut pose = ActorFrame::prediction();
             let mut poses = Vec::new();
-            for (index, part) in viewer.parts.iter().enumerate().filter(|(_, p)| p.ready) {
-                let Some(root) = part.root else {
+            for (index, part) in model.parts.iter().enumerate() {
+                let Some(instance) = &part.instance else {
                     continue;
                 };
                 let transform = part.sample_pose(next, model, &overrides, index, &mut poses)?;
-                locals.insert(root, transform.into());
-                locals.extend(
-                    part.binding
-                        .0
-                        .iter()
-                        .zip(poses.iter().copied())
-                        .map(|(&(entity, _), pose)| (entity, pose)),
-                );
+                pose.write(instance.root, transform);
+                for ((joint, _), &value) in instance.bones().zip(&poses) {
+                    pose.write(joint, value);
+                }
             }
-            let empty = BTreeMap::new();
-            let mut dynamics = BTreeMap::new();
-            let mut driven = BTreeMap::new();
-            if let Some(primary) = viewer.parts.first().filter(|p| p.ready)
-                && let Some(root) = primary.root
+            if let Some(primary) = model.parts.first()
+                && let Some(root) = primary.root()
                 && let Ok(rig) = rigs.get(root)
             {
-                let roots = primary.clip.map_or(&[][..], |i| {
-                    primary.spec.scene.clips[i].pose_chains.as_slice()
-                });
-                let mut actor = resonance_events::Actor::new(0, [0.; 3]);
-                actor.heading = next.yaw;
-                let mut world = resonance_events::GameWorld::default();
-                world.tick = menu.tick;
-                if let Some(pose) =
-                    rig.predict(&actor, &world, Vec3::splat(model.scale), None, roots, |e| {
-                        Some((
-                            helper
-                                .predicted_global(e, &locals, &authored, &empty, None)
-                                .ok()?,
-                            helper.predicted_has_affine(e, &locals),
-                        ))
-                    })
-                {
-                    for part in viewer
-                        .parts
-                        .iter()
-                        .filter(|p| p.ready && p.spec.attached_to.is_none())
-                    {
-                        if let Some(rig) = part.root.and_then(|root| rigs.get(root).ok()) {
-                            pose.bind(rig, &mut dynamics, &mut driven);
+                let roots = primary.art.pose_chains(primary.clip);
+                if let Some(solved) = pose.predict(&helper, rig, menu.tick, None, None, roots) {
+                    for root in viewer.roots() {
+                        if let Ok(rig) = rigs.get(root) {
+                            pose.bind(rig, &solved);
                         }
                     }
                 }
             }
+            let mut keys: Vec<_> = pose.rows.keys().copied().collect();
+            keys.sort_unstable();
             Ok(helper
-                .pose_endpoints(
-                    locals.keys().copied(),
-                    &locals,
-                    &authored,
-                    &dynamics,
-                    &driven,
-                )
-                .collect::<Result<Vec<_>, _>>()?)
+                .pose_endpoints(keys.into_iter(), &pose)
+                .collect::<Result<_, _>>()?)
         });
         let output = match result.transpose() {
             Ok(Some(output)) => output,
@@ -139,25 +102,19 @@ pub(super) fn present(
         viewer.prediction.poses.clone_from(&output);
         viewer.prediction.key = Some(key);
     }
-    apply_poses(
-        &viewer.prediction.poses,
-        alpha,
-        &mut transforms,
-        &mut workspace,
-    );
-    let (mut nodes, _) = transforms.p1();
+    poses.apply(&viewer.prediction.poses, alpha);
+    let (mut nodes, _) = poses.actors.p1();
     if let Ok(mut transform) = nodes.get_mut(viewer.camera) {
         *transform = camera;
     }
-    for part in viewer.parts.iter().filter(|p| p.ready) {
-        for (i, handle) in part.materials.iter().enumerate() {
-            if let Some(mut s) = surfaces.get_mut(handle) {
-                s.tint.w = opacity
-                    * part
-                        .spec
-                        .scene
-                        .outline_color_for(&part.spec.scene.materials[i])
-                        .map_or(1., |c| f32::from(c[3]) / 255.);
+    for part in viewer.parts() {
+        let Some(batch) = part.root().and_then(|root| batches.get(root).ok()) else {
+            continue;
+        };
+        for (slot, material) in batch.slots.iter().zip(&part.art.spec.scene.materials) {
+            if let Some(mut s) = surfaces.get_mut(&slot.material) {
+                let alpha = opacity * part.art.outline_tint(material).w;
+                crate::materials::update_surface!(s,tint:s.tint.truncate().extend(alpha));
             }
         }
     }

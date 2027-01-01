@@ -1,0 +1,16 @@
+result = native::start_battle_simple(u16(4),13,0); result = 4;	formation_id: u16(battle::FormationId::Vidarr)	result = 4;
+result = native::create_particle(u16(25),s32(32767),73,491,-1,10,20,30,50,255,-8,33,8); result = 25;	sprite: u16(scenario::ParticleRecipe::FallingLeaf)	result = 25;
+native::configure_actor_bone_translation(999996,u16(2),84,s32(73),u16(491),s16(-1),0);	controller_slot: u16(scenario::BoneControllerSlot::Slot2)	s32(73)
+result = native::create_effect_object(32,60,0,0,0,3,4,0,199,25,200,-1,34,0);	sprite: scenario::ParticleRecipe::TextureSlot0	speed_percent: 199
+native::wait_actor_animation_frame(4,(2 + 1));	actor_id: characters::CharacterId::Raine	frame: 2 + 1
+native::snapshot_party((0 + 1)); native::snapshot_party(memory::i16[0x814]);	encoded(scenario::PartySnapshotOperation::Clear, 0 + 1)	operation: memory::i16[0x0814]
+result = native::configure_screen_copy(s16(2),native::random_mod(2));	command: s16(scenario::ScreenCopyCommand::ReadPass0Depth)	depth_hundredths: native::random_mod(
+result = native::remove_party_member(1); result = native::configure_monster_knowledge(36,1);	characters::CharacterId::Lloyd	monsters::MonsterId::Zombie
+native::adjust_party_vitals((3 + 1)); native::add_gald(s16(-1));	encoded(scenario::PartyVitalsMode::RestoreHp10Percent, 3 + 1)	s16(-1)
+result = native::read_result_register(u16(1)); result = 1;	register: u16(scenario::ResultRegister::Slot1)	result = 1;
+native::create_scene_actor(4,u16(363),s32(13),s16(-1),90,u16(363),0,1);	resource: u16(resources::FieldModelId::SorcerersRingStation)	actor_id: 4
+native::spawn_collision_actor(-100,0,0,0,13,u16(363),0,0);	resource: u16(resources::FieldModelId::SorcerersRingStation)	actor_id: -100
+result = native::configure_figurine(u16(0),s16(50)); result = 50;	figurine_id: s16(figurines::FigurineId::FrankBrunel)	result = 50;
+native::configure_rendering(128,u16(1)); native::configure_rendering(memory::i32[0x0810],1);	value: u16(scenario::RenderingToggle::Enabled)	command: memory::i32[0x0810], value: 1
+native::configure_actor_animation(1,-1,12,1,0); native::set_actor_animation_flags(1,s16(0));	flags: scenario::AnimationFlag::None	flags: s16(scenario::AnimationControl::Resume)
+native::preload_voice_bank(655446,u16(0)); result = 655446;	voice_archive(resources::VoiceArchiveReference::EventScenes001Through009, 86)	result = 655446;

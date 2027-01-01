@@ -68,8 +68,7 @@ class ArteTraceTests(unittest.TestCase):
     def test_enemy_physical_and_spell_release_keep_named_tracks_and_observed_selectors(self):
         strike, rain = "battle/artes/test/strike", "battle/artes/test/rain"
         release = dict(release_spell=dict(technique=rain, slot="primary"))
-        track = dict(physical=dict(callbacks=dict(arte=strike),
-                                   attack=dict(events=[[1, release], [2, release]])))
+        track = dict(attack=dict(physical=dict(arte=strike), events=[[1, release], [2, release]]))
         with patch.object(bridge, "ContentSnapshot") as content:
             snapshot = content.return_value
             originals = {"bindings/unison-artes.jsonc": {strike:77, rain:214}}
@@ -135,7 +134,7 @@ class ArteTraceTests(unittest.TestCase):
         ground = dict(events=[[29, dict(ground_projectiles=dict(definitions=[{}, {}]))]])
         self.assertEqual(enemy_artes.distinct_ground_targets([
             None, "leave_arena", dict(attack=dict(events=[]))]), 1)
-        for execution in [dict(attack=ground), dict(physical=dict(attack=ground))]:
+        for execution in [dict(attack=ground), dict(attack=dict(ground, physical=dict(arte="strike")))]:
             self.assertEqual(enemy_artes.distinct_ground_targets([execution]), 2)
 
     def test_enemy_approach_replays_observed_selection_instead_of_initial_target(self):
@@ -880,7 +879,7 @@ class ArteTraceTests(unittest.TestCase):
         item_setup.update(target=1, requested_target=1)
         item_row = dict(bound, actor_0_support_target=setup["initial_battle"]["actors"][0]["address"])
         item_events = [[28, dict(use_item=dict(item="items/apple-gel", party=False))]]
-        physical = dict(physical=dict(attack=dict(events=item_events)))
+        physical = dict(attack=dict(physical=dict(arte="strike"), events=item_events))
         result = bridge.normalize(dict(id="enemy:209:1", native_execution=physical),
                                   [item_row], item_setup, {}, {"selected": 123}, None)
         self.assertEqual(result["setup"]["target"], 0)
@@ -1345,7 +1344,7 @@ class ArteTraceTests(unittest.TestCase):
     def test_authored_uv_sums_preserve_ranges_and_shared_draws(self):
         terms = [dict(min=1, max=97, step=32, draw=1),
                  dict(min=0, max=96, step=32, draw=2)]
-        birth = dict(sums=[dict(field=dict(kind="uv", axis=0), terms=terms)])
+        birth = dict(uv=[terms, None, None, None])
         bank = dict(declarations=[bytes(24)], roots=[100], metadata=dict(programs=[[
             dict(operation=dict(kind="spawn", particle=0, birth=birth))]]))
         live = bytearray(24)
@@ -1364,7 +1363,7 @@ class ArteTraceTests(unittest.TestCase):
         rectangle = struct.pack(">4H", 1, 161, 30, 30)
         bank["declarations"] = [raw]
         bank["uv_descriptors"] = bytes([4, 0]) + rectangle
-        birth["uv"] = [dict(min=97, max=97)]
+        birth["uv"] = [dict(min=97, max=97), terms, None, None]
         live = raw[:24]
         live[8:16] = rectangle
         self.assertEqual(bridge.declaration_matches(bank, live, 100, initialized=True, age=1), [0])

@@ -1,10 +1,8 @@
 //! Stored-scene benefits may accompany an attack or stand alone.
 use super::PatternOrigin;
-use crate::battle_conditions::Condition;
-use serde::{Deserialize, Serialize};
+use crate::battle_conditions::{Buff, Condition, Cure};
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict, Copy, PartialEq)]
 pub enum RecoveryTargets {
     Target,
     /// The ally chosen when the spell placed its scene.
@@ -24,10 +22,7 @@ pub enum RecoveryTargets {
     },
 }
 
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, Default, PartialEq)]
 pub enum RecoveryEffectPlacement {
     /// Recipient-owned center effect, scaled to the recipient. Group pulses use its heading.
     #[default]
@@ -42,8 +37,7 @@ pub enum RecoveryEffectPlacement {
     RecipientFacingCenterUnscaled,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse(defeat_caster, placement, aid_response), omit_none, strict)]
 pub struct Recovery {
     /// Zero is scene initialization. Active callback age zero is tick one.
     pub ticks: Vec<u16>,
@@ -54,25 +48,29 @@ pub struct Recovery {
     /// Apply in order to each recipient, sharing one flash and effect.
     pub benefits: Vec<RecoveryBenefit>,
     /// Pay the caster's life once before resolving recipients.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub defeat_caster: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipient: Option<RecipientEffect>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub placement: RecoveryEffectPlacement,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_member: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ring: Option<RecoveryRing>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub aid_response: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flash: Option<[u8; 3]>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict, omit_none, Copy, PartialEq)]
 pub enum RecoveryBenefit {
+    /// An inspection binds its common effects before the recipient visit.
+    #[serde(skip)]
+    Scan {
+        location: bool,
+    },
+    /// The same status scopes and buffs apply to item effects.
+    Cure {
+        scope: Cure,
+    },
+    Grant {
+        buff: Buff,
+    },
     Hp {
         percent: u8,
         #[serde(default = "crate::defaults::enabled")]
@@ -94,11 +92,6 @@ pub enum RecoveryBenefit {
         percent: u8,
         updates: u16,
     },
-    /// Prevent enemy hit contacts without changing the recipient's action clock.
-    Invulnerable {
-        duration: u16,
-    },
-    CureAll,
     Resurrect {
         percent: u8,
     },
@@ -110,36 +103,31 @@ pub enum RecoveryBenefit {
     Revive {
         fallen_hp: u8,
     },
-    /// Multiplies physical attack and defense after ordinary stat changes.
-    PhysicalBoost {
-        percent: u8,
-        duration: u16,
-    },
     ReviveByDistance(DistanceRecovery),
-    /// Clear ailments and temporary item boosts while preserving blessings.
-    Cleanse,
-    Cure {
-        magical: bool,
-    },
-    Barrier {
-        magical: bool,
-        duration: u16,
-    },
     Stat {
         condition: Condition,
         percent: u8,
         /// Omit for a boost that lasts until removed or battle ends.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         duration: Option<u16>,
     },
     DefenseDown {
         amount: i16,
         chance: u8,
         /// Omit for a penalty that lasts until removed or battle ends.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         duration: Option<u16>,
         tint: [u8; 3],
     },
+}
+
+impl From<Cure> for RecoveryBenefit {
+    fn from(scope: Cure) -> Self {
+        Self::Cure { scope }
+    }
+}
+impl From<Buff> for RecoveryBenefit {
+    fn from(buff: Buff) -> Self {
+        Self::Grant { buff }
+    }
 }
 
 impl RecoveryBenefit {
@@ -148,15 +136,18 @@ impl RecoveryBenefit {
         use Condition::{AttackUp, DefenseUp, LongChant, MagicAttackUp, ShortChant};
         Some(match self {
             Self::Stop { duration: 0 }
-            | Self::Invulnerable { duration: 0 }
-            | Self::PhysicalBoost { duration: 0, .. }
+            | Self::Grant {
+                buff: Buff::Invulnerable { duration: 0 } | Buff::PhysicalBoost { duration: 0, .. },
+            }
             | Self::DefenseDown {
                 duration: Some(0), ..
             }
             | Self::Stat {
                 duration: Some(0), ..
             } => "benefit duration must be positive",
-            Self::PhysicalBoost { percent: 0, .. }
+            Self::Grant {
+                buff: Buff::PhysicalBoost { percent: 0, .. },
+            }
             | Self::HpByDistance { percent: 0, .. }
             | Self::Stat { percent: 0, .. } => "benefit percent must be positive",
             Self::ReviveByDistance(DistanceRecovery {
@@ -198,8 +189,7 @@ impl RecoveryBenefit {
 
 /// Subtract one point per full horizontal step. Below the threshold the
 /// callback replaces the result with a fixed percentage, even if higher.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq)]
 pub struct DistanceRecovery {
     pub percent: u8,
     pub distance_step: u16,
@@ -207,7 +197,7 @@ pub struct DistanceRecovery {
     pub far_percent: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy, PartialEq)]
 #[serde(tag = "bank", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RecipientEffect {
     Scene { member: u16 },
@@ -215,16 +205,14 @@ pub enum RecipientEffect {
     Common { member: u16 },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq)]
 pub struct RecoveryRing {
     pub first_member: u16,
     pub first_heading: f32,
     pub heading_step: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq)]
 pub enum RecoveryOrigin {
     Center,
     CasterRoot,

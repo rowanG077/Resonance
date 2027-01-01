@@ -10,7 +10,7 @@ type BattleRoster = [(resonance_battle::ActorId, CharacterKey)];
 #[derive(Clone, Copy, Default)]
 pub struct Projection<'a> {
     kills: Option<&'a BTreeMap<CharacterKey, u16>>,
-    pending: Option<(&'a BattleRoster, &'a [u16])>,
+    pending: Option<(&'a BattleRoster, &'a resonance_battle::Ledger)>,
 }
 
 impl<'a> Projection<'a> {
@@ -30,7 +30,7 @@ impl<'a> Projection<'a> {
         roster: &'a BattleRoster,
         ledger: &'a resonance_battle::Ledger,
     ) -> Self {
-        self.pending = Some((roster, &ledger.kills));
+        self.pending = Some((roster, ledger));
         self
     }
 
@@ -40,7 +40,9 @@ impl<'a> Projection<'a> {
         if let Some((roster, pending)) = self.pending
             && let Some((actor, _)) = roster.iter().find(|(_, member)| member == owner)
         {
-            saved.saturating_add(pending[actor.index()]).min(5_000)
+            saved
+                .saturating_add(pending.achievements[actor].kills)
+                .min(5_000)
         } else {
             saved
         }
@@ -58,7 +60,7 @@ impl<'a> Projection<'a> {
         let mut stats = member.stats(data);
         let bonus = member.equipment[EquipmentSlot::Weapon.index()]
             .as_ref()
-            .and_then(|key| data.items.get(key))
+            .and_then(|key| data.items.get(key).ok())
             .map_or(0, |item| self.weapon_bonus(item, &member.character));
         // Combat adds kills after the ordinary 3000-point equipment cap.
         stats.slash = stats.slash.saturating_add(bonus);
@@ -79,13 +81,12 @@ impl<'a> Projection<'a> {
     pub(crate) fn battle_loadout(
         &self,
         session: &resonance_content::session::SessionData,
-        data: &MenuData,
         member: &Member,
         formation: &[resonance_content::characters::Key],
     ) -> anyhow::Result<crate::battle::party::Loadout> {
         let catalogue = session.catalogue::<resonance_content::characters::Entry>()?;
         let roles = crate::battle::party::native_formation(catalogue, formation)?;
-        let mut loadout = crate::battle::party::loadout(data, member, session)?;
+        let mut loadout = crate::battle::party::loadout(member, session)?;
         loadout.attributes.stats = loadout.battle_stats(
             &roles,
             self.kills.is_some(),
@@ -96,11 +97,18 @@ impl<'a> Projection<'a> {
 
     /// With no selected wielder, report the static item values.
     pub fn equipment(&self, item: &Item, character: Option<&CharacterKey>) -> [i32; 7] {
-        let mut stats = item.equipment_stats.map(i32::from);
+        let stats = item.stats;
         let bonus = i32::from(character.map_or(0, |character| self.weapon_bonus(item, character)));
-        stats[0] += bonus;
-        stats[1] += bonus;
-        stats
+        // The equipment screen consumes its rows in display order.
+        [
+            i32::from(stats.slash) + bonus,
+            i32::from(stats.thrust) + bonus,
+            stats.defense.into(),
+            stats.intelligence.into(),
+            stats.accuracy.into(),
+            stats.evasion.into(),
+            stats.luck.into(),
+        ]
     }
 }
 

@@ -1,57 +1,41 @@
 use super::owned_key;
-use anyhow::{Context as ContextExt, Result, ensure};
-use resonance_content::{
-    battle_stage, diagnostics::Diagnostics, library::Library, prepared::Files,
-};
+use crate::test_support::prelude::*;
+use crate::test_support::required_library;
+use anyhow::{Context as ContextExt, Result};
+use resonance_content::{battle_stage, prepared::Files};
 use resonance_game::battle::{effect_program, stage};
-use std::{collections::BTreeSet, fs, sync::Arc};
+use std::fs;
 #[path = "named_tests/encounter.rs"]
 mod encounter;
-
-fn named_library() -> Result<Library> {
-    let root = std::env::var_os("RESONANCE_TEST_ASSETS")
-        .map(std::path::PathBuf::from)
-        .context("set RESONANCE_TEST_ASSETS to a current named library")?;
-    Library::open(&root, &[])
-}
 
 #[test]
 #[ignore = "requires a complete named library at RESONANCE_TEST_ASSETS; compares all formation bindings and shared battle rule consumers"]
 fn named_shared_battle_rules_bind_original_encounters_and_controls() -> Result<()> {
-    use resonance_content::{battle_rules, battle_ui, menu_data::MenuData};
-    use resonance_game::battle::{encounter, recoil};
-    let library = named_library()?;
-    let mut snapshot = library.snapshot();
-    let rules = battle_rules::capture(&mut snapshot, &|| false)?;
-    let formations = snapshot.capture_catalogue::<battle_rules::Formation>(&|| false)?;
-    ensure!(formations.len() == 1000, "incomplete formation fixture");
-    battle_ui::document::capture(&mut snapshot, &Diagnostics::new(true), &|| false)?;
-    // Menu data reads the gameplay catalogues as well as its own resources.
-    resonance_content::preparation::gameplay(&mut snapshot, &Diagnostics::new(true), &|| false)?;
-    resonance_content::preparation::menu_resources(
-        &mut snapshot,
-        &Diagnostics::new(true),
-        &|| false,
-    )?;
-    let files = Files::from_snapshot(snapshot, || false, Diagnostics::new(true))?;
-    let menu = MenuData::load(&files)?;
+    use resonance_content::{battle_rules, battle_ui};
+    use resonance_game::battle::encounter;
+    let library = required_library()?;
+    let (files, (rules, formations)) = crate::test_support::capture(&library, |s| {
+        let rules = battle_rules::capture(s)?;
+        let formations = library.catalogue::<battle_rules::Formation>()?;
+        (formations.len() == 1000).require("incomplete formation fixture")?;
+        battle_ui::document::capture(s)?;
+        Ok((rules, formations.len()))
+    })?;
+    let formation = |id| library.native_key::<battle_rules::Formation>(id);
+    let enemy = library.native_key::<resonance_content::battle_enemy::document::Entry>(191)?;
+    let missing = format!(
+        "formation {} requires missing enemy {enemy} variant 3",
+        formation(90)?
+    );
     let mut spawns = 0;
     let mut resources = 0;
     let mut unavailable = Vec::new();
-    for id in 0..u16::try_from(formations.len())? {
-        let key = library.native_key::<battle_rules::Formation>(u32::from(id))?;
-        let current = encounter::enemies(&files, menu.monsters()?, std::slice::from_ref(&key));
+    for id in 0..u16::try_from(formations)? {
+        let key = formation(u32::from(id))?;
+        let current = encounter::enemies(&files, std::slice::from_ref(&key));
         let current = match current {
             Err(error) => {
-                assert_eq!(
-                    format!("{error:#}"),
-                    format!(
-                        "formation {} requires missing enemy {} variant 3",
-                        library.native_key::<battle_rules::Formation>(90)?,
-                        library
-                            .native_key::<resonance_content::battle_enemy::document::Entry>(191)?
-                    )
-                );
+                assert_eq!(format!("{error:#}"), missing);
                 unavailable.push(id);
                 continue;
             }
@@ -68,18 +52,15 @@ fn named_shared_battle_rules_bind_original_encounters_and_controls() -> Result<(
     }
     assert_eq!(unavailable, [90]);
     for ids in [[0, 1, 2], [4, 99, 999]] {
-        let keys = ids
-            .map(|id| library.native_key::<battle_rules::Formation>(id))
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
-        let combined = encounter::enemies(&files, menu.monsters()?, &keys)?;
+        let keys = ids.map(formation).into_iter().collect::<Result<Vec<_>>>()?;
+        let combined = encounter::enemies(&files, &keys)?;
         assert!(!combined.spawns.is_empty());
     }
-    let current = recoil::Parameters::load(&files)?;
+    let current = battle_rules::recoil(&files)?;
     for character in 1..=9 {
         let character = library.native_key::<resonance_content::characters::Entry>(character)?;
         for position in 0..=3 {
-            current.guard_recovery_bonus(position, &character)?;
+            current.guard_recovery_bonus(position, &character);
         }
     }
     use resonance_content::battle_profile::RecoilWeight;
@@ -91,10 +72,10 @@ fn named_shared_battle_rules_bind_original_encounters_and_controls() -> Result<(
             RecoilWeight::Heavy,
             RecoilWeight::Grounded,
         ] {
-            current.profile(weight, &profile.traits);
+            resonance_battle::RecoilProfile::resolve(&current, weight, &profile.traits);
         }
     }
-    let techniques = resonance_content::arte::Catalogue::load(&files)?;
+    let techniques = files.artes()?;
     assert!(!techniques.entries().is_empty());
     let art = battle_ui::Art::load(&files)?;
     art.validate()?;
@@ -116,17 +97,15 @@ fn named_choreography_prepares_scene_models_and_scoped_event_bindings() -> Resul
         battle_event::document as events, battle_scene::document as scenes,
         resources::NativeBindings,
     };
-    let library = named_library()?;
+    let library = required_library()?;
     let mut readers = 0;
     let mut models = 0;
     for path in [scenes::TECHNIQUES, scenes::SKILLS] {
         let bindings = library.document::<NativeBindings<scenes::Definition>>(path)?;
-        ensure!(!bindings.is_empty(), "missing scenes in {path}");
+        (!bindings.is_empty()).require_with(|| format!("missing scenes in {path}"))?;
         for (_, key) in bindings.iter() {
-            let diagnostics = Diagnostics::new(true);
-            let mut snapshot = library.snapshot();
-            let (scene, _) = scenes::capture(&mut snapshot, key, &diagnostics, &|| false)?;
-            let files = Files::from_snapshot(snapshot, || false, diagnostics)?;
+            let (files, (scene, _)) =
+                crate::test_support::capture(&library, |s| scenes::capture(s, key))?;
             let bank = effect_program::load(
                 &files,
                 scene
@@ -148,24 +127,14 @@ fn named_choreography_prepares_scene_models_and_scoped_event_bindings() -> Resul
             readers += 1;
         }
     }
-    let mut snapshot = library.snapshot();
-    let diagnostics = Diagnostics::new(true);
-    resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
-    let files = Files::from_snapshot(snapshot, || false, diagnostics)?;
-    let session = resonance_content::session::SessionData::load(&files)?;
-    let party = resonance_events::party::Party::new(&session, Default::default())?;
+    let game = crate::test_support::gameplay(&library)?;
+    let party = resonance_events::party::Party::new(&game.session, Default::default())?;
     let mut poses = 0;
     for id in [2, 3] {
-        let diagnostics = Diagnostics::new(true);
-        let mut snapshot = library.snapshot();
-        let scene = Arc::new(events::capture(
-            &mut snapshot,
-            &library.native_key::<events::Definition>(id)?,
-            &diagnostics,
-            &|| false,
-        )?);
-        let files = Files::from_snapshot(snapshot, || false, diagnostics)?;
-        let prepared = resonance_game::battle::event::Prepared::load(&files, scene)?;
+        let event = library.native_key::<events::Definition>(id)?;
+        let (files, scene) =
+            crate::test_support::capture(&library, |s| events::capture(s, &event))?;
+        let prepared = resonance_game::battle::event::Prepared::load(&files, Arc::new(scene))?;
         let current = prepared.enter(&party)?;
         let current = current.events.resources();
         assert!(!current.bindings.is_empty());
@@ -179,13 +148,20 @@ fn named_choreography_prepares_scene_models_and_scoped_event_bindings() -> Resul
         );
         assert!(!current.models.is_empty());
         for model in current.models.values() {
-            for pose in model.attachments.clips.values() {
+            let rig = model
+                .attachments
+                .as_ref()
+                .context("missing battle actor rig")?;
+            for motion in rig.clips.values() {
                 for name in [model.names.first(), model.names.last()]
                     .into_iter()
                     .flatten()
                 {
+                    let bone = rig.skeleton.bone(name).context("missing attachment bone")?;
                     for tick in [0., 1., 30., 300.] {
-                        pose.sample_matrix(name, tick)?;
+                        let frame =
+                            resonance_content::field::attachments::Inputs::frame(motion, tick);
+                        rig.skeleton.sample_matrix(motion, frame, bone)?;
                         poses += 1;
                     }
                 }
@@ -207,68 +183,45 @@ fn named_party_victories_bind_costumes_without_body_hashes() -> Result<()> {
         battle_model::document as models, battle_victory::document as victories,
     };
     use resonance_game::battle::victory;
-    let library = named_library()?;
-    let selections = (1..=9)
-        .flat_map(|character| {
-            (0..=4)
-                .filter(move |&costume| character != 9 || costume != 4)
-                .map(move |costume| (character, costume))
-        })
-        .collect::<Vec<_>>();
+    let library = required_library()?;
+    let selections = (1..=9).flat_map(|character| {
+        (0..=4)
+            .filter(move |&costume| character != 9 || costume != 4)
+            .map(move |costume| (character, costume))
+    });
 
     let mut total = 0;
     for (character, costume) in selections {
-        let diagnostics = Diagnostics::new(true);
-        let mut snapshot = library.snapshot();
         let owner = library.native_key::<resonance_content::characters::Entry>(character.into())?;
-        let selected_costume = owned_key::<resonance_content::costumes::Entry>(
-            &library,
-            "bindings/costumes.jsonc",
-            &owner,
-            costume,
-        )?;
+        let costume_key = |i| {
+            owned_key::<resonance_content::costumes::Entry>(
+                &library,
+                "bindings/costumes.jsonc",
+                &owner,
+                i,
+            )
+        };
+        let selected_costume = costume_key(costume)?;
         let model_key = library
             .catalogue::<resonance_content::costumes::Entry>()?
             .get(&selected_costume)?
             .battle
             .as_ref()
             .context("native costume has no battle model")?;
-        let (selection, body) =
-            models::capture_party(&mut snapshot, model_key, &diagnostics, &|| false)?;
-        let performances = victories::capture(
-            &mut snapshot,
-            [(owner.clone(), selected_costume.clone(), &selection)],
-            &diagnostics,
-            &|| false,
-        )?;
-        let files = Files::from_snapshot(snapshot, || false, diagnostics)?;
+        let (files, (body, performances)) = crate::test_support::capture(&library, |s| {
+            let body = models::capture_party(s, model_key)?;
+            let performances = victories::capture(
+                s,
+                [(owner.clone(), selected_costume.clone(), &body.victory)],
+            )?;
+            Ok((body, performances))
+        })?;
         let model = victory_model(&files, &body, character)?;
-        let selected_character = owner;
-        let unselected_costume = owned_key::<resonance_content::costumes::Entry>(
-            &library,
-            "bindings/costumes.jsonc",
-            &selected_character,
-            if costume == 0 { 1 } else { 0 },
-        )?;
-        let (prepared, selected) = victory::prepare(
-            &files,
-            &performances,
-            selected_character.clone(),
-            selected_costume,
-            &model,
-        )?;
+        let prepare =
+            |outfit| victory::prepare(&files, &performances, owner.clone(), outfit, &model);
+        let (prepared, selected) = prepare(selected_costume)?;
         assert_eq!(selected.len(), 5);
-        assert!(
-            victory::prepare(
-                &files,
-                &performances,
-                selected_character,
-                unselected_costume,
-                &model
-            )?
-            .1
-            .is_empty()
-        );
+        assert!(prepare(costume_key(u32::from(costume == 0))?)?.1.is_empty());
         for performance in &selected {
             let motion = &prepared.motions[&performance.motion.clip];
             motion.validate(&prepared.skeleton)?;
@@ -292,14 +245,12 @@ fn victory_model(
     let mut motions = std::collections::BTreeMap::new();
     for part in body.parts.iter().chain(body.wings.iter()) {
         let skeleton = Skeleton::from_glb(&files.read(&part.mesh)?)?;
-        ensure!(
-            skeleton
-                .bones
-                .iter()
-                .map(|bone| &bone.name)
-                .eq(part.bone_names.iter()),
-            "party mesh bone indices differ"
-        );
+        skeleton
+            .bones
+            .iter()
+            .map(|bone| &bone.name)
+            .eq(part.bone_names.iter())
+            .require("party mesh bone indices differ")?;
         for index in 0..part.clips.len() {
             let motion = part.motion_for_skeleton(index, files, &skeleton)?;
             motion.validate(&skeleton)?;
@@ -322,249 +273,138 @@ fn victory_definition(
     motions: std::collections::BTreeMap<u16, Arc<resonance_content::animation::Motion>>,
     character: u8,
 ) -> resonance_battle::ModelDefinition {
-    resonance_battle::ModelDefinition {
-        tint: [64, 64, 64, 255],
-        defeat_appearance: resonance_battle::DefeatAppearance::Retain,
-        resource: resonance_battle::ResourceId(u32::from(character)),
-        skeleton,
-        body_spheres: vec![],
-        sole_points: None,
-        reception_spheres: None,
+    use resonance_battle::{ModelDefinition, Playback, ResourceId};
+    let idle = Playback::new(0, 0., 1., true);
+    ModelDefinition {
         motions,
-        secondary_motion: vec![],
-        pose_attractions: Default::default(),
-        initial: resonance_battle::Playback {
-            clip: 0,
-            frame: 0.,
-            rate: 1.,
-            repeat: true,
-        },
-        reactions: Default::default(),
         idle_motions: [Some(0), None],
-        idle_expression: [0; 4],
-        active_expression: [0; 4],
-        forced_eye_frame: None,
-        blinks: vec![],
-        weapon_motion_slots: Default::default(),
-        weapon_fallbacks: Default::default(),
-        weapons: vec![],
-        shadow: None,
-        suppress_root_translation: [false; 3],
+        ..ModelDefinition::new(ResourceId(u32::from(character)), skeleton, idle)
     }
 }
 
 #[test]
 fn named_victory_keeps_character_costume_scope_and_current_clip_bytes() -> Result<()> {
     use resonance_content::{
-        animation::{Bone, Motion, Skeleton},
+        animation::{Motion, Skeleton},
         battle_victory::document as victories,
     };
     use resonance_game::battle::victory;
-    let work = tempfile::tempdir()?;
-    fs::write(
-        work.path().join(resonance_content::library::DESCRIPTOR),
-        &serde_json::to_vec(&resonance_content::library::Descriptor {
-            version: resonance_content::library::VERSION,
-            game: resonance_content::library::GAME.into(),
-        })?,
-    )?;
+    use serde_json::json;
+    let work = crate::test_support::Overlay::base()?;
     let character = |id| resonance_content::characters::Key::new(format!("characters/test-{id}"));
     let costume_key =
         |owner, id| resonance_content::costumes::Key::new(format!("costumes/test-{owner}/{id}"));
     for id in [1, 2] {
-        let key = character(id)?;
-        let path = work.path().join(key.entry_path());
-        fs::create_dir_all(path.parent().unwrap())?;
-        fs::write(
-            path,
-            serde_json::to_vec(&serde_json::json!({"name":format!("Owner {id}")}))?,
+        work.save(
+            &character(id)?.entry_path(),
+            json!({"name":format!("Owner {id}")}),
         )?;
     }
     for (owner, id) in [(1, 0), (1, 1), (1, 2), (2, 0)] {
-        let path = work.path().join(costume_key(owner, id)?.entry_path());
-        fs::create_dir_all(path.parent().unwrap())?;
-        fs::write(
-            path,
-            serde_json::to_vec(&serde_json::json!({"character":character(owner)?}))?,
+        work.save(
+            &costume_key(owner, id)?.entry_path(),
+            json!({"character":character(owner)?}),
         )?;
     }
-    fs::create_dir_all(work.path().join("battle/victory"))?;
-    fs::write(work.path().join(victories::GROUPS), br#"[]"#)?;
-    for (name, frames) in [("default", 30.), ("costume", 60.), ("other", 90.)] {
-        fs::create_dir_all(work.path().join(format!("battle/party/{name}")))?;
-        let definition = serde_json::json!({
-            "costumes":{"test":{"healthy-party":{"motion":format!("battle/party/{name}/victory.glb"),"timeline":"celebration"}}},
-            "timelines":{"celebration":{}}
-        });
-        fs::write(
-            work.path()
-                .join(format!("battle/party/{name}/victory.jsonc")),
-            serde_json::to_vec(&definition)?,
-        )?;
-        fs::write(
-            work.path().join(format!("battle/party/{name}/victory.glb")),
-            Motion {
-                duration_frames: frames,
-                tracks: vec![],
-            }
-            .encode(&Skeleton::single("root"))?,
-        )?;
-    }
-    let library = Library::open(work.path(), &[])?;
-    let skeleton = Skeleton {
-        bones: vec![Bone {
-            name: "root".into(),
-            parent: None,
-            parent_transform: None,
-            shadow_bounds: true,
-            bind: Default::default(),
-        }],
+    work.save(victories::GROUPS, json!([]))?;
+    let motion = |duration_frames| Motion {
+        duration_frames,
+        tracks: vec![],
     };
     let model = victory_definition(
-        skeleton,
-        [(
-            0,
-            Arc::new(Motion {
-                duration_frames: 30.,
-                tracks: vec![],
-            }),
-        )]
-        .into(),
+        Skeleton::single("root"),
+        [(0, Arc::new(motion(30.)))].into(),
         1,
     );
+    let clip = |name: &str, frames| {
+        work.write(
+            format!("battle/party/{name}/victory.glb"),
+            motion(frames).encode(&model.skeleton)?,
+        )
+    };
+    for (name, frames) in [("default", 30.), ("costume", 60.), ("other", 90.)] {
+        work.save(
+            &format!("battle/party/{name}/victory.jsonc"),
+            json!({
+                "costumes":{"test":{"healthy-party":{"motion":format!("battle/party/{name}/victory.glb"),"timeline":"celebration"}}},
+                "timelines":{"celebration":{}}
+            }),
+        )?;
+        clip(name, frames)?;
+    }
+    let library = work.library()?;
     let selection = |name: &str| victories::Selection {
         file: format!("battle/party/{name}/victory.jsonc"),
         costume: "test".into(),
     };
-    let default = selection("default");
-    let costume = selection("costume");
-    let other = selection("other");
-    let capture = || -> Result<_> {
-        let mut snapshot = library.snapshot();
-        let diagnostics = Diagnostics::new(true);
-        let performances = victories::capture(
-            &mut snapshot,
-            [
-                (character(1)?, costume_key(1, 0)?, &default),
-                (character(1)?, costume_key(1, 1)?, &costume),
-                (character(2)?, costume_key(2, 0)?, &other),
-            ],
-            &diagnostics,
-            &|| false,
-        )?;
-        let files = Files::from_snapshot(snapshot, || false, diagnostics)?;
-        Ok((files, performances))
+    let sources = ["default", "costume", "other"].map(selection);
+    let first = (character(1)?, costume_key(1, 0)?, &sources[0]);
+    let second = (character(1)?, costume_key(1, 1)?, &sources[1]);
+    let third = (character(2)?, costume_key(2, 0)?, &sources[2]);
+    let capture = || {
+        crate::test_support::capture(&library, |s| {
+            victories::capture(s, [first.clone(), second.clone(), third.clone()])
+        })
     };
-    let (files, performances) = capture()?;
-    for (owner, costume, duration) in [(1, 0, 30.), (1, 1, 60.), (2, 0, 90.)] {
+    let duration = |files: &Files, performances: &_, owner, costume| -> Result<Option<f32>> {
         let (prepared, selected) = victory::prepare(
-            &files,
-            &performances,
+            files,
+            performances,
             character(owner)?,
             costume_key(owner, costume)?,
             &model,
         )?;
-        assert_eq!(selected.len(), 1);
-        assert_eq!(
-            prepared.motions[&selected[0].motion.clip].duration_frames,
-            duration
-        );
+        assert!(selected.len() <= 1);
+        Ok(selected
+            .first()
+            .map(|p| prepared.motions[&p.motion.clip].duration_frames))
+    };
+    let (files, performances) = capture()?;
+    for (owner, costume, expected) in [
+        (1, 0, Some(30.)),
+        (1, 1, Some(60.)),
+        (2, 0, Some(90.)),
+        (1, 2, None),
+    ] {
+        assert_eq!(duration(&files, &performances, owner, costume)?, expected);
     }
-    assert!(
-        victory::prepare(
-            &files,
-            &performances,
-            character(1)?,
-            costume_key(1, 2)?,
-            &model
-        )?
-        .1
-        .is_empty()
-    );
-    fs::write(
-        work.path().join("battle/party/costume/victory.glb"),
-        Motion {
-            duration_frames: 120.,
-            tracks: vec![],
-        }
-        .encode(&Skeleton::single("root"))?,
-    )?;
+    clip("costume", 120.)?;
     let (fresh, changed) = capture()?;
-    let (prepared, selected) =
-        victory::prepare(&fresh, &changed, character(1)?, costume_key(1, 1)?, &model)?;
-    assert_eq!(
-        prepared.motions[&selected[0].motion.clip].duration_frames,
-        120.
-    );
-    let (prepared, selected) = victory::prepare(
-        &files,
-        &performances,
-        character(1)?,
-        costume_key(1, 1)?,
-        &model,
-    )?;
-    assert_eq!(
-        prepared.motions[&selected[0].motion.clip].duration_frames,
-        60.
-    );
-    assert!(
+    assert_eq!(duration(&fresh, &changed, 1, 1)?, Some(120.));
+    assert_eq!(duration(&files, &performances, 1, 1)?, Some(60.));
+    let diagnostics = Diagnostics::default();
+    let capture = |selections, cancel| {
         victories::capture(
-            &mut library.snapshot(),
-            [
-                (character(1)?, costume_key(1, 0)?, &default),
-                (character(1)?, costume_key(1, 0)?, &costume)
-            ],
-            &Diagnostics::default(),
-            &|| false
+            &mut library.prepare(diagnostics.clone(), &|| cancel),
+            selections,
         )
-        .is_err()
-    );
-    assert!(
-        victories::capture(
-            &mut library.snapshot(),
-            [(character(1)?, costume_key(1, 0)?, &default)],
-            &Diagnostics::default(),
-            &|| true
-        )
-        .is_err()
-    );
-    let mut definition: serde_json::Value = serde_json::from_slice(&fs::read(
-        work.path().join("battle/party/default/victory.jsonc"),
-    )?)?;
-    definition["costumes"]["test"]["injured-leader"] =
-        serde_json::json!("malformed optional performance");
-    fs::write(
-        work.path().join("battle/party/default/victory.jsonc"),
-        serde_json::to_vec(&definition)?,
-    )?;
-    let error = Library::open(work.path(), &[])
+    };
+    let alias = (first.0.clone(), first.1.clone(), second.2);
+    assert!(capture(vec![first.clone(), alias], false).is_err());
+    assert!(capture(vec![first.clone()], true).is_err());
+    let file = "battle/party/default/victory.jsonc";
+    let original = fs::read(work.path().join(file))?;
+    let mut definition: serde_json::Value = serde_json::from_slice(&original)?;
+    definition["costumes"]["test"]["injured-leader"] = json!("malformed optional performance");
+    work.save(file, definition)?;
+    let error = work
+        .library()
         .err()
         .context("malformed unused victory was admitted")?;
-    assert!(format!("{error:#}").contains("battle/party/default/victory.jsonc"));
+    assert!(format!("{error:#}").contains(file));
     // Existing generations retain their validated metadata even after source edits.
     let diagnostics = Diagnostics::default();
     let selected = victories::capture(
-        &mut library.snapshot(),
-        [
-            (character(1)?, costume_key(1, 0)?, &default),
-            (character(1)?, costume_key(1, 1)?, &costume),
-        ],
-        &diagnostics,
-        &|| false,
+        &mut library.prepare(diagnostics.clone(), &|| false),
+        [first, second],
     )?;
     assert_eq!(selected.ordinary.len(), 2);
     assert!(selected.groups.is_empty());
     assert!(diagnostics.entries().is_empty());
-    definition["costumes"]["test"]
-        .as_object_mut()
-        .unwrap()
-        .remove("injured-leader");
-    fs::write(
-        work.path().join("battle/party/default/victory.jsonc"),
-        serde_json::to_vec(&definition)?,
-    )?;
-    fs::write(work.path().join(victories::GROUPS), br#"[false]"#)?;
-    let error = Library::open(work.path(), &[])
+    work.write(file, original)?;
+    work.save(victories::GROUPS, json!([false]))?;
+    let error = work
+        .library()
         .err()
         .context("malformed victory group was admitted")?;
     assert!(format!("{error:#}").contains(victories::GROUPS));
@@ -574,7 +414,7 @@ fn named_victory_keeps_character_costume_scope_and_current_clip_bytes() -> Resul
 #[test]
 #[ignore = "requires a complete named library at RESONANCE_TEST_ASSETS; compares all arena rigs and runtime poses"]
 fn named_arenas_prepare_native_rigs_and_poses() -> Result<()> {
-    let library = named_library()?;
+    let library = required_library()?;
     let ids = library
         .document::<resonance_content::resources::NativeBindings<battle_stage::document::Definition>>(battle_stage::document::MAPPINGS)?
         .iter()
@@ -582,24 +422,11 @@ fn named_arenas_prepare_native_rigs_and_poses() -> Result<()> {
         .collect::<Result<BTreeSet<_>>>()?;
     // The Steam release has 84 packages in the 97 native arena slots.
     let arena_count = ids.len();
-    ensure!(
-        arena_count == 84,
-        "expected 84 Steam arenas, got {arena_count}"
-    );
+    (arena_count == 84).require_with(|| format!("expected 84 Steam arenas, got {arena_count}"))?;
 
-    for path in [
-        resonance_content::battle_effect::document::COMMON,
-        resonance_content::battle_effect::document::TECHNIQUES,
-    ] {
-        let mut snapshot = library.snapshot();
-        let diagnostics = Diagnostics::new(true);
-        resonance_content::battle_effect::document::capture(
-            &mut snapshot,
-            path,
-            &diagnostics,
-            &|| false,
-        )?;
-        let files = Files::from_snapshot(snapshot, || false, diagnostics)?;
+    use resonance_content::battle_effect::document as effects;
+    for path in [effects::COMMON, effects::TECHNIQUES] {
+        let (files, _) = crate::test_support::capture(&library, |s| effects::capture(s, path))?;
         let bank = effect_program::load(&files, path)?.context("named shared effect bank")?;
         for (&slot, model) in &bank.art.as_ref().context("shared effect art")?.models {
             resonance_game::battle::model::effect(
@@ -631,7 +458,7 @@ fn named_arenas_prepare_native_rigs_and_poses() -> Result<()> {
         if let Some(effects) = &arena.effects {
             let bank = effect_program::load(&named, effects)?.context("named effects")?;
             if arena.recurring_interval.is_some() {
-                effect_program::prepare(
+                resonance_battle::EffectLibrary::default().prepare(
                     &bank,
                     resonance_battle::ResourceId(9),
                     &[1],

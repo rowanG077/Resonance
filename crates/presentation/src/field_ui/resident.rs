@@ -1,6 +1,7 @@
 //! Fixed UI graphics. Views borrow canvases; controllers own no cache policy.
 use super::*;
-use crate::native::MeshMaterial2d;
+use crate::field_view::image_ready;
+use resonance_content::Required;
 #[cfg(test)]
 #[path = "resident_menu_mods.rs"]
 mod menu_mods;
@@ -10,10 +11,7 @@ mod probe;
 #[cfg(test)]
 #[path = "resident_scenario.rs"]
 mod scenario;
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, Weak},
-};
+use std::sync::{Arc, Mutex, Weak};
 
 #[derive(Component)]
 pub(super) struct Canvas;
@@ -24,11 +22,11 @@ pub(crate) struct Resident(pub(super) Arc<Mutex<Inventory>>);
 #[derive(Default)]
 pub(super) struct Inventory {
     pub texture_formats: bevy::image::CompressedImageFormats,
-    pub menu: Option<menu::MenuArtwork>,
-    pub menus: HashMap<(u8, usize, menu::DrawRole, menu::MaterialKey), Layer>,
+    pub menu: Option<Arc<menu::MenuSheets>>,
     pub field: Option<Artwork>,
-    pub world: Option<super::world::Graphics>,
-    pub hud: HashMap<battle_ui::GraphicsKey, Vec<Layer>>,
+    pub world: Option<DrawList>,
+    hud_images: std::collections::HashSet<Handle<Image>>,
+    pub hud_canvas: Option<DrawList>,
     pub dialogue: Option<DialogueOverlay>,
     pub game_over: Option<GameOverArt>,
     images: Option<[Handle<Image>; 2]>,
@@ -55,22 +53,11 @@ impl Resident {
             .unwrap()
             .images
             .get_or_insert_with(|| {
-                use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-                let mut white = Image::new(
-                    Extent3d {
-                        width: 1,
-                        height: 1,
-                        depth_or_array_layers: 1,
-                    },
-                    TextureDimension::D2,
-                    vec![255; 4],
-                    TextureFormat::Rgba8Unorm,
-                    RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
-                );
-                white.sampler = ImageSampler::linear();
-                let mut nearest = white.clone();
-                nearest.sampler = ImageSampler::nearest();
-                [images.add(white), images.add(nearest)]
+                [ImageSampler::linear(), ImageSampler::nearest()].map(|sampler| {
+                    let mut image = pixel([255; 4]);
+                    image.sampler = sampler;
+                    images.add(image)
+                })
             })
             .clone()
     }
@@ -79,144 +66,48 @@ impl Resident {
         self.0.lock().unwrap().game_over.clone()
     }
 
-    pub(super) fn menu_canvas(
-        &self,
-        band: u8,
-        key: (usize, menu::DrawRole, menu::MaterialKey),
-    ) -> Option<Layer> {
-        self.0
-            .lock()
-            .unwrap()
-            .menus
-            .get(&(band, key.0, key.1, key.2))
-            .cloned()
-    }
-
-    pub(super) fn field(
-        &self,
-        files: &resonance_content::prepared::Files,
-        overlays: &BTreeMap<i32, String>,
-        server: &AssetServer,
-        materials: &mut Assets<Surface>,
-        images: &mut Assets<Image>,
-    ) -> Result<Option<Artwork>> {
-        let inventory = self.0.lock().unwrap();
-        let Some(common) = &inventory.field else {
-            return Ok(None);
-        };
-        let inputs = common.menu.prepared_inputs();
-        Ok(Some(Artwork {
-            resolution: Default::default(),
-            attached_positions: Default::default(),
-            font: common.font.clone(),
-            spec: common.spec.clone(),
-            images: common.images.clone(),
-            surfaces: common.surfaces.clone(),
-            layers: common.layers.clone(),
-            head_heights: Default::default(),
-            choice_trail: Default::default(),
-            subtitle_layer: common.subtitle_layer.clone(),
-            fade_surface: common.fade_surface.clone(),
-            fade_layer: common.fade_layer.clone(),
-            overlays: overlay::Artwork::load(
-                overlays,
-                |path| Ok(files.read(path)?.to_vec()),
-                server,
-                materials,
-                images,
-                &inputs,
-            )?,
-            menu: common.menu.fresh(common.menu.experience()),
-            prompt_layers: common.prompt_layers.clone(),
-            damage_layer: common.damage_layer.clone(),
-            skits: common.skits.clone(),
-            credits: None,
-        }))
-    }
-
     pub(crate) fn check(&self, world: &World) -> Result<()> {
         for entity in self.entities() {
-            anyhow::ensure!(
-                world.get::<Canvas>(entity).is_some(),
-                "common UI canvas was released"
-            );
-            world
-                .get::<UiGeometry>(entity)
-                .context("common UI geometry missing")?;
-            let material = world
-                .get::<MeshMaterial2d<Surface>>(entity)
-                .context("common UI material binding missing")?;
-            let surface = world
-                .resource::<Assets<Surface>>()
-                .get(&material.0)
-                .context("common UI material missing")?;
-            anyhow::ensure!(
-                surface.images_ready(world.resource::<Assets<Image>>()),
-                "common UI image missing"
-            );
+            (world.get::<Canvas>(entity).is_some()).require("common UI canvas was released")?;
+            (world.get::<UiCanvas>(entity).is_some()).require("common UI geometry missing")?;
+        }
+        let inventory = self.0.lock().unwrap();
+        if let Some(field) = &inventory.field {
+            let images = world.resource::<Assets<Image>>();
+            inventory
+                .hud_images
+                .iter()
+                .all(|image| images.contains(image))
+                .require("battle HUD image missing")?;
+            field.ready(images).require("common UI image missing")?;
+        }
+        if let Some(art) = &inventory.game_over {
+            art.ready(world.resource())
+                .require("game-over image missing")?;
         }
         Ok(())
     }
 
     pub(super) fn entities(&self) -> Vec<Entity> {
-        self.canvases()
-            .into_iter()
-            .map(|(entity, _)| entity)
-            .collect()
-    }
-    fn canvases(&self) -> Vec<(Entity, bevy::camera::visibility::RenderLayers)> {
-        use bevy::camera::visibility::RenderLayers;
-        let battle = || RenderLayers::layer(crate::battle_view::LAYER);
         let i = self.0.lock().unwrap();
-        i.menus
+        i.menu
             .iter()
-            .map(|(&(band, _, _, _), l)| {
-                (
-                    l.entity,
-                    if band == menu::DepthBand::Field as u8 {
-                        RenderLayers::default()
-                    } else {
-                        battle()
-                    },
-                )
-            })
-            .chain(i.hud.values().flatten().map(|l| (l.entity, battle())))
-            .chain(i.field.iter().flat_map(|a| {
-                a.common_layers().map(move |l| {
-                    let layers = if a
-                        .subtitle_layer
-                        .as_ref()
-                        .is_some_and(|subtitle| subtitle.entity == l.entity)
-                    {
-                        RenderLayers::layer(3)
-                    } else {
-                        RenderLayers::default()
-                    };
-                    (l.entity, layers)
-                })
-            }))
-            .chain(
-                i.world
-                    .iter()
-                    .flat_map(|g| g.layers().map(|l| (l.entity, RenderLayers::default()))),
-            )
-            .chain(
-                i.dialogue
-                    .iter()
-                    .flat_map(DialogueOverlay::entities)
-                    .map(|e| (e, battle())),
-            )
-            .chain(
-                i.game_over
-                    .iter()
-                    .flat_map(|a| a.layers.iter().map(|l| (l.entity, battle()))),
-            )
+            .flat_map(|m| m.canvases())
+            .chain(i.field.iter().flat_map(Artwork::common_layers))
+            .chain(&i.world)
+            .chain(&i.hud_canvas)
+            .map(|pass| pass.entity)
+            .chain(i.dialogue.iter().flat_map(DialogueOverlay::entities))
+            .chain(i.game_over.iter().flat_map(GameOverArt::entities))
             .collect()
     }
 }
 
 pub(super) fn retire(world: &mut World, entity: Entity) {
     if world.get::<Canvas>(entity).is_some() {
+        if let Some(canvas) = world.get::<UiCanvas>(entity) {
+            canvas.draws().clear();
+        }
         world.entity_mut(entity).insert(Visibility::Hidden);
     } else {
         world.despawn(entity);
@@ -225,90 +116,56 @@ pub(super) fn retire(world: &mut World, entity: Entity) {
 
 pub(crate) struct Warm {
     shared: crate::gpu_prepare::Shared,
-    field: Option<Artwork>,
-    battle: Option<BattleHud>,
-    queued: bool,
+    pending: Option<(Artwork, BattleHud)>,
 }
 
 impl Warm {
     pub(crate) fn new(world: &mut World, common: &crate::loading::startup::Common) -> Result<Self> {
         let resident = world.resource::<Resident>().clone();
         let server = world.resource::<AssetServer>().clone();
-        let field = world.resource_scope(|world, mut materials: Mut<Assets<Surface>>| {
-            Artwork::load_shared(
-                &common.files,
-                &BTreeMap::new(),
-                &server,
-                &mut materials,
-                &mut world.resource_mut::<Assets<Image>>(),
-                &resident,
-            )
-        })?;
+        let files = &common.menu.files;
+        let field = Artwork::load_shared(files, &server, &mut world.resource_mut(), &resident)?;
         super::pause::prepare(world, &field);
-        let battle = world.resource_scope(|world, mut materials: Mut<Assets<Surface>>| {
-            let mut hud = BattleHud::load(
-                common.battle_ui.clone(),
-                common
-                    .data
-                    .rules
-                    .as_ref()
-                    .context("common UI menu rules missing")?
-                    .clone(),
-                common.data.clone(),
-                |path| Ok(common.files.read(path)?.to_vec()),
-                &[],
-                false,
+        let mut hud = BattleHud::load(
+            common.battle_ui.clone(),
+            common.menu.session.clone(),
+            |path| Ok(files.read(path)?.to_vec()),
+            &[],
+            false,
+            &server,
+            &mut world.resource_mut(),
+            files.diagnostics(),
+            &resident,
+        )?;
+        for (id, texture) in common.cutins.iter().enumerate() {
+            hud.add_cutin(
+                (resonance_battle::ArteScene::Skill(u16::try_from(id)?), 0),
+                texture,
                 &server,
-                &mut materials,
-                &mut world.resource_mut::<Assets<Image>>(),
-                common.files.diagnostics(),
-                &resident,
-            )?;
-            for (id, texture) in common.cutins.iter().enumerate() {
-                hud.add_cutin(
-                    (resonance_battle::ArteScene::Skill(u16::try_from(id)?), 0),
-                    texture,
-                    &mut materials,
-                    &server,
-                    false,
-                );
-            }
-            Ok::<_, anyhow::Error>(hud)
-        })?;
+                false,
+            );
+        }
+
         Ok(Self {
             shared: crate::gpu_prepare::Shared::new(world),
-            field: Some(field),
-            battle: Some(battle),
-            queued: false,
+            pending: Some((field, hud)),
         })
     }
 
     pub(crate) fn update(&mut self, world: &mut World) -> Result<bool> {
-        use std::sync::atomic::Ordering;
         let resident = world.resource::<Resident>().clone();
-        if self.queued {
-            {
-                let report = self.shared.0.lock().unwrap();
-                if let Some(error) = &report.error {
-                    anyhow::bail!("common UI pipeline: {error}")
-                }
-                if !report.completed.load(Ordering::Acquire) {
-                    return Ok(false);
-                }
+        let Some((field, battle)) = self.pending.as_mut() else {
+            if !self.shared.0.lock().unwrap().ready("common UI pipeline")? {
+                return Ok(false);
             }
             // The title may already be using canvases while the GPU prepares them.
             resident.check(world)?;
             return Ok(true);
-        }
-        let field = self.field.as_mut().unwrap();
-        let battle = self.battle.as_mut().unwrap();
-        {
-            let images = world.resource::<Assets<Image>>();
-            let server = world.resource::<AssetServer>();
-            for image in &field.images {
-                if !crate::field_view::image_ready(server, images, image)? {
-                    return Ok(false);
-                }
+        };
+        let server = world.resource::<AssetServer>().clone();
+        for image in field.required_images() {
+            if !image_ready(&server, world.resource(), image)? {
+                return Ok(false);
             }
         }
         let common = world
@@ -317,122 +174,72 @@ impl Warm {
             .get()
             .unwrap()
             .clone();
-        let server = world.resource::<AssetServer>().clone();
-        if !world.resource_scope(|world, mut materials: Mut<Assets<Surface>>| {
-            battle.images_ready(
-                &server,
-                &mut world.resource_mut::<Assets<Image>>(),
-                &mut materials,
-                common.files.diagnostics(),
-            )
-        })? {
-            return Ok(false);
-        }
-        if !field.menu.warm_canvases(&resident, world)? {
+        let diagnostics = common.menu.files.diagnostics();
+        let ready = battle.images_ready(&server, &mut world.resource_mut(), diagnostics)?;
+        if !ready || !field.menu.warm_canvases(world)? {
             return Ok(false);
         }
         // World UI is speculative here, including its declarations. Live world
         // entry still prepares it normally when this preload leaves a miss.
-        let world_images = common
-            .files
-            .diagnostics()
-            .attempt("startup world UI", field.menu.prepare_world_maps())?;
-        let warm_world = world_images.is_some_and(|images| {
-            images.iter().all(|image| {
-                crate::field_view::image_ready(&server, world.resource::<Assets<Image>>(), image)
-                    .unwrap_or(false)
-            })
+        let world_images = diagnostics.attempt("startup world UI", field.menu.world_images())?;
+        let warm_world = world_images.is_some_and(|mut images| {
+            images.all(|image| image_ready(&server, world.resource(), image).unwrap_or(false))
         });
-        let mut dialogue = DialogueOverlay {
-            images: field.images.clone(),
-            surfaces: field.surfaces.clone(),
-            layers: Default::default(),
-            head_heights: Default::default(),
-            choice_trail: Default::default(),
-        };
+        // Battles need their own canvases and attachment history.
+        let mut dialogue = field.dialogue.clone();
         let game_over_data =
-            resonance_game::game_over::Assets::from_prepared((*common.files).clone())?;
+            resonance_game::game_over::Assets::from_prepared((*common.menu.files).clone())?;
         let texture_formats = resident.0.lock().unwrap().texture_formats;
         let mut game_over =
-            world.resource_scope(|world, mut materials: Mut<Assets<Surface>>| {
-                GameOverArt::load(
-                    &game_over_data,
-                    &mut materials,
-                    &mut world.resource_mut::<Assets<Image>>(),
-                    texture_formats,
-                )
-            })?;
-        let resolution = world.resource::<crate::display::Display>().0;
-        let world_graphics =
-            world.resource_scope(|world, mut materials: Mut<Assets<Surface>>| {
-                field.prepare(&mut world.commands(), &mut materials);
-                dialogue.prepare(&mut world.commands(), &mut materials);
-                battle.prepare(&mut world.commands(), resolution);
-                game_over.prepare(&mut world.commands());
-                if warm_world {
-                    common.files.diagnostics().attempt(
-                        "startup world UI",
-                        super::world::Graphics::prepare(
-                            &field.menu,
-                            &field.surfaces[FONT_ATLAS],
-                            &mut world.commands(),
-                        ),
-                    )
-                } else {
-                    Ok(None)
-                }
-            })?;
+            GameOverArt::load(&game_over_data, &mut world.resource_mut(), texture_formats)?;
+        let mut commands = world.commands();
+        field.prepare(&mut commands);
+        dialogue.prepare(&mut commands);
+        let hud_canvas = DrawList::new(&mut commands, menu::DepthBand::Battle.layers());
+        game_over.prepare(&mut commands);
+        let world_graphics = warm_world.then(|| DrawList::new(&mut commands, default()));
         world.flush();
-        battle.remember_graphics(&resident);
-        {
-            let mut i = resident.0.lock().unwrap();
-            i.field = self.field.take();
-            i.world = world_graphics;
-            i.dialogue = Some(dialogue);
-            i.game_over = Some(game_over);
-        }
-        // The inventory's HUD layers own the geometry, materials and images.
-        self.battle = None;
-        let mut bindings = Vec::new();
-        for (entity, layers) in resident.canvases() {
-            world.entity_mut(entity).insert((
-                Canvas,
-                layers,
-                Visibility::Hidden,
-                bevy::camera::visibility::NoFrustumCulling,
-            ));
-            let surface = world
-                .resource::<Assets<Surface>>()
-                .get(&world.get::<MeshMaterial2d<Surface>>(entity).unwrap().0)
-                .expect("prepared UI canvas material");
-            bindings.push((crate::native::Prepare::from(surface), surface.native().0));
-        }
+        // Prepare the fixed UI pipelines directly. Image uploads are still
+        // required without publishing empty canvases as visible geometry.
+        let aa = world
+            .resource::<crate::anti_aliasing::AntiAliasingSettings>()
+            .0;
         let samples = world
             .resource::<crate::anti_aliasing::AntiAliasingCapabilities>()
-            .effective(
-                world
-                    .resource::<crate::anti_aliasing::AntiAliasingSettings>()
-                    .0,
-            )
+            .effective(aa)
             .samples();
-        let mut report = self.shared.0.lock().unwrap();
-        *report = crate::gpu_prepare::Report {
+        let mut report = crate::gpu_prepare::Report {
             armed: true,
-            // Fixed-layout UI prepares directly; image uploads remain part of
-            // admission, without making empty representative canvases visible.
-            ..Default::default()
+            ..default()
         };
-        for (material, images) in bindings {
-            report.images.extend(images);
-            report.prepare(
-                crate::gpu_prepare::View::Field,
-                None,
-                material,
-                true,
-                Some(samples),
-            );
+        {
+            let mut inventory = resident.0.lock().unwrap();
+            for surface in inventory
+                .menu
+                .iter()
+                .flat_map(|m| m.warmed())
+                .chain(battle.surfaces())
+                .chain(field.prepared_layers().map(|(surface, _)| surface))
+                .chain(&game_over.surfaces)
+            {
+                report.images.extend(surface.native().0);
+                report.ui(surface, samples);
+            }
+            inventory.hud_images = battle
+                .surfaces()
+                .flat_map(Surface::images)
+                .cloned()
+                .collect();
+            inventory.hud_canvas = Some(hud_canvas);
+            inventory.world = world_graphics;
+            inventory.dialogue = Some(dialogue);
+            inventory.game_over = Some(game_over);
+            inventory.field = self.pending.take().map(|(field, _)| field);
         }
-        self.queued = true;
+        for entity in resident.entities() {
+            world.entity_mut(entity).insert(Canvas);
+        }
+        *self.shared.0.lock().unwrap() = report;
         Ok(false)
     }
 }

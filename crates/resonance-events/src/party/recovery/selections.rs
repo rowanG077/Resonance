@@ -1,5 +1,6 @@
 //! Recover optional selections and history without inventing progression.
 use super::*;
+use resonance_content::menu_data::{STRATEGY_COUNTS, STRATEGY_NAME_CHARACTERS};
 
 fn recover_name(saved: &mut Option<String>, max: usize) {
     if let Some(name) = saved {
@@ -10,54 +11,33 @@ fn recover_name(saved: &mut Option<String>, max: usize) {
     }
 }
 
-fn strategy(choices: &mut [u8; 3]) {
-    for (choice, count) in choices
-        .iter_mut()
-        .zip(resonance_content::menu_data::STRATEGY_COUNTS)
-    {
-        if usize::from(*choice) >= count {
-            *choice = 0;
+// Choices outside an authored menu have no natural successor. Reset those
+// slots independently, keeping the other controller or strategy selections.
+fn reset<const N: usize>(choices: &mut [u8; N], counts: [usize; N], defaults: [u8; N]) {
+    for index in 0..N {
+        if usize::from(choices[index]) >= counts[index] {
+            choices[index] = defaults[index];
         }
     }
 }
 
-impl Party {
+impl PartyData {
     pub(super) fn recover_selections(&mut self) {
         self.travel.opened_treasures.retain(|id| *id < 1024);
-        for knowledge in self.monsters.values_mut() {
-            if knowledge.variant >= 16 {
-                knowledge.variant = 0;
-            }
-        }
         self.battle_rules.modifiers &= crate::battle::Rules::SUPPORTED_MODIFIERS;
-        for (control, default) in self
-            .settings
-            .battle_controls
-            .iter_mut()
-            .zip(Settings::default().battle_controls)
-        {
-            if *control > 2 {
-                *control = default;
-            }
+        reset(&mut self.settings.battle_controls, [3; 4], DEFAULT_CONTROLS);
+        if self.settings.preferences.battle_rank > 2 {
+            self.settings.preferences.battle_rank = Default::default();
         }
-        let preferences = &mut self.settings.preferences;
-        if preferences.battle_rank > 2 {
-            preferences.battle_rank = Default::default();
-        }
-        if let Some(presets) = &mut self.strategy_presets {
-            for preset in presets {
-                recover_name(
-                    &mut preset.name,
-                    resonance_content::menu_data::STRATEGY_NAME_CHARACTERS,
-                );
-                for choices in preset.members.values_mut() {
-                    strategy(choices);
-                }
+        for preset in self.strategy_presets.iter_mut().flatten() {
+            recover_name(&mut preset.name, STRATEGY_NAME_CHARACTERS);
+            for choices in preset.members.values_mut() {
+                reset(choices, STRATEGY_COUNTS, [0; 3]);
             }
         }
         for member in &mut self.members {
             recover_name(&mut member.name, 12);
-            strategy(&mut member.strategy);
+            reset(&mut member.strategy, STRATEGY_COUNTS, [0; 3]);
         }
     }
 }

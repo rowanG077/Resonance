@@ -1,10 +1,21 @@
 //! Session error policy shared by loading, simulation and presentation.
 use anyhow::{Result, ensure};
 use serde::Serialize;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 thread_local! {
     static SPECULATIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A load cancelled below an optional decoder must still stop the job. The
+/// type survives contextual errors without inspecting diagnostic strings.
+#[derive(Debug)]
+pub(crate) struct PreparationCancelled;
+
+impl std::fmt::Display for PreparationCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("asset preparation cancelled")
+    }
 }
 
 /// Speculative failures must neither publish diagnostics nor alter live error counts.
@@ -20,6 +31,23 @@ pub fn speculative<T>(work: impl FnOnce() -> T) -> T {
     work()
 }
 
+/// A diagnostic from a discarded prediction must not suppress the next live warning.
+pub fn warn_committed(warning: impl FnOnce()) {
+    if !SPECULATIVE.get() {
+        warning();
+    }
+}
+
+/// A prediction may read shared defaults. Publishing its own allocations
+/// would keep the temporary simulation arena alive for the entire process.
+pub(crate) fn shared_default<T: Clone>(cache: &OnceLock<T>, build: impl FnOnce() -> T) -> T {
+    if SPECULATIVE.get() {
+        cache.get().cloned().unwrap_or_else(build)
+    } else {
+        cache.get_or_init(build).clone()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Diagnostic {
     pub scope: String,
@@ -27,41 +55,32 @@ pub struct Diagnostic {
     pub occurrences: u64,
 }
 
-#[derive(Debug, Clone)]
-pub struct Diagnostics(Arc<State>);
-
-#[derive(Debug)]
-struct State {
+#[derive(Debug, Clone, Default)]
+pub struct Diagnostics {
     paranoid: bool,
-    entries: Mutex<Vec<Diagnostic>>,
-}
-
-impl Default for Diagnostics {
-    fn default() -> Self {
-        Self::new(false)
-    }
+    entries: Arc<Mutex<Vec<Diagnostic>>>,
 }
 
 impl Diagnostics {
     pub fn new(paranoid: bool) -> Self {
-        Self(Arc::new(State {
+        Self {
             paranoid,
-            entries: Mutex::new(Vec::new()),
-        }))
+            ..Default::default()
+        }
     }
 
     pub fn paranoid(&self) -> bool {
-        self.0.paranoid
+        self.paranoid
     }
 
     /// Record every occurrence, printing a repeated diagnostic only once. The
     /// caller must choose a coherent skip or fallback before using this method.
     pub fn report(&self, scope: &str, error: anyhow::Error) -> Result<()> {
-        if SPECULATIVE.get() {
+        if SPECULATIVE.get() || error.is::<PreparationCancelled>() {
             return Err(error);
         }
         let message = format!("{error:#}");
-        let mut entries = self.0.entries.lock().unwrap();
+        let mut entries = self.entries.lock().unwrap();
         if let Some(entry) = entries
             .iter_mut()
             .find(|entry| entry.scope == scope && entry.message == message)
@@ -91,13 +110,9 @@ impl Diagnostics {
     /// Omit a failed independent item in tolerant mode; preserve the original
     /// error in paranoid mode. This does not roll back a partially applied item.
     pub fn attempt<T>(&self, scope: &str, result: Result<T>) -> Result<Option<T>> {
-        match result {
-            Ok(value) => Ok(Some(value)),
-            Err(error) => {
-                self.report(scope, error)?;
-                Ok(None)
-            }
-        }
+        result
+            .map(Some)
+            .or_else(|error| self.report(scope, error).map(|_| None))
     }
 
     /// Speculative preparation includes discovery. Cancellation must never be
@@ -109,25 +124,24 @@ impl Diagnostics {
         cancelled: &impl Fn() -> bool,
         prepare: impl FnOnce() -> Result<T>,
     ) -> Result<Option<T>> {
-        ensure!(!cancelled(), "preload cancelled: {scope}");
+        ensure!(!cancelled(), PreparationCancelled);
         let result = prepare();
-        ensure!(!cancelled(), "preload cancelled: {scope}");
+        ensure!(!cancelled(), PreparationCancelled);
         self.attempt(scope, result)
     }
 
     pub fn has_errors(&self) -> bool {
-        !self.0.entries.lock().unwrap().is_empty()
+        !self.entries.lock().unwrap().is_empty()
     }
 
     pub fn entries(&self) -> Vec<Diagnostic> {
-        self.0.entries.lock().unwrap().clone()
+        self.entries.lock().unwrap().clone()
     }
 
     /// Stream diagnostics without cloning the inventory. A bounded writer can
     /// stop formatting as soon as the support-report budget is exhausted.
     pub fn write_summary(&self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
         let entries = self
-            .0
             .entries
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -150,19 +164,23 @@ impl Diagnostics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Required;
 
     #[test]
     fn speculative_diagnostics_stop_the_branch_without_publishing() {
+        let cache = OnceLock::new();
+        let read = |value| shared_default(&cache, || value);
+        assert_eq!(speculative(|| read(1)), 1);
+        assert_eq!(read(2), 2);
+        assert_eq!(speculative(|| read(3)), 2);
+
         for paranoid in [false, true] {
             let diagnostics = Diagnostics::new(paranoid);
-            assert!(
-                speculative(|| diagnostics.report("prediction", anyhow::anyhow!("test failure")))
-                    .is_err()
-            );
+            let report = |scope| diagnostics.report(scope, anyhow::anyhow!("test failure"));
+            assert!(speculative(|| report("prediction")).is_err());
             assert!(!diagnostics.has_errors());
-            let result = diagnostics.report("committed", anyhow::anyhow!("test failure"));
-            assert_eq!(result.is_err(), paranoid);
-            assert_eq!(diagnostics.entries().len(), 1);
+            let result = report("committed");
+            crate::observe!(result.is_err() => paranoid, diagnostics.entries().len() => 1);
         }
     }
 
@@ -205,38 +223,27 @@ mod tests {
         use std::cell::Cell;
         for paranoid in [false, true] {
             let diagnostics = Diagnostics::new(paranoid);
-            let result = diagnostics.preload::<()>("discovery", &|| false, || {
-                Err(anyhow::anyhow!("bad mapping"))
-            });
-            assert_eq!(result.is_err(), paranoid);
-            assert_eq!(diagnostics.entries().len(), 1);
+            let result =
+                diagnostics.preload::<()>("discovery", &|| false, || anyhow::bail!("bad mapping"));
+            crate::observe!(result.is_err() => paranoid, diagnostics.entries().len() => 1);
 
             for success in [false, true] {
                 let diagnostics = Diagnostics::new(paranoid);
                 let cancelled = Cell::new(false);
-                assert!(
-                    diagnostics
-                        .preload("discovery", &|| cancelled.get(), || {
-                            cancelled.set(true);
-                            if success {
-                                Ok(7)
-                            } else {
-                                Err(anyhow::anyhow!("interrupted read"))
-                            }
-                        })
-                        .is_err()
-                );
+                let result = diagnostics.preload("discovery", &|| cancelled.get(), || {
+                    cancelled.set(true);
+                    success.require("interrupted read")?;
+                    Ok(7)
+                });
+                assert!(result.is_err());
                 assert!(diagnostics.entries().is_empty());
             }
             let diagnostics = Diagnostics::new(paranoid);
-            assert!(
-                diagnostics
-                    .preload("discovery", &|| true, || -> Result<()> {
-                        panic!("cancelled work must not run")
-                    })
-                    .is_err()
+            let uncalled = || -> Result<()> { panic!("cancelled work must not run") };
+            crate::observe!("cancelled discovery";
+                diagnostics.preload("discovery", &|| true, uncalled).is_err();
+                diagnostics.entries().is_empty();
             );
-            assert!(diagnostics.entries().is_empty());
         }
         Ok(())
     }

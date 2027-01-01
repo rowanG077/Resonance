@@ -1,12 +1,11 @@
 //! Replace scripted wings as complete rigs. Resident and carried wings
 //! keep their Steam motions and attachment settings.
-use crate::{authoring::read_json, battle_effect_media, field_npc_models, native_archive, output};
-use anyhow::{Context, Result};
+use crate::prelude::*;
+use crate::{battle_effect_media, field_npc_models, native_archive};
 use resonance_content::{
     JointMap, ScenePart,
     field::{COLETTE_WINGS_RESOURCE, LOCAL_MODEL_RESOURCES, document},
 };
-use std::path::Path;
 use symphonia_constants::{FieldId, FieldModelId};
 
 const WINGS: &[FieldModelId] = &[
@@ -21,8 +20,12 @@ const WINGS: &[FieldModelId] = &[
     FieldModelId::RainbowSparkleWings,
 ];
 
-pub(super) fn install(source: &mut super::Disc, assets: &Path, output: &Path) -> Result<usize> {
-    let models: document::ModelMappings = read_json(assets, document::MODELS)?;
+pub(super) fn install(
+    source: &mut super::Disc,
+    assets: output::Inputs<'_>,
+    output: &Path,
+) -> Result<usize> {
+    let models: document::ModelMappings = assets.load(document::MODELS)?;
     let bank = source.read("npc_all.bin")?;
     for wing in WINGS {
         let id = wing.raw();
@@ -36,7 +39,7 @@ pub(super) fn install(source: &mut super::Disc, assets: &Path, output: &Path) ->
     // Battle and automatic flight share this resident model. The disc
     // package supplies only a subset of its Steam motion slots.
     let key = models.target(COLETTE_WINGS_RESOURCE)?;
-    let mut resident: document::Model = read_json(assets, &key.entry_path())?;
+    let mut resident: document::Model = assets.entry(key)?;
     let part = resident
         .parts
         .first_mut()
@@ -44,7 +47,7 @@ pub(super) fn install(source: &mut super::Disc, assets: &Path, output: &Path) ->
     let package = source.read("col_wing.bin")?;
     let body = native_archive::member(&package, 0, 31)?.context("missing resident wing body")?;
     accessory(output, &format!("{key}/body"), body, part)?;
-    output::resource(output, key, &resident)?;
+    output.publish(key, &resident)?;
 
     // Great Seed uses the shared BlueFeather. The Tower's first local actor
     // is the same disc package under a field-specific selector.
@@ -52,15 +55,15 @@ pub(super) fn install(source: &mut super::Disc, assets: &Path, output: &Path) ->
     let package = native_archive::group_member(&bank, (feather & 0xffff) as usize)?
         .context("missing Lloyd wing model")?;
     let tower = FieldId::TowerOfSalvation0152.resource_name().unwrap();
-    let actors: document::Actors = read_json(assets, &format!("fields/{tower}/actors.jsonc"))?;
+    let actors: document::Actors = assets.load(&format!("fields/{tower}/actors.jsonc"))?;
     let local = LOCAL_MODEL_RESOURCES.start;
     for (id, key) in [
         (feather, models.target(feather)?),
-        (local, actors.native_models.target(local)?),
+        (local, actors.local_target(local)?),
     ] {
         // The first UV set fits Steam's full mip chain. The second UV set
         // scrolls the disc's opacity mask independently of the feathers.
-        let model: document::Model = read_json(assets, &key.entry_path())?;
+        let model: document::Model = assets.entry(key)?;
         let color = model
             .parts
             .first()
@@ -71,10 +74,7 @@ pub(super) fn install(source: &mut super::Disc, assets: &Path, output: &Path) ->
                 return Ok((color.clone(), true));
             }
             let path = format!("{key}/textures/body-texture-{index}.ktx2");
-            output::write(
-                &output.join(&path),
-                &super::lossless_texture(palette, index)?,
-            )?;
+            output.save_bytes(&path, &super::lossless_texture(palette, index)?)?;
             Ok((path, true))
         })?;
     }
@@ -91,7 +91,8 @@ pub(super) fn accessory(
     part: &mut ScenePart,
 ) -> Result<()> {
     let mut files = Vec::new();
-    let (mesh, mut native) = battle_effect_media::static_model(body, stem, &[], &mut files)?;
+    let (mesh, mut native) =
+        battle_effect_media::static_model(body, stem, &[], &mut files)?.finish()?;
     let steam = part.materials.first().context("missing wing material")?;
     for material in &mut native.materials {
         material.draw_order += steam.draw_order;
@@ -114,6 +115,6 @@ pub(super) fn accessory(
     part.mesh = native.mesh;
     part.textures = native.textures;
     part.materials = native.materials;
-    output::write_files(output, files)?;
-    output::write(&output.join(&part.mesh), &mesh)
+    output.write_files(files)?;
+    output.save_bytes(&part.mesh, &mesh)
 }

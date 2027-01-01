@@ -1,7 +1,9 @@
 //! Cooked, vector-derived Kenney CC0 input prompts (256px per glyph).
 use anyhow::Context as ContextExt;
 use bevy::prelude::*;
-use resonance_content::input::{AxisDirection, Keymap, PhysicalInput, StandardAction};
+#[cfg(test)]
+use resonance_content::input::AxisDirection;
+use resonance_content::input::{Keymap, PhysicalInput, StandardAction};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -12,19 +14,7 @@ pub(crate) enum PromptDevice {
 }
 pub(crate) use resonance_content::input_prompts::Atlas;
 #[cfg(test)]
-pub(crate) fn test_image() -> &'static [u8] {
-    include_bytes!("../../../resources/input-prompts/atlas.ktx2")
-}
-#[cfg(test)]
-pub(crate) fn default_atlas() -> &'static Atlas {
-    static ATLAS: std::sync::OnceLock<Atlas> = std::sync::OnceLock::new();
-    ATLAS.get_or_init(|| {
-        serde_json::from_slice(include_bytes!(
-            "../../../resources/input-prompts/atlas.json"
-        ))
-        .unwrap()
-    })
-}
+pub(crate) use resonance_content::input_prompts::fixture::{default_atlas, test_image};
 pub(crate) fn install(app: &mut App) {
     app.init_resource::<DeviceTracker>();
 }
@@ -98,24 +88,17 @@ impl DeviceTracker {
     pub(crate) fn device(&self) -> PromptDevice {
         self.device
     }
-    fn sample<'a>(
+    fn sample<'a, 'b, I: Iterator<Item = &'b PhysicalInput>>(
         &mut self,
         keys: &ButtonInput<KeyCode>,
         pads: impl IntoIterator<Item = (Entity, &'a Gamepad)>,
-        configured: &BTreeSet<PhysicalInput>,
+        configured: impl Fn() -> I,
         keymap: &Keymap,
     ) {
         let configured_press = |input: &PhysicalInput| {
-            configured.contains(input)
-                || configured.iter().any(|bound| {
-                    matches!(
-                        bound,
-                        PhysicalInput::Direction(_)
-                            | PhysicalInput::Axis(
-                                AxisDirection::LeftHorizontal | AxisDirection::RightHorizontal
-                            )
-                    ) && keymap.same_arte_input(bound, input)
-                })
+            configured().any(|bound| {
+                bound == input || bound.shared_direction() && keymap.same_arte_input(bound, input)
+            })
         };
         let overlay = keys.pressed(KeyCode::Tab)
             && (keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight));
@@ -127,31 +110,14 @@ impl DeviceTracker {
         let mut connected = BTreeSet::new();
         for (entity, pad) in pads {
             connected.insert(entity);
-            if pad
+            controller |= pad
                 .get_just_pressed()
-                .any(|button| configured_press(&PhysicalInput::Button(format!("{button:?}"))))
-            {
-                controller = true;
-            }
-            let left = pad.left_stick();
-            let right = pad.right_stick();
-            let values = [left.x, left.y, right.x, right.y];
-            let previous = self.axes.entry(entity).or_default();
-            use AxisDirection::*;
-            for (index, [negative, positive]) in [
-                [LeftLeft, LeftRight],
-                [LeftDown, LeftUp],
-                [RightLeft, RightRight],
-                [RightDown, RightUp],
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let value = values[index];
-                let input = PhysicalInput::Axis(if value < 0. { negative } else { positive });
-                if previous[index].sample(value) && configured_press(&input) {
-                    controller = true;
-                }
+                .any(|button| configured_press(&PhysicalInput::Button(format!("{button:?}"))));
+            let samples = crate::input::stick_axes(pad, std::convert::identity);
+            let axes = self.axes.entry(entity).or_default();
+            for (axis, (direction, value)) in axes.iter_mut().zip(samples) {
+                controller |=
+                    axis.sample(value) && configured_press(&PhysicalInput::Axis(direction));
             }
         }
         self.axes.retain(|entity, _| connected.contains(entity));
@@ -167,46 +133,26 @@ impl DeviceTracker {
         }
     }
 }
-fn configured_inputs<'a>(
+/// Validate each recorded chord once. Direction and button edges can then
+/// scan the two borrowed binding slices without allocating per event.
+fn chord_inputs<'a>(
     map: &Keymap,
     chords: impl IntoIterator<Item = &'a resonance_content::input::InputChord>,
-) -> BTreeSet<PhysicalInput> {
-    map.bindings
-        .iter()
-        .flatten()
-        .cloned()
-        .chain(
-            chords
-                .into_iter()
-                .filter(|chord| chord.validate(map).is_ok())
-                .flat_map(|chord| chord.0.iter().cloned()),
-        )
+) -> Vec<&'a PhysicalInput> {
+    chords
+        .into_iter()
+        .filter(|chord| chord.validate(map).is_ok())
+        .flat_map(|chord| &chord.0)
         .collect()
 }
 
 pub(crate) fn track_device(
     keys: Res<ButtonInput<KeyCode>>,
     pads: Query<(Entity, &Gamepad)>,
-    session: Option<Res<crate::new_game::Session>>,
-    title: Option<Res<crate::saves::title::TitleMenu>>,
-    battle: Option<Res<crate::battle::Owner>>,
-    preferences: Option<Res<crate::config::Preferences>>,
+    sources: crate::input::BindingSources,
     mut tracker: ResMut<DeviceTracker>,
 ) {
-    let party = battle
-        .as_ref()
-        .and_then(|owner| owner.prompt_party())
-        .or_else(|| {
-            session
-                .as_ref()
-                .and_then(|session| session.events().world.party.as_ref())
-        });
-    let menu = crate::input::active_menu(
-        session.as_ref().and_then(|session| session.menu()),
-        title.as_ref().map(|title| &title.0),
-    )
-    .map(|(_, menu)| menu);
-    let map = crate::input::active_keymap(menu, party, preferences.as_deref());
+    let (map, party) = sources.active();
     let chords = party.into_iter().flat_map(|party| {
         party.members.iter().flat_map(move |owner| {
             owner
@@ -215,8 +161,11 @@ pub(crate) fn track_device(
                 .map(|binding| &binding.chord)
         })
     });
-    let configured = configured_inputs(&map, chords);
-    tracker.sample(&keys, pads.iter(), &configured, &map);
+    // Most frames have no fresh input. Resolve and validate the party's
+    // recorded chords on the first relevant press or stick edge only.
+    let extra = std::cell::LazyCell::new(|| chord_inputs(map, chords));
+    let configured = || map.bindings.iter().flatten().chain(extra.iter().copied());
+    tracker.sample(&keys, pads.iter(), configured, map);
 }
 pub(crate) fn action_input(
     map: &Keymap,
@@ -235,9 +184,7 @@ pub(crate) fn action_rect_state(
     pressed: bool,
     device: PromptDevice,
 ) -> [u32; 4] {
-    action_input(map, action, device)
-        .map(|input| rect_state(atlas, input, pressed))
-        .unwrap_or_else(|| named_state(atlas, "button", pressed))
+    icon(atlas, action_input(map, action, device), pressed).0
 }
 pub(crate) fn named_state(atlas: &Atlas, name: &str, pressed: bool) -> [u32; 4] {
     if pressed && let Some(rect) = atlas.pressed.get(name) {
@@ -253,19 +200,21 @@ pub(crate) fn named_state(atlas: &Atlas, name: &str, pressed: bool) -> [u32; 4] 
 pub(crate) fn rect(atlas: &Atlas, input: &PhysicalInput) -> [u32; 4] {
     rect_state(atlas, input, false)
 }
-pub(crate) fn rect_state(atlas: &Atlas, input: &PhysicalInput, pressed: bool) -> [u32; 4] {
-    let name = name(input);
-    named_state(
-        atlas,
-        if atlas.icons.contains_key(&name) {
-            &name
-        } else {
-            "button"
-        },
-        pressed,
-    )
+#[cfg(test)]
+fn rect_state(atlas: &Atlas, input: &PhysicalInput, pressed: bool) -> [u32; 4] {
+    icon(atlas, Some(input), pressed).0
 }
-pub(crate) fn short_label(input: &PhysicalInput) -> String {
+/// An unbound action has a plain cap. An unknown binding adds its label.
+pub(crate) fn icon(
+    atlas: &Atlas,
+    input: Option<&PhysicalInput>,
+    pressed: bool,
+) -> ([u32; 4], Option<String>) {
+    let key = input.and_then(|i| icon_name(atlas, i));
+    let rect = named_state(atlas, key.as_deref().unwrap_or("button"), pressed);
+    (rect, input.filter(|_| key.is_none()).map(short_label))
+}
+fn short_label(input: &PhysicalInput) -> String {
     match input {
         PhysicalInput::Button(button) => button
             .strip_prefix("Other(")
@@ -291,60 +240,34 @@ pub(crate) fn name(input: &PhysicalInput) -> String {
         }
         PhysicalInput::Direction(direction) => {
             use resonance_content::input::{DirectionSlot::*, DirectionSource::*};
-            match (direction.source, direction.slot) {
-                (Keyboard, Horizontal) => "key_horizontal",
-                (DPad, Horizontal) => "pad_dpad_horizontal",
-                (Keyboard, Left) => "key_left",
-                (Keyboard, Right) => "key_right",
-                (Keyboard, Up) => "key_up",
-                (Keyboard, Down) => "key_down",
-                (DPad, Left) => "pad_dpad_left",
-                (DPad, Right) => "pad_dpad_right",
-                (DPad, Up) => "pad_dpad_up",
-                (DPad, Down) => "pad_dpad_down",
-                (LeftStick, Horizontal) => "stick_l_horizontal",
-                (RightStick, Horizontal) => "stick_r_horizontal",
-                (LeftStick, Left) => "stick_l_left",
-                (LeftStick, Right) => "stick_l_right",
-                (LeftStick, Up) => "stick_l_up",
-                (LeftStick, Down) => "stick_l_down",
-                (RightStick, Left) => "stick_r_left",
-                (RightStick, Right) => "stick_r_right",
-                (RightStick, Up) => "stick_r_up",
-                (RightStick, Down) => "stick_r_down",
-            }
-            .into()
+            let prefix = match direction.source {
+                Keyboard => "key",
+                DPad => "pad_dpad",
+                LeftStick => "stick_l",
+                RightStick => "stick_r",
+            };
+            let suffix = match direction.slot {
+                Horizontal => "horizontal",
+                Left => "left",
+                Right => "right",
+                Up => "up",
+                Down => "down",
+            };
+            format!("{prefix}_{suffix}")
         }
         PhysicalInput::Key(key) => {
             let name = match key.as_str() {
-                "Enter" | "NumpadEnter" => "enter",
-                "Escape" => "escape",
-                "Space" => "space",
-                "Tab" => "tab",
                 "ArrowLeft" => "left",
                 "ArrowRight" => "right",
                 "ArrowUp" => "up",
                 "ArrowDown" => "down",
-                "Home" => "home",
                 "PageUp" => "page_up",
                 "PageDown" => "page_down",
                 "ShiftLeft" | "ShiftRight" => "shift",
                 "ControlLeft" | "ControlRight" => "control",
                 "AltLeft" | "AltRight" => "alt",
-                "Backspace" => "backspace",
-                "Delete" => "delete",
-                "Insert" => "insert",
                 "BracketLeft" => "bracket_left",
                 "BracketRight" => "bracket_right",
-                "Minus" => "minus",
-                "Equal" => "equal",
-                "Comma" => "comma",
-                "Period" => "period",
-                "Semicolon" => "semicolon",
-                "Slash" => "slash",
-                "Backslash" => "backslash",
-                "Quote" => "quote",
-                "Backquote" => "backquote",
                 "SuperLeft" | "SuperRight" => "win",
                 "Fn" => "function",
                 "NumpadAdd" => "plus",
@@ -352,19 +275,12 @@ pub(crate) fn name(input: &PhysicalInput) -> String {
                 "NumpadMultiply" => "asterisk",
                 "NumpadDivide" => "slash",
                 "NumpadDecimal" => "period",
-                other => {
-                    return format!(
-                        "key_{}",
-                        other
-                            .strip_prefix("Key")
-                            .or_else(|| other.strip_prefix("Digit"))
-                            .or_else(|| other.strip_prefix("Numpad"))
-                            .unwrap_or(other)
-                            .to_lowercase()
-                    );
-                }
+                other => ["Key", "Digit", "Numpad"]
+                    .iter()
+                    .find_map(|prefix| other.strip_prefix(prefix))
+                    .unwrap_or(other),
             };
-            format!("key_{name}")
+            format!("key_{}", name.to_lowercase())
         }
         PhysicalInput::Button(button) => match button.as_str() {
             "South" => "pad_a",
@@ -390,31 +306,44 @@ pub(crate) fn name(input: &PhysicalInput) -> String {
             _ => "button",
         }
         .into(),
-        PhysicalInput::Axis(direction) => match direction {
-            AxisDirection::LeftUp => "stick_l_up",
-            AxisDirection::RightUp => "stick_r_up",
-            AxisDirection::LeftDown => "stick_l_down",
-            AxisDirection::RightDown => "stick_r_down",
-            AxisDirection::LeftLeft => "stick_l_left",
-            AxisDirection::RightLeft => "stick_r_left",
-            AxisDirection::LeftRight => "stick_l_right",
-            AxisDirection::RightRight => "stick_r_right",
-            AxisDirection::LeftHorizontal => "stick_l_horizontal",
-            AxisDirection::RightHorizontal => "stick_r_horizontal",
-        }
-        .into(),
+        PhysicalInput::Axis(axis) => name(&PhysicalInput::Direction(axis.direction())),
     }
 }
-pub(crate) fn has_specific_icon(atlas: &Atlas, input: &PhysicalInput) -> bool {
-    atlas.icons.contains_key(&name(input))
-        && !matches!(input, PhysicalInput::Button(_) if name(input) == "button")
+fn icon_name(atlas: &Atlas, input: &PhysicalInput) -> Option<String> {
+    let name = name(input);
+    (atlas.icons.contains_key(&name)
+        && !matches!(input, PhysicalInput::Button(_) if name=="button"))
+    .then_some(name)
+}
+#[cfg(test)]
+fn has_specific_icon(atlas: &Atlas, input: &PhysicalInput) -> bool {
+    icon_name(atlas, input).is_some()
 }
 
 pub(crate) struct PromptQuad {
     pub rect: [f32; 4],
     pub uv: [u32; 4],
-    pub input: Option<PhysicalInput>,
+    pub label: Option<String>,
     pub pressed: bool,
+}
+impl PromptQuad {
+    pub fn key(atlas: &Atlas, input: &PhysicalInput, rect: [f32; 4], pressed: bool) -> Self {
+        let (uv, label) = icon(atlas, Some(input), pressed);
+        Self {
+            rect,
+            pressed,
+            uv,
+            label,
+        }
+    }
+
+    /// Generic caps put a short label above the centre of the key.
+    pub fn caption(&self, size: f32) -> Option<(&str, [f32; 2], [f32; 2])> {
+        let label = self.label.as_deref()?;
+        let width = (size / label.len().max(1) as f32).min(12.);
+        let [x, y, ..] = self.rect;
+        Some((label, [x + 3., y + size * 0.3], [width, size * 0.4]))
+    }
 }
 /// Resolve script glyphs at draw time, including remaps and the active device.
 /// A keyboard direction group consists of individual configured keys, never a
@@ -431,76 +360,53 @@ pub(crate) fn controller_quads(
     let glyph = resonance_content::input_prompts::controller_glyph(id)
         .ok_or_else(|| anyhow::anyhow!("unknown controller glyph {id}"))?;
     let rect = [left, top, right, bottom];
-    let icon = |input: PhysicalInput, rect, pressed| PromptQuad {
-        uv: rect_state(atlas, &input, pressed),
-        rect,
-        input: Some(input),
-        pressed,
-    };
-    if let G::Action(action, pressed) = glyph {
-        return Ok(action_input(map, action, device)
-            .map(|input| icon(input.clone(), rect, pressed && pressed_frame))
-            .into_iter()
-            .collect());
-    }
+    use StandardAction::*;
     let actions: &[StandardAction] = match glyph {
-        G::Movement => &[
-            StandardAction::MoveUp,
-            StandardAction::MoveLeft,
-            StandardAction::MoveDown,
-            StandardAction::MoveRight,
-        ],
-        G::Camera => &[
-            StandardAction::CameraUp,
-            StandardAction::CameraLeft,
-            StandardAction::CameraDown,
-            StandardAction::CameraRight,
-        ],
-        G::Orders => &[
-            StandardAction::OrderUp,
-            StandardAction::OrderLeft,
-            StandardAction::OrderCancel,
-            StandardAction::OrderRight,
-        ],
-        G::Horizontal => &[StandardAction::MoveLeft, StandardAction::MoveRight],
+        G::Movement => &[MoveUp, MoveLeft, MoveDown, MoveRight],
+        G::Camera => &[CameraUp, CameraLeft, CameraDown, CameraRight],
+        G::Orders => &[OrderUp, OrderLeft, OrderCancel, OrderRight],
+        G::Horizontal => &[MoveLeft, MoveRight],
         G::Panel => anyhow::bail!("window ornament is not an input prompt"),
-        G::Action(..) => unreachable!(),
+        G::Action(action, pressed) => {
+            return Ok(action_input(map, action, device)
+                .map(|input| PromptQuad::key(atlas, input, rect, pressed && pressed_frame))
+                .into_iter()
+                .collect());
+        }
     };
-    let inputs: Vec<_> = actions
-        .iter()
-        .filter_map(|&action| action_input(map, action, device))
-        .collect();
-    if !inputs.is_empty() && inputs.iter().all(|i| matches!(i, PhysicalInput::Axis(_))) {
-        return Ok(vec![PromptQuad {
-            rect,
-            uv: named_state(
-                atlas,
-                if glyph == G::Horizontal {
-                    "stick_horizontal"
-                } else {
-                    "stick"
-                },
-                glyph == G::Horizontal && pressed_frame,
-            ),
-            input: None,
-            pressed: glyph == G::Horizontal && pressed_frame,
-        }]);
-    }
-    let size = ((right - left) / if actions.len() == 2 { 2. } else { 3. }).min((bottom - top) / 2.);
-    let x = left + ((right - left) - size * if actions.len() == 2 { 2. } else { 3. }) / 2.;
-    let y = top + ((bottom - top) - size * 2.) / 2.;
-    Ok(actions
+    let horizontal = glyph == G::Horizontal;
+    let inputs = actions
         .iter()
         .enumerate()
-        .filter_map(|(index, &action)| {
-            let input = action_input(map, action, device)?;
-            let [dx, dy] = if actions.len() == 2 {
+        .filter_map(|(i, &action)| action_input(map, action, device).map(|input| (i, input)));
+    let mut group = inputs.clone().peekable();
+    if group.peek().is_some() && group.all(|(_, input)| matches!(input, PhysicalInput::Axis(_))) {
+        let pressed = horizontal && pressed_frame;
+        let name = if horizontal {
+            "stick_horizontal"
+        } else {
+            "stick"
+        };
+        return Ok(vec![PromptQuad {
+            rect,
+            uv: named_state(atlas, name, pressed),
+            label: None,
+            pressed,
+        }]);
+    }
+    let columns = if horizontal { 2. } else { 3. };
+    let size = ((right - left) / columns).min((bottom - top) / 2.);
+    let x = left + ((right - left) - size * columns) / 2.;
+    let y = top + ((bottom - top) - size * 2.) / 2.;
+    Ok(inputs
+        .map(|(index, input)| {
+            let [dx, dy] = if horizontal {
                 [index as f32, 0.5]
             } else {
                 [[1., 0.], [0., 1.], [1., 1.], [2., 1.]][index]
             };
             let [x, y] = [x + dx * size, y + dy * size];
-            Some(icon(input.clone(), [x, y, x + size, y + size], false))
+            PromptQuad::key(atlas, input, [x, y, x + size, y + size], false)
         })
         .collect())
 }
@@ -508,28 +414,32 @@ pub(crate) fn controller_quads(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use resonance_content::observe;
     #[test]
     fn script_and_inline_glyphs_resolve_remapped_icons_and_pressed_frames() -> anyhow::Result<()> {
         use resonance_content::input_prompts::{ControllerGlyph, controller_glyph};
         let mut atlas = default_atlas().clone();
         let mut map = Keymap::default();
         // Deterministic keyboard prompts, independent of the active device.
-        for row in &mut map.bindings {
+        for row in map.bindings_mut() {
             row.retain(PhysicalInput::keyboard);
         }
+        let draw = |atlas: &Atlas, map: &Keymap, id, pressed| {
+            controller_quads(
+                atlas,
+                map,
+                id,
+                [0., 0., 24., 24.],
+                pressed,
+                PromptDevice::Controller,
+            )
+        };
         for id in 0..39 {
             let glyph = controller_glyph(id).unwrap();
             if glyph == ControllerGlyph::Panel {
                 continue;
             }
-            let quads = controller_quads(
-                &atlas,
-                &map,
-                id,
-                [0., 0., 24., 24.],
-                true,
-                PromptDevice::Controller,
-            )?;
+            let quads = draw(&atlas, &map, id, true)?;
             assert!(!quads.is_empty(), "missing glyph {id}");
             for quad in &quads {
                 assert!(
@@ -541,19 +451,10 @@ mod tests {
             }
             if let ControllerGlyph::Action(action, pressed) = glyph {
                 let input = &map.get(action)[0];
-                assert_eq!(quads.len(), 1);
-                assert_eq!(quads[0].uv, rect_state(&atlas, input, pressed));
-                assert_eq!(
-                    controller_quads(
-                        &atlas,
-                        &map,
-                        id,
-                        [0., 0., 24., 24.],
-                        false,
-                        PromptDevice::Controller
-                    )?[0]
-                        .uv,
-                    rect_state(&atlas, input, false)
+                observe!(
+                    quads.len() => 1,
+                    quads[0].uv => rect_state(&atlas, input, pressed),
+                    draw(&atlas, &map, id, false)?[0].uv => rect_state(&atlas, input, false),
                 );
             }
         }
@@ -572,41 +473,14 @@ mod tests {
         map.assign(StandardAction::Confirm, key.clone());
         atlas.icons.insert("key_f11".into(), [12, 24, 256, 256]);
         atlas.pressed.insert("key_f11".into(), [300, 24, 256, 256]);
-        assert_eq!(
-            controller_quads(
-                &atlas,
-                &map,
-                5,
-                [0., 0., 24., 24.],
-                true,
-                PromptDevice::Controller
-            )?[0]
-                .uv,
-            [12, 24, 256, 256]
-        );
-        assert_eq!(
-            controller_quads(
-                &atlas,
-                &map,
-                6,
-                [0., 0., 24., 24.],
-                true,
-                PromptDevice::Controller
-            )?[0]
-                .uv,
-            [300, 24, 256, 256]
-        );
-        assert!(
-            controller_quads(
-                &atlas,
-                &map,
-                39,
-                [0., 0., 24., 24.],
-                true,
-                PromptDevice::Controller
-            )
-            .is_err()
-        );
+        for (id, x) in [(5, 12), (6, 300)] {
+            assert_eq!(
+                draw(&atlas, &map, id, true)?[0].uv,
+                [x, 24, 256, 256],
+                "glyph {id}"
+            );
+        }
+        assert!(draw(&atlas, &map, 39, true).is_err());
         Ok(())
     }
     #[test]
@@ -646,85 +520,75 @@ mod tests {
             ("Select", "pad_back"),
         ] {
             let input = PhysicalInput::Button(button.into());
-            assert_eq!(name(&input), icon);
-            assert!(has_specific_icon(default_atlas(), &input));
+            observe!(name(&input) => icon, has_specific_icon(default_atlas(), &input));
         }
         let unknown = PhysicalInput::Button("Other(42)".into());
-        assert!(!has_specific_icon(default_atlas(), &unknown));
-        assert_eq!(short_label(&unknown), "B42");
+        observe!(!has_specific_icon(default_atlas(), &unknown), short_label(&unknown) => "B42");
     }
 }
 
 #[cfg(test)]
 mod loading_tests {
     use super::*;
+    use crate::test_support::TestApp;
     use resonance_content::input_prompts as prompts;
 
     fn image_app(root: &std::path::Path) -> App {
         let mut app = App::new();
         crate::texture::decoded_files(&mut app, root);
-        app.add_plugins((
-            MinimalPlugins,
-            bevy::asset::AssetPlugin {
-                file_path: root.to_string_lossy().into_owned(),
-                ..default()
-            },
-        ))
-        .init_asset::<Image>()
-        .register_asset_loader(bevy::image::ImageLoader::new(
-            bevy::image::CompressedImageFormats::NONE,
-        ))
-        .add_plugins(crate::texture::TexturePlugin);
+        crate::field_ui::fixture::images(&mut app, root)
+            .register_asset_loader(bevy::image::ImageLoader::new(
+                bevy::image::CompressedImageFormats::NONE,
+            ))
+            .add_plugins(crate::texture::TexturePlugin);
         app.finish();
         app.cleanup();
         app
     }
 
-    #[test]
-    fn missing_manifest_reports_the_path() {
-        let app = image_app(std::path::Path::new("assets"));
-        let error = prepare(
-            &|_| anyhow::bail!("absent"),
-            app.world().resource::<AssetServer>(),
-        )
-        .unwrap_err();
-        assert!(format!("{error:#}").contains(prompts::MANIFEST_PATH));
-    }
+    resonance_content::scenarios! {
+        setup { let app = image_app(std::path::Path::new("assets")); }
+        missing_manifest_reports_the_path {
+            let error = prepare(
+                &|_| anyhow::bail!("absent"),
+                app.read_resource::<AssetServer>(),
+            )
+            .unwrap_err();
+            assert!(format!("{error:#}").contains(prompts::MANIFEST_PATH));
+        }
 
-    #[test]
-    fn cooked_manifest_changes_prompt_rectangles() -> anyhow::Result<()> {
-        let app = image_app(std::path::Path::new("assets"));
-        let server = app.world().resource::<AssetServer>();
-        let mut modified = default_atlas().clone();
-        modified.icons.insert("key_z".into(), [0, 0, 512, 512]);
-        let loaded = prepare(
-            &|path| match path {
-                prompts::MANIFEST_PATH => Ok(serde_json::to_vec(&modified)?),
-                _ => anyhow::bail!("presentation preparation must only read the layout"),
-            },
-            server,
-        )?;
-        assert_eq!(
-            server.get_path(loaded.image.id()).unwrap().to_string(),
-            prompts::IMAGE_PATH
-        );
-        let z = PhysicalInput::Key("KeyZ".into());
-        assert_ne!(rect(default_atlas(), &z), rect(&loaded.atlas, &z));
-        assert_eq!(rect(&loaded.atlas, &z), [0, 0, 512, 512]);
-        Ok(())
+        cooked_manifest_changes_prompt_rectangles {
+            let server = app.read_resource::<AssetServer>();
+            let mut modified = default_atlas().clone();
+            modified.icons.insert("key_z".into(), [0, 0, 512, 512]);
+            let loaded = prepare(
+                &|path| match path {
+                    prompts::MANIFEST_PATH => Ok(serde_json::to_vec(&modified)?),
+                    _ => anyhow::bail!("presentation preparation must only read the layout"),
+                },
+                server,
+            )?;
+            assert_eq!(
+                server.get_path(loaded.image.id()).unwrap().to_string(),
+                prompts::IMAGE_PATH
+            );
+            let z = PhysicalInput::Key("KeyZ".into());
+            assert_ne!(rect(default_atlas(), &z), rect(&loaded.atlas, &z));
+            assert_eq!(rect(&loaded.atlas, &z), [0, 0, 512, 512]);
+        }
     }
 
     #[test]
     fn the_normal_image_loader_decodes_textures_and_reports_missing_or_corrupt_files()
     -> anyhow::Result<()> {
         let [width, height] = default_atlas().size;
-        let compressed = resonance_asset_writer::gpu::encode_rgba8(
+        let compressed = resonance_formats::gpu::encode_rgba8(
             width,
             height,
             &[17, 31, 59, 255].repeat((width * height) as usize),
         )?;
         use bevy::render::render_resource::TextureFormat::{Rgba8Unorm, Rgba8UnormSrgb};
-        let srgb = resonance_asset_writer::ktx2::with_transfer(compressed.clone(), true)?;
+        let srgb = resonance_formats::ktx2::with_transfer(compressed.clone(), true)?;
         for (bytes, format) in [
             (Some(test_image()), Some(Rgba8Unorm)),
             (Some(compressed.as_slice()), Some(Rgba8Unorm)),
@@ -732,45 +596,30 @@ mod loading_tests {
             (Some(b"invalid KTX2".as_slice()), None),
             (None, None),
         ] {
-            let root = tempfile::tempdir()?;
-            let image_path = root.path().join(prompts::IMAGE_PATH);
-            std::fs::create_dir_all(image_path.parent().unwrap())?;
+            let root = crate::test_support::Overlay::empty()?;
             if let Some(bytes) = bytes {
-                std::fs::write(&image_path, bytes)?;
+                root.write(prompts::IMAGE_PATH, bytes)?;
             }
-            std::fs::write(
-                root.path().join(prompts::MANIFEST_PATH),
-                serde_json::to_vec(default_atlas())?,
-            )?;
-            let mut app = image_app(root.path());
+            root.save(prompts::MANIFEST_PATH, default_atlas())?;
+            let mut app = image_app(&root.path());
             // Preparation reads only the layout. The image loader owns the
             // texture read, decoding and any texture errors.
             let prepared = prepare(
                 &|path| Ok(std::fs::read(root.path().join(path))?),
-                app.world().resource::<AssetServer>(),
+                app.read_resource::<AssetServer>(),
             )?;
-            let mut finished = false;
-            for _ in 0..1000 {
+            let loaded = crate::test_support::until(5, 5, "image loader did not finish", || {
                 app.update();
-                if let Some(image) = app.world().resource::<Assets<Image>>().get(&prepared.image) {
-                    assert_eq!(Some(image.texture_descriptor.format), format);
+                if let Some(image) = app.read_resource::<Assets<Image>>().get(&prepared.image) {
                     assert_eq!([image.width(), image.height()], prepared.atlas.size);
-                    finished = true;
-                    break;
+                    return Ok(Some(Some(image.texture_descriptor.format)));
                 }
-                if matches!(
-                    app.world()
-                        .resource::<AssetServer>()
-                        .get_load_state(prepared.image.id()),
-                    Some(bevy::asset::LoadState::Failed(_))
-                ) {
-                    assert!(format.is_none());
-                    finished = true;
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            assert!(finished, "image loader did not finish");
+                let state = app
+                    .read_resource::<AssetServer>()
+                    .get_load_state(prepared.image.id());
+                Ok(matches!(state, Some(bevy::asset::LoadState::Failed(_))).then_some(None))
+            })?;
+            assert_eq!(loaded, format);
         }
         Ok(())
     }
@@ -779,43 +628,89 @@ mod loading_tests {
 #[cfg(test)]
 mod device_tests {
     use super::*;
-    use resonance_content::input::InputChord;
+    use crate::input::fixture::{Change, Devices};
+    use crate::test_support::prelude::*;
+    use Change::{Button, Press, Tilt};
+    use GamepadAxis::LeftStickX;
+    use GamepadButton::{East, South};
+    use KeyCode::{Enter, F11, F24, KeyA};
+    use PromptDevice::{Controller, Keyboard};
+    use StandardAction::Confirm;
+    use resonance_content::input::fixture::{chord, key, pad};
+
+    #[derive(Default)]
+    struct Trace {
+        state: Devices,
+        tracker: DeviceTracker,
+        map: Keymap,
+        configured: Option<Vec<PhysicalInput>>,
+        unplugged: bool,
+    }
+    impl Trace {
+        fn frame<const N: usize>(&mut self, events: [Change; N], expected: PromptDevice) {
+            // Prompt rows represent fresh keyboard presses, including repeats
+            // separated by a release. Buttons and sticks stay held across rows.
+            for change in events {
+                if let Press(code) = change {
+                    self.state.keys.release(code);
+                }
+            }
+            self.state.sample(events);
+            let pads = (!self.unplugged).then_some((Entity::from_bits(1), &self.state.pad));
+            let controls = self
+                .configured
+                .as_ref()
+                .map(std::slice::from_ref)
+                .unwrap_or(self.map.bindings.as_slice());
+            self.tracker.sample(
+                &self.state.keys,
+                pads,
+                || controls.iter().flatten(),
+                &self.map,
+            );
+            assert_eq!(self.tracker.device(), expected, "events {events:?}");
+        }
+        fn tilts(&mut self, axis: GamepadAxis, values: &[f32], expected: PromptDevice) {
+            for &v in values {
+                self.frame([Tilt(axis, v)], expected);
+            }
+        }
+    }
 
     #[test]
     fn shared_digital_slots_activate_prompts_for_either_horizontal_direction() {
         use resonance_content::input::{ArteDirection, DirectionSlot, DirectionSource};
         let mut map = Keymap::default();
-        map.assign(StandardAction::MoveLeft, PhysicalInput::Key("KeyJ".into()));
-        map.assign(StandardAction::MoveRight, PhysicalInput::Key("KeyL".into()));
-        for source in [DirectionSource::Keyboard, DirectionSource::DPad] {
-            let input = PhysicalInput::Direction(ArteDirection {
+        map.assign(StandardAction::MoveLeft, key("KeyJ"));
+        map.assign(StandardAction::MoveRight, key("KeyL"));
+        for (source, from, to, events) in [
+            (
+                DirectionSource::Keyboard,
+                Controller,
+                Keyboard,
+                [KeyCode::KeyJ, KeyCode::KeyL].map(Press),
+            ),
+            (
+                DirectionSource::DPad,
+                Keyboard,
+                Controller,
+                [GamepadButton::DPadLeft, GamepadButton::DPadRight].map(Button),
+            ),
+        ] {
+            let dir = ArteDirection {
                 source,
                 slot: DirectionSlot::Horizontal,
-            });
+            };
+            let input = PhysicalInput::Direction(dir);
             assert!(has_specific_icon(default_atlas(), &input));
-            let configured = [input].into();
-            for (key, button) in [
-                (KeyCode::KeyJ, GamepadButton::DPadLeft),
-                (KeyCode::KeyL, GamepadButton::DPadRight),
-            ] {
-                let mut tracker = DeviceTracker::default();
-                let mut keys = ButtonInput::default();
-                let mut pad = Gamepad::default();
-                if source == DirectionSource::Keyboard {
-                    keys.press(key);
-                } else {
-                    tracker.device = PromptDevice::Keyboard;
-                    pad.digital_mut().press(button);
-                }
-                tracker.sample(&keys, [(Entity::from_bits(1), &pad)], &configured, &map);
-                assert_eq!(
-                    tracker.device(),
-                    if source == DirectionSource::Keyboard {
-                        PromptDevice::Keyboard
-                    } else {
-                        PromptDevice::Controller
-                    }
-                );
+            for event in events {
+                let mut trace = Trace {
+                    map: map.clone(),
+                    configured: Some(vec![input.clone()]),
+                    ..default()
+                };
+                trace.tracker.device = from;
+                trace.frame([event], to);
             }
         }
     }
@@ -829,401 +724,176 @@ mod device_tests {
                 .add_systems(Update, track_device);
             app
         };
-        let mut keyboard_app = make_app();
-        let mut controller_app = make_app();
-        keyboard_app
-            .world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::Enter);
-        keyboard_app.update();
-        let entity = controller_app.world_mut().spawn(Gamepad::default()).id();
-        controller_app
-            .world_mut()
-            .entity_mut(entity)
-            .get_mut::<Gamepad>()
-            .unwrap()
-            .digital_mut()
-            .press(GamepadButton::South);
-        controller_app.update();
+        let mut keys = make_app();
+        let mut pad = make_app();
+        keys.edit_resource::<ButtonInput<KeyCode>>().press(Enter);
+        keys.update();
+        let mut gamepad = Gamepad::default();
+        gamepad.digital_mut().press(South);
+        pad.world_mut().spawn(gamepad);
+        pad.update();
+
         let map = Keymap::default();
-        let keyboard = keyboard_app.world().resource::<DeviceTracker>().device();
-        let controller = controller_app.world().resource::<DeviceTracker>().device();
-        assert_eq!(keyboard, PromptDevice::Keyboard);
-        assert_eq!(controller, PromptDevice::Controller);
-        assert_eq!(
-            action_input(&map, StandardAction::Confirm, keyboard),
-            Some(&PhysicalInput::Key("Enter".into()))
+        let device = |app: &App| app.read_resource::<DeviceTracker>().device();
+        let (keyboard, controller) = (device(&keys), device(&pad));
+        let input = |d| action_input(&map, Confirm, d);
+        let quad = |d| action_rect_state(default_atlas(), &map, Confirm, false, d);
+        observe!("independent prompt sources";
+            (keyboard,controller) => (Keyboard,Controller);
+            input(keyboard) => Some(&key("Enter"));
+            input(controller) => Some(&PhysicalInput::Button("South".into()));
+            quad(keyboard) != quad(controller);
         );
-        assert_eq!(
-            action_input(&map, StandardAction::Confirm, controller),
-            Some(&PhysicalInput::Button("South".into()))
-        );
-        assert_ne!(
-            action_rect_state(
-                default_atlas(),
-                &map,
-                StandardAction::Confirm,
-                false,
-                keyboard
-            ),
-            action_rect_state(
-                default_atlas(),
-                &map,
-                StandardAction::Confirm,
-                false,
-                controller
-            ),
-        );
-        keyboard_app
-            .world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .clear();
-        keyboard_app.update();
-        assert_eq!(
-            controller_app.world().resource::<DeviceTracker>().device(),
-            controller
-        );
+        keys.edit_resource::<ButtonInput<KeyCode>>().clear();
+        keys.update();
+        assert_eq!(device(&pad), controller);
     }
 
     #[test]
     fn only_configured_presses_switch_device_and_holding_does_not_reclaim_it() {
-        let map = Keymap::default();
-        let configured = configured_inputs(&map, []);
-        let mut tracker = DeviceTracker::default();
-        let mut keys = ButtonInput::default();
-        let mut pad = Gamepad::default();
-        let entity = Entity::from_bits(1);
-        assert!(
-            tracker.device == PromptDevice::Controller,
-            "controller is the default until a valid keyboard press"
-        );
-        keys.press(KeyCode::F24);
-        tracker.sample(&keys, [(entity, &pad)], &configured, &Keymap::default());
-        assert!(tracker.device == PromptDevice::Controller);
-        keys.clear();
-        keys.press(KeyCode::Enter);
-        tracker.sample(&keys, [(entity, &pad)], &configured, &Keymap::default());
-        assert!(tracker.device == PromptDevice::Keyboard);
-        keys.clear();
-        pad.digital_mut().press(GamepadButton::Other(27));
-        tracker.sample(&keys, [(entity, &pad)], &configured, &Keymap::default());
-        assert!(tracker.device == PromptDevice::Keyboard);
-        pad.digital_mut().clear();
-        pad.digital_mut().press(GamepadButton::South);
-        tracker.sample(&keys, [(entity, &pad)], &configured, &Keymap::default());
-        assert!(tracker.device == PromptDevice::Controller);
-        pad.digital_mut().clear();
-        keys.release(KeyCode::F24);
-        keys.press(KeyCode::F24);
-        tracker.sample(&keys, [(entity, &pad)], &configured, &Keymap::default());
-        assert!(
-            tracker.device == PromptDevice::Controller,
-            "unassigned keys cannot take prompts from the controller"
-        );
-        keys.clear();
-        keys.release(KeyCode::Enter);
-        keys.press(KeyCode::Enter);
-        tracker.sample(&keys, [(entity, &pad)], &configured, &Keymap::default());
-        assert!(
-            tracker.device == PromptDevice::Keyboard,
-            "a held controller button is not a new input"
-        );
-        keys.clear();
-        tracker.sample(&keys, [(entity, &pad)], &configured, &Keymap::default());
-        assert!(tracker.device == PromptDevice::Keyboard);
+        let mut trace = Trace::default();
+        assert_eq!(trace.tracker.device(), Controller);
+        trace.frame([Press(F24)], Controller);
+        trace.frame([Press(Enter)], Keyboard);
+        trace.frame([Button(GamepadButton::Other(27))], Keyboard);
+        trace.frame([Button(South)], Controller);
+        trace.frame([Press(F24)], Controller);
+        trace.frame([Press(Enter)], Keyboard); // South is held
+        trace.frame([], Keyboard);
     }
 
     #[test]
     fn remaps_and_valid_arte_assignment_components_define_eligible_inputs() {
         let mut map = Keymap::default();
-        map.assign(StandardAction::Confirm, PhysicalInput::Key("KeyJ".into()));
-        let valid = InputChord(vec![
-            PhysicalInput::Key("F11".into()),
-            PhysicalInput::Key("KeyJ".into()),
-        ]);
-        let invalid = InputChord(vec![
-            PhysicalInput::Key("F12".into()),
-            PhysicalInput::Key("F12".into()),
-        ]);
-        let configured = configured_inputs(&map, [&valid, &invalid]);
-        assert!(!configured.contains(&PhysicalInput::Key("Enter".into())));
-        assert!(!configured.contains(&PhysicalInput::Key("Space".into())));
-        assert!(configured.contains(&PhysicalInput::Key("F11".into())));
-        assert!(!configured.contains(&PhysicalInput::Key("F12".into())));
-        let mut tracker = DeviceTracker::default();
-        let mut keys = ButtonInput::default();
-        keys.press(KeyCode::Enter);
-        tracker.sample(&keys, [], &configured, &Keymap::default());
-        assert!(tracker.device == PromptDevice::Controller);
-        keys.clear();
-        keys.press(KeyCode::F11);
-        tracker.sample(&keys, [], &configured, &Keymap::default());
-        assert!(tracker.device == PromptDevice::Keyboard);
+        map.assign(Confirm, key("KeyJ"));
+        let valid = chord([key("F11"), key("KeyJ")]);
+        let invalid = chord([key("F12"), key("F12")]);
+        let extra = chord_inputs(&map, [&valid, &invalid]);
+        let configured: Vec<_> = map
+            .bindings
+            .iter()
+            .flatten()
+            .chain(extra)
+            .cloned()
+            .collect();
+        for (name, expected) in [
+            ("Enter", false),
+            ("Space", false),
+            ("F11", true),
+            ("F12", false),
+        ] {
+            assert_eq!(configured.contains(&key(name)), expected, "{name}");
+        }
+        // Navigation uses the fixed controls while the editor is visible.
+        let mut trace = Trace {
+            configured: Some(configured),
+            unplugged: true,
+            ..default()
+        };
+        trace.frame([Press(Enter)], Controller);
+        trace.frame([Press(F11)], Keyboard);
     }
 
     #[test]
     fn moderate_configured_stick_motion_counts_but_holding_noise_and_return_do_not() {
-        let configured = configured_inputs(&Keymap::default(), []);
-        let mut tracker = DeviceTracker::default();
-        let mut keys = ButtonInput::default();
-        let mut pad = Gamepad::default();
-        let entity = Entity::from_bits(1);
-        keys.press(KeyCode::Enter);
-        tracker.sample(&keys, [(entity, &pad)], &configured, &Keymap::default());
-        assert!(tracker.device == PromptDevice::Keyboard);
-        keys.clear();
-        pad.analog_mut().set(GamepadAxis::LeftStickX, 0.35);
-        tracker.sample(&keys, [(entity, &pad)], &configured, &Keymap::default());
+        let mut trace = Trace::default();
+        trace.frame([Press(Enter)], Keyboard);
+        trace.frame([Tilt(LeftStickX, 0.35)], Controller);
+        trace.frame([Press(KeyA)], Keyboard);
+        trace.tilts(LeftStickX, &[0.35, 0.37, 0.34, 0.22, 0.1, 0.], Keyboard);
+        trace.frame([Tilt(LeftStickX, 0.35)], Controller);
+        trace.unplugged = true;
+        trace.frame([], Controller);
         assert!(
-            tracker.device == PromptDevice::Controller,
-            "walking-strength tilt is a configured input"
-        );
-        keys.press(KeyCode::KeyA);
-        tracker.sample(&keys, [(entity, &pad)], &configured, &Keymap::default());
-        assert!(tracker.device == PromptDevice::Keyboard);
-        keys.clear();
-        for value in [0.35, 0.37, 0.34, 0.22, 0.1, 0.] {
-            pad.analog_mut().set(GamepadAxis::LeftStickX, value);
-            tracker.sample(&keys, [(entity, &pad)], &configured, &Keymap::default());
-            assert!(
-                tracker.device == PromptDevice::Keyboard,
-                "stick holding/noise/return at {value} must not reclaim prompts"
-            );
-        }
-        pad.analog_mut().set(GamepadAxis::LeftStickX, 0.35);
-        tracker.sample(&keys, [(entity, &pad)], &configured, &Keymap::default());
-        assert!(tracker.device == PromptDevice::Controller);
-        tracker.sample(&keys, [], &configured, &Keymap::default());
-        assert!(
-            tracker.axes.is_empty(),
+            trace.tracker.axes.is_empty(),
             "disconnected devices leave no stale anchors"
         );
     }
 
     #[test]
     fn only_the_configured_axis_direction_counts_and_slow_movement_accumulates() {
-        let configured = [
-            PhysicalInput::Key("Enter".into()),
-            PhysicalInput::Axis(AxisDirection::LeftLeft),
-        ]
-        .into();
-        let mut tracker = DeviceTracker::default();
-        let mut keys = ButtonInput::default();
-        let mut pad = Gamepad::default();
-        let entity = Entity::from_bits(1);
-        keys.press(KeyCode::Enter);
-        pad.analog_mut().set(GamepadAxis::LeftStickX, 0.8);
-        tracker.sample(&keys, [(entity, &pad)], &configured, &Keymap::default());
-        assert!(
-            tracker.device == PromptDevice::Keyboard,
-            "the unconfigured opposite direction must be ignored"
-        );
-        keys.clear();
-        pad.analog_mut().set(GamepadAxis::LeftStickX, -0.35);
-        tracker.sample(&keys, [(entity, &pad)], &configured, &Keymap::default());
-        assert!(tracker.device == PromptDevice::Controller);
-        keys.release(KeyCode::Enter);
-        keys.press(KeyCode::Enter);
-        tracker.sample(&keys, [(entity, &pad)], &configured, &Keymap::default());
-        assert!(tracker.device == PromptDevice::Keyboard);
-        keys.clear();
-        for value in [-0.37, -0.40, -0.43] {
-            pad.analog_mut().set(GamepadAxis::LeftStickX, value);
-            tracker.sample(&keys, [(entity, &pad)], &configured, &Keymap::default());
-            assert!(tracker.device == PromptDevice::Keyboard);
-        }
-        pad.analog_mut().set(GamepadAxis::LeftStickX, -0.47);
-        tracker.sample(&keys, [(entity, &pad)], &configured, &Keymap::default());
-        assert!(
-            tracker.device == PromptDevice::Controller,
-            "slow intentional movement must not disappear between frames"
-        );
+        let left = PhysicalInput::Axis(AxisDirection::LeftLeft);
+        let mut trace = Trace {
+            configured: Some(vec![key("Enter"), left]),
+            ..default()
+        };
+        trace.frame([Press(Enter), Tilt(LeftStickX, 0.8)], Keyboard);
+        trace.frame([Tilt(LeftStickX, -0.35)], Controller);
+        trace.frame([Press(Enter)], Keyboard);
+        trace.tilts(LeftStickX, &[-0.37, -0.40, -0.43], Keyboard);
+        trace.frame([Tilt(LeftStickX, -0.47)], Controller);
     }
 
     #[test]
     fn platform_overlay_shortcut_does_not_switch_the_prompt_device() {
-        let mut keys = ButtonInput::default();
-        keys.press(KeyCode::ShiftLeft);
-        keys.press(KeyCode::Tab);
-        let mut tracker = DeviceTracker::default();
-        tracker.sample(
-            &keys,
-            [],
-            &configured_inputs(&Keymap::default(), []),
-            &Keymap::default(),
-        );
-        assert!(tracker.device == PromptDevice::Controller);
+        let mut trace = Trace {
+            unplugged: true,
+            ..default()
+        };
+        trace.frame([Press(KeyCode::ShiftLeft), Press(KeyCode::Tab)], Controller);
     }
 
     #[test]
     fn stick_dead_zone_chatter_does_not_switch_before_or_after_a_deliberate_tilt() {
-        let configured = configured_inputs(&Keymap::default(), []);
-        for axis in [
-            GamepadAxis::LeftStickX,
-            GamepadAxis::LeftStickY,
-            GamepadAxis::RightStickX,
-            GamepadAxis::RightStickY,
-        ] {
-            for sign in [-1., 1.] {
-                let mut tracker = DeviceTracker::default();
-                let mut keys = ButtonInput::default();
-                let mut pad = Gamepad::default();
-                let entity = Entity::from_bits(1);
-                keys.press(KeyCode::Enter);
-                tracker.sample(&keys, [(entity, &pad)], &configured, &Keymap::default());
-                keys.clear();
-                for value in [0.19, 0.21, 0.18, 0.22, 0.29] {
-                    pad.analog_mut().set(axis, sign * value);
-                    tracker.sample(&keys, [(entity, &pad)], &configured, &Keymap::default());
-                    assert!(
-                        tracker.device == PromptDevice::Keyboard,
-                        "idle chatter on {axis:?}: {value}"
-                    );
-                }
-                pad.analog_mut().set(axis, sign * 0.35);
-                tracker.sample(&keys, [(entity, &pad)], &configured, &Keymap::default());
-                assert!(
-                    tracker.device == PromptDevice::Controller,
-                    "walking-strength tilt on {axis:?}"
-                );
-                keys.release(KeyCode::Enter);
-                keys.press(KeyCode::Enter);
-                tracker.sample(&keys, [(entity, &pad)], &configured, &Keymap::default());
-                assert!(tracker.device == PromptDevice::Keyboard);
-                keys.clear();
-                for value in [0.21, 0.19, 0.21, 0.18, 0.22, 0.29, 0., 0.21] {
-                    pad.analog_mut().set(axis, sign * value);
-                    tracker.sample(&keys, [(entity, &pad)], &configured, &Keymap::default());
-                    assert!(
-                        tracker.device == PromptDevice::Keyboard,
-                        "return chatter on {axis:?}: {value}"
-                    );
-                }
-                pad.analog_mut().set(axis, sign * 0.35);
-                tracker.sample(&keys, [(entity, &pad)], &configured, &Keymap::default());
-                assert!(
-                    tracker.device == PromptDevice::Controller,
-                    "fresh tilt on {axis:?}"
-                );
+        use GamepadAxis::*;
+        for axis in [LeftStickX, LeftStickY, RightStickX, RightStickY] {
+            for sign in [-1_f32, 1.] {
+                let mut trace = Trace::default();
+                let chatter = [0.19, 0.21, 0.18, 0.22, 0.29].map(|v| sign * v);
+                let tilt = Tilt(axis, sign * 0.35);
+                trace.frame([Press(Enter)], Keyboard);
+                trace.tilts(axis, &chatter, Keyboard);
+                trace.frame([tilt], Controller);
+                trace.frame([Press(Enter)], Keyboard);
+                trace.frame([Tilt(axis, sign * 0.21)], Keyboard);
+                trace.tilts(axis, &chatter, Keyboard);
+                trace.tilts(axis, &[sign * 0., sign * 0.21], Keyboard);
+                trace.frame([tilt], Controller);
             }
         }
     }
 
     #[test]
     fn simultaneous_device_activity_preserves_the_current_device() {
-        let configured = configured_inputs(&Keymap::default(), []);
-        for keyboard in [false, true] {
-            for stick in [false, true] {
-                let mut tracker = DeviceTracker {
-                    device: if keyboard {
-                        PromptDevice::Keyboard
-                    } else {
-                        PromptDevice::Controller
-                    },
-                    ..default()
-                };
-                let mut keys = ButtonInput::default();
-                let mut pad = Gamepad::default();
-                keys.press(KeyCode::Enter);
-                if stick {
-                    pad.analog_mut().set(GamepadAxis::LeftStickX, 0.5);
-                } else {
-                    pad.digital_mut().press(GamepadButton::South);
-                }
-                tracker.sample(
-                    &keys,
-                    [(Entity::from_bits(1), &pad)],
-                    &configured,
-                    &Keymap::default(),
-                );
-                assert_eq!(tracker.device == PromptDevice::Keyboard, keyboard);
-                keys.clear();
-                pad.digital_mut().clear();
-                tracker.sample(
-                    &keys,
-                    [(Entity::from_bits(1), &pad)],
-                    &configured,
-                    &Keymap::default(),
-                );
-                assert_eq!(
-                    tracker.device == PromptDevice::Keyboard,
-                    keyboard,
-                    "holding cannot break the tie"
-                );
-                keys.press(KeyCode::KeyA);
-                tracker.sample(
-                    &keys,
-                    [(Entity::from_bits(1), &pad)],
-                    &configured,
-                    &Keymap::default(),
-                );
-                assert!(
-                    tracker.device == PromptDevice::Keyboard,
-                    "subsequent keyboard input wins"
-                );
-                keys.clear();
-                pad.digital_mut().press(GamepadButton::East);
-                tracker.sample(
-                    &keys,
-                    [(Entity::from_bits(1), &pad)],
-                    &configured,
-                    &Keymap::default(),
-                );
-                assert!(
-                    tracker.device == PromptDevice::Controller,
-                    "subsequent controller input wins"
-                );
+        for initial in [Controller, Keyboard] {
+            for event in [Button(South), Tilt(LeftStickX, 0.5)] {
+                let mut trace = Trace::default();
+                trace.tracker.device = initial;
+                trace.frame([Press(Enter), event], initial);
+                trace.frame([], initial); // holding cannot break the tie
+                trace.frame([Press(KeyA)], Keyboard);
+                trace.frame([Button(East)], Controller);
             }
         }
     }
 
     #[test]
     fn title_draft_and_fixed_editor_controls_drive_navigation_and_prompt_switching() {
-        use resonance_game::menu::Menu;
-        for (focus, key, accepted) in [
+        for (focus, code, accepted) in [
             (0, KeyCode::KeyJ, true),
-            (0, KeyCode::Enter, false),
+            (0, Enter, false),
             (6, KeyCode::KeyJ, false),
-            (6, KeyCode::Enter, true),
+            (6, Enter, true),
         ] {
-            // Saved preferences still use Enter; the title draft has remapped it.
-            let mut menu = Menu::title_customize(
-                Default::default(),
-                resonance_content::test_support::options(resonance_content::options::DIFFICULTIES),
-            )
-            .unwrap();
+            // Saved preferences still use Enter, the title draft remaps it.
+            let mut menu = crate::input::fixture::customize_menu(default());
             menu.ui.set_instance("menu::customize_state::panel", focus);
             menu.prime_page().unwrap();
-            menu.customize
-                .draft
-                .keymap
-                .assign(StandardAction::Confirm, PhysicalInput::Key("KeyJ".into()));
+            menu.customize.draft.keymap.assign(Confirm, key("KeyJ"));
             let mut app = App::new();
             app.init_resource::<ButtonInput<KeyCode>>()
                 .init_resource::<DeviceTracker>()
-                .init_resource::<crate::field_view::Controls>()
+                .init_resource::<crate::input::Controls>()
                 .init_resource::<crate::config::Preferences>()
                 .insert_resource(crate::saves::title::TitleMenu(menu))
-                .add_systems(
-                    Update,
-                    (track_device, crate::field_view::gather_controls).chain(),
-                );
-            app.world_mut()
-                .resource_mut::<ButtonInput<KeyCode>>()
-                .press(key);
+                .add_systems(Update, (track_device, crate::input::gather).chain());
+            app.edit_resource::<ButtonInput<KeyCode>>().press(code);
             app.update();
-            assert_eq!(
-                app.world().resource::<DeviceTracker>().device == PromptDevice::Keyboard,
-                accepted,
-                "prompt device for {focus:?} / {key:?}"
-            );
-            assert_eq!(
-                app.world_mut()
-                    .resource_mut::<crate::field_view::Controls>()
-                    .consume()
-                    .pressed(resonance_events::input::Button::Accept),
-                accepted,
-                "navigation for {focus:?} / {key:?}"
+            let device = app.read_resource::<DeviceTracker>().device;
+            let input = app.edit_resource::<crate::input::Controls>().consume();
+            observe!(format_args!("focus {focus}, key {code:?}");
+                device==Keyboard => accepted;
+                input.pressed(resonance_events::input::Button::Accept) => accepted;
             );
         }
     }
@@ -1231,29 +901,16 @@ mod device_tests {
     #[test]
     fn one_icon_uses_the_preferred_device_with_a_fallback_for_single_device_actions() {
         let mut map = Keymap::default();
-        map.assign(StandardAction::Confirm, PhysicalInput::Key("F11".into()));
-        map.assign(
-            StandardAction::Confirm,
-            PhysicalInput::Button("RightTrigger2".into()),
-        );
-        assert_eq!(
-            action_input(&map, StandardAction::Confirm, PromptDevice::Keyboard),
-            Some(&PhysicalInput::Key("F11".into()))
-        );
-        assert_eq!(
-            action_input(&map, StandardAction::Confirm, PromptDevice::Controller),
-            Some(&PhysicalInput::Button("RightTrigger2".into()))
-        );
-        map.bindings[StandardAction::Confirm as usize].retain(PhysicalInput::keyboard);
-        assert_eq!(
-            action_input(&map, StandardAction::Confirm, PromptDevice::Controller),
-            Some(&PhysicalInput::Key("F11".into()))
-        );
-        map.bindings[StandardAction::Confirm as usize] =
-            vec![PhysicalInput::Button("South".into())];
-        assert_eq!(
-            action_input(&map, StandardAction::Confirm, PromptDevice::Keyboard),
-            Some(&PhysicalInput::Button("South".into()))
-        );
+        let key = key("F11");
+        let button = pad("RightTrigger2");
+        map.assign(Confirm, key.clone());
+        map.assign(Confirm, button.clone());
+        assert_eq!(action_input(&map, Confirm, Keyboard), Some(&key));
+        assert_eq!(action_input(&map, Confirm, Controller), Some(&button));
+        map.bindings_mut()[Confirm as usize].retain(PhysicalInput::keyboard);
+        assert_eq!(action_input(&map, Confirm, Controller), Some(&key));
+        let south = pad("South");
+        map.bindings_mut()[Confirm as usize] = vec![south.clone()];
+        assert_eq!(action_input(&map, Confirm, Keyboard), Some(&south));
     }
 }

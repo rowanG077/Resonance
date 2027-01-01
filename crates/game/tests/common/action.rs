@@ -1,7 +1,7 @@
 use resonance_events::input::Button;
 use resonance_game::field::FieldInput;
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 #[allow(dead_code)] // Each integration test uses a different subset of the controls.
 pub enum Action {
     Idle,
@@ -49,4 +49,18 @@ impl From<Action> for FieldInput {
     fn from(action: Action) -> Self {
         action.input()
     }
+}
+
+/// Advance a title or preview screen for its full animation interval.
+#[allow(dead_code)]
+pub fn press_for(
+    menu: &mut resonance_game::menu::Menu,
+    action: Action,
+    ticks: usize,
+) -> Option<i16> {
+    let cue = menu.step(action.input());
+    for _ in 0..ticks {
+        menu.step(FieldInput::default());
+    }
+    cue
 }

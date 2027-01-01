@@ -1,5 +1,6 @@
 //! Appearance matrix over naturally reached dialogue; no playback device.
 use super::*;
+use resonance_content::Required;
 use resonance_content::menu_data::CustomizeSettings;
 use serde_json::json;
 use std::{collections::BTreeSet, process::Command};
@@ -31,14 +32,11 @@ impl Capture {
         command.arg(image);
         match self {
             Self::Dialogue { prefix, hold_ticks } => {
-                ensure!(
-                    !prefix.is_empty() && *hold_ticks <= 3600,
-                    "invalid dialogue capture"
-                );
+                (!prefix.is_empty() && *hold_ticks <= 3600).require("invalid dialogue capture")?;
                 command.arg(prefix).arg(hold_ticks.to_string());
             }
             Self::Setup { tick } => {
-                ensure!((1..=3600).contains(tick), "invalid setup capture");
+                (1..=3600).contains(tick).require("invalid setup capture")?;
                 command.arg(tick.to_string());
             }
         }
@@ -63,36 +61,28 @@ struct Variant {
 }
 
 pub(super) fn run(case_path: &Path, output: &Path, native: Option<&Path>) -> Result<()> {
-    let case: Case = serde_json::from_slice(&fs::read(case_path)?)?;
-    ensure!(
-        case.version == 3 && !case.regions.is_empty() && (1..=18).contains(&case.variants.len()),
-        "invalid dialogue case"
-    );
-    ensure!(!output.exists(), "dialogue output already exists");
+    let case: Case = read_json(case_path)?;
+    (case.version == 3 && !case.regions.is_empty() && (1..=18).contains(&case.variants.len()))
+        .require("invalid dialogue case")?;
+    (!output.exists()).require("dialogue output already exists")?;
     let mut regions = BTreeSet::new();
     for region in &case.regions {
-        ensure!(
-            !region.name.is_empty()
-                && region
-                    .name
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-                && regions.insert(&region.name),
-            "invalid or duplicate region name"
-        );
+        (!region.name.is_empty()
+            && (region
+                .name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+            && regions.insert(&region.name))
+        .require("invalid or duplicate region name")?;
     }
     fs::create_dir_all(output)?;
     let mut seen = BTreeSet::new();
     let mut results = Vec::new();
     for variant in case.variants {
-        ensure!(
-            seen.insert((variant.window, variant.background)),
-            "duplicate appearance"
-        );
-        ensure!(
-            pair::file_hash(&variant.reference)? == variant.sha256,
-            "reference image hash differs"
-        );
+        seen.insert((variant.window, variant.background))
+            .require("duplicate appearance")?;
+        (pair::file_hash(&variant.reference)? == variant.sha256)
+            .require("reference image hash differs")?;
         let preferences = CustomizeSettings {
             window: variant.window,
             background: variant.background,
@@ -106,32 +96,29 @@ pub(super) fn run(case_path: &Path, output: &Path, native: Option<&Path>) -> Res
         let image = output.join(format!("{name}.png"));
         let settings = output.join(format!("{name}-preferences.json"));
         fs::write(&settings, serde_json::to_vec_pretty(&preferences)?)?;
-        let log = fs::File::create(output.join(format!("{name}.log")))?;
+        let log = output.join(format!("{name}.log"));
         let mut command = variant
             .capture
             .as_ref()
             .unwrap_or(&case.capture)
             .command(native, &image, &settings)?;
         let native_hash = pair::file_hash(Path::new(command.get_program()))?;
-        let status = command.stdout(log.try_clone()?).stderr(log).status()?;
-        ensure!(status.success(), "dialogue capture failed: {name}");
-        let observation: serde_json::Value =
-            serde_json::from_slice(&fs::read(image.with_extension("json"))?)?;
-        ensure!(
-            observation["audio_device"] == false
-                && observation["dialogue_preferences"] == serde_json::to_value(&preferences)?,
-            "capture did not apply the requested preferences: {name}"
-        );
+        pair::run_logged(&mut command, &log)
+            .with_context(|| format!("dialogue capture failed: {name}"))?;
+        let observation: serde_json::Value = read_json(image.with_extension("json"))?;
+        (observation["audio_device"] == false
+            && observation["dialogue_preferences"] == serde_json::to_value(&preferences)?)
+        .require_with(|| format!("capture did not apply the requested preferences: {name}"))?;
+        let images = Images::open(
+            &variant.reference,
+            &image,
+            case.tolerance,
+            case.max_changed_fraction,
+        )?;
         let mut gates = Vec::new();
         for region in &case.regions {
-            let passed = compare(
-                &variant.reference,
-                &image,
-                &output.join(&name).join(&region.name),
-                case.tolerance,
-                case.max_changed_fraction,
-                Some(region.rect),
-            )?;
+            let path = output.join(&name).join(&region.name);
+            let passed = images.compare(&path, Some(region.rect), &[])?;
             gates.push(json!({"region":region.name,"passed":passed}));
         }
         let passed = gates.iter().all(|gate| gate["passed"] == true);
@@ -147,6 +134,5 @@ pub(super) fn run(case_path: &Path, output: &Path, native: Option<&Path>) -> Res
         output.join("report.json"),
         serde_json::to_vec_pretty(&report)?,
     )?;
-    ensure!(passed, "dialogue appearance comparison failed");
-    Ok(())
+    passed.require("dialogue appearance comparison failed")
 }

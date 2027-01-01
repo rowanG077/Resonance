@@ -1,22 +1,14 @@
 //! A tiny bitmap panel keeps diagnostics independent of cooked fonts and UI crates.
 use super::Monitor;
-use crate::debug_font::glyph;
-use bevy::{
-    image::ImageSampler,
-    prelude::*,
-    render::render_resource::{Extent3d, TextureDimension, TextureFormat},
-    window::PrimaryWindow,
-};
+use crate::{debug_font::Bitmap, native::Panel};
+use bevy::{image::ImageSampler, prelude::*, window::PrimaryWindow};
 use std::time::{Duration, Instant};
 
-const WIDTH: u32 = 368;
-const HEIGHT: u32 = 244;
+const WIDTH: usize = 368;
+const HEIGHT: usize = 244;
 
-/// The panel, which the native frame renderer draws from its
-/// [`crate::native::Panel`].
+/// Keep the bitmap alive for as long as its native panel exists.
 #[derive(Component)]
-pub(crate) struct Panel;
-#[derive(Resource)]
 pub(super) struct Artwork {
     image: Handle<Image>,
     last_draw: Option<Instant>,
@@ -31,40 +23,30 @@ pub(super) fn setup(
     mut images: ResMut<Assets<Image>>,
     monitor: Res<Monitor>,
 ) {
-    let mut image = Image::new(
-        Extent3d {
-            width: WIDTH,
-            height: HEIGHT,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        pixels(&monitor, resonance_playback::Speed::Normal),
-        TextureFormat::Rgba8UnormSrgb,
-        default(),
-    );
+    let mut image = pixels(&monitor, Default::default());
     image.sampler = ImageSampler::nearest();
     let image = images.add(image);
+    let panel = Panel {
+        image: image.id(),
+        rect: [0.; 4],
+    };
     commands.spawn((
-        Panel,
-        crate::native::Panel {
-            image: image.id(),
-            rect: [0.; 4],
+        panel,
+        Artwork {
+            image,
+            last_draw: None,
         },
     ));
-    commands.insert_resource(Artwork {
-        image,
-        last_draw: None,
-    });
 }
 
 pub(super) fn update(
     monitor: Res<Monitor>,
     testing: Option<Res<crate::testing::Controls>>,
     window: Option<Single<&Window, With<PrimaryWindow>>>,
-    mut native: Single<&mut crate::native::Panel, With<Panel>>,
-    mut art: ResMut<Artwork>,
+    panel: Single<(&mut Panel, &mut Artwork)>,
     mut images: ResMut<Assets<Image>>,
 ) {
+    let (mut native, mut art) = panel.into_inner();
     if !monitor.shown {
         art.last_draw = None;
         if native.rect != [0.; 4] {
@@ -98,56 +80,50 @@ pub(super) fn update(
     }
     art.last_draw = Some(now);
     if let Some(mut image) = images.get_mut(&art.image) {
-        image.data = Some(pixels(
+        image.data = pixels(
             &monitor,
             testing.as_ref().map_or(Default::default(), |t| t.speed),
-        ));
+        )
+        .data;
     }
 }
 
-fn pixels(monitor: &Monitor, speed: resonance_playback::Speed) -> Vec<u8> {
-    let mut rgba = [12, 17, 25, 235].repeat((WIDTH * HEIGHT) as usize);
-    let mut lines = vec!["PERFORMANCE".to_owned()];
-    if let Some(s) = monitor.history.summary() {
-        let current = monitor.history.0.back().unwrap();
-        lines.extend([
-            format!(
-                "FPS {:5.1}   AVG {:5.1}",
-                monitor.history.recent_fps().unwrap_or(0.),
-                s.fps
-            ),
-            format!(
-                "FRAME {:5.2}  APP {:5.2} MS",
-                current.frame_ms, current.app_ms
-            ),
-            format!("P50 {:5.2}   P95 {:5.2} MS", s.p50_ms, s.p95_ms),
-            format!("P99 {:5.2} P99.9 {:5.2} MS", s.p99_ms, s.p99_9_ms),
-            format!(
-                "1% LOW {:5.1}   0.1% {:5.1}",
-                s.low_1_percent_fps, s.low_0_1_percent_fps
-            ),
-            format!(
-                "MAX {:5.1} MS  >50MS {}",
-                s.max_frame_ms, s.frames_over_50_ms
-            ),
-            format!(
-                "{:.1}S  N {}  {}",
-                s.window_seconds,
-                s.samples,
-                if s.tail_warmed_up { "" } else { "WARMUP" }
-            ),
-        ]);
+fn pixels(monitor: &Monitor, speed: resonance_audio::playback::Speed) -> Image {
+    let mut bitmap = Bitmap::<WIDTH, HEIGHT>::new([12, 17, 25, 235]);
+    // Paint each row directly. Only the formatted text of the current
+    // sample needs to live through the draw.
+    let mut y = 8;
+    let mut row = |text: &str| {
+        bitmap.text([10, y], text, [220, 236, 249, 255], 2, 12);
+        y += 18;
+    };
+    row("PERFORMANCE");
+    let history = &monitor.history;
+    if let Some(s) = history.summary() {
+        let current = history.0.back().unwrap();
+        let recent = history.recent_fps().unwrap_or(0.);
+        let warmup = if s.tail_warmed_up { "" } else { "WARMUP" };
+        row(&format!("FPS {recent:5.1}   AVG {:5.1}", s.fps));
+        row(&format!(
+            "FRAME {:5.2}  APP {:5.2} MS",
+            current.frame_ms, current.app_ms
+        ));
+        row(&format!("P50 {:5.2}   P95 {:5.2} MS", s.p50_ms, s.p95_ms));
+        row(&format!("P99 {:5.2} P99.9 {:5.2} MS", s.p99_ms, s.p99_9_ms));
+        row(&format!(
+            "1% LOW {:5.1}   0.1% {:5.1}",
+            s.low_1_percent_fps, s.low_0_1_percent_fps
+        ));
+        row(&format!(
+            "MAX {:5.1} MS  >50MS {}",
+            s.max_frame_ms, s.frames_over_50_ms
+        ));
+        row(&format!(
+            "{:.1}S  N {}  {warmup}",
+            s.window_seconds, s.samples
+        ));
     } else {
-        lines.push("SAMPLING...".into());
-    }
-    for (row, text) in lines.iter().enumerate() {
-        draw_text(
-            &mut rgba,
-            10,
-            8 + row as u32 * 18,
-            text,
-            [220, 236, 249, 255],
-        );
+        row("SAMPLING...");
     }
     let notice = if monitor
         .notice_until
@@ -159,33 +135,21 @@ fn pixels(monitor: &Monitor, speed: resonance_playback::Speed) -> Vec<u8> {
     } else {
         "FRAME MS - GRAPH TOP 50 MS"
     };
-    draw_text(
-        &mut rgba,
-        10,
-        154,
-        &format!("GAME {}  F10 SLOW MOTION", speed.label()),
-        [255, 199, 101, 255],
-    );
-    draw_text(&mut rgba, 10, 172, notice, [99, 215, 201, 255]);
+    let game = format!("GAME {}  F10 SLOW MOTION", speed.label());
+    bitmap.text([10, 154], &game, [255, 199, 101, 255], 2, 12);
+    bitmap.text([10, 172], notice, [99, 215, 201, 255], 2, 12);
     let top = 192;
     let bottom = HEIGHT - 9;
     let height = bottom - top;
     for threshold in [1000. / 60., 1000. / 30.] {
-        let y = bottom - (threshold / 50. * f64::from(height)) as u32;
+        let y = bottom - (threshold / 50. * height as f64) as usize;
         for x in 10..WIDTH - 10 {
-            put(&mut rgba, x, y, [64, 76, 91, 255]);
+            bitmap.put(x, y, [64, 76, 91, 255]);
         }
     }
-    for (index, sample) in monitor
-        .history
-        .0
-        .iter()
-        .rev()
-        .take((WIDTH - 20) as usize)
-        .enumerate()
-    {
-        let x = WIDTH - 11 - index as u32;
-        let h = (sample.frame_ms.min(50.) / 50. * f64::from(height)) as u32;
+    for (index, sample) in monitor.history.0.iter().rev().take(WIDTH - 20).enumerate() {
+        let x = WIDTH - 11 - index;
+        let h = (sample.frame_ms.min(50.) / 50. * height as f64) as usize;
         let color = if sample.frame_ms > 50. {
             [255, 99, 109, 255]
         } else if sample.frame_ms > 1000. / 30. {
@@ -194,53 +158,26 @@ fn pixels(monitor: &Monitor, speed: resonance_playback::Speed) -> Vec<u8> {
             [82, 201, 184, 255]
         };
         for y in bottom - h..=bottom {
-            put(&mut rgba, x, y, color);
+            bitmap.put(x, y, color);
         }
     }
-    rgba
-}
-
-fn put(rgba: &mut [u8], x: u32, y: u32, color: [u8; 4]) {
-    if x < WIDTH && y < HEIGHT {
-        let at = ((y * WIDTH + x) * 4) as usize;
-        rgba[at..at + 4].copy_from_slice(&color);
-    }
-}
-
-fn draw_text(rgba: &mut [u8], x: u32, y: u32, text: &str, color: [u8; 4]) {
-    for (index, c) in text.chars().enumerate() {
-        for (column, bits) in glyph(c).into_iter().enumerate() {
-            for row in 0..7 {
-                if bits & (1 << row) != 0 {
-                    for dy in 0..2 {
-                        for dx in 0..2 {
-                            put(
-                                rgba,
-                                x + index as u32 * 12 + column as u32 * 2 + dx,
-                                y + row * 2 + dy,
-                                color,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
+    bitmap.image(default())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::performance::{PerformanceOptions, install, stats::Sample};
+    use crate::test_support::TestApp;
 
     #[test]
     fn panel_can_render_before_samples_and_with_long_frame_times() {
         let mut app = App::new();
         install(&mut app, PerformanceOptions::default(), true).unwrap();
-        let mut monitor = app.world_mut().resource_mut::<Monitor>();
+        let mut monitor = app.edit_resource::<Monitor>();
         assert_eq!(
-            pixels(&monitor, Default::default()).len(),
-            (WIDTH * HEIGHT * 4) as usize
+            pixels(&monitor, Default::default()).data.unwrap().len(),
+            WIDTH * HEIGHT * 4
         );
         for frame in 0..1800 {
             monitor.history.push(Sample {
@@ -250,27 +187,19 @@ mod tests {
                 app_ms: 3.2,
             });
         }
-        let rgba = pixels(&monitor, resonance_playback::Speed::Tenth);
+        let image = pixels(&monitor, resonance_audio::playback::Speed::Tenth);
         assert!(
-            rgba.as_chunks::<4>().0.contains(&[255, 99, 109, 255]),
+            image
+                .data
+                .as_ref()
+                .unwrap()
+                .as_chunks::<4>()
+                .0
+                .contains(&[255, 99, 109, 255]),
             "graph should identify stalls"
         );
         if let Some(path) = std::env::var_os("RESONANCE_PERFORMANCE_PANEL_CAPTURE") {
-            Image::new(
-                Extent3d {
-                    width: WIDTH,
-                    height: HEIGHT,
-                    depth_or_array_layers: 1,
-                },
-                TextureDimension::D2,
-                rgba,
-                TextureFormat::Rgba8UnormSrgb,
-                default(),
-            )
-            .try_into_dynamic()
-            .unwrap()
-            .save(path)
-            .unwrap();
+            image.try_into_dynamic().unwrap().save(path).unwrap();
         }
     }
 }

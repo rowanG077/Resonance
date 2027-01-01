@@ -6,24 +6,13 @@ use resonance_content::{
     music::Definition as Music,
 };
 use symphonia_constants::BattleMusicSelection;
-use symphonia_script_vm::NativeValue;
+use symphonia_script::vm::NativeValue;
 
 impl NativeHost<'_> {
-    pub(super) fn request_enemy_battle(
-        &mut self,
-        _: NativeCall,
-        args: &[NativeValue],
-        _: &mut Memory,
-    ) -> Result<NativeResult, String> {
-        let symbol = match &args[0] {
-            NativeValue::Scalar(id) => *id,
-            _ => {
-                let owner = self.character(&args[0])?;
-                self.world
-                    .party_actor(&owner)?
-                    .ok_or("battle actor is missing")?
-            }
-        };
+    pub(super) fn request_enemy_battle(&mut self, args: &[NativeValue]) -> Reply {
+        let symbol = self
+            .literal_actor(&args[0])?
+            .ok_or("battle actor is missing")?;
         let enemy = self
             .world
             .actors
@@ -40,19 +29,15 @@ impl NativeHost<'_> {
             music: None,
             route: [0; 5],
         };
-        let request = self
+        let operation = self
             .world
-            .request_symbol_battle(self.resources, symbol, setup)?;
-        *self.wait = Some(Wait::Battle(request.operation));
-        Ok(NativeResult::Suspend)
+            .request_symbol_battle(self.resources, symbol, setup)?
+            .operation
+            .clone();
+        self.suspend(Wait::Battle(operation))
     }
 
-    pub(super) fn request_battle(
-        &mut self,
-        op: NativeCall,
-        args: &[NativeValue],
-        _: &mut Memory,
-    ) -> Result<NativeResult, String> {
+    pub(super) fn request_battle(&mut self, op: NativeCall, args: &[NativeValue]) -> Reply {
         require(self.world.battle_request.is_none(), "nested battle request")?;
         require(self.world.party.is_some(), "battle requires a party")?;
         let (music, route) = if op == NativeCall::StartBattleSimple {
@@ -82,8 +67,7 @@ impl NativeHost<'_> {
             route,
             music,
         };
-        let request = self.world.request_battle(setup)?;
-        *self.wait = Some(Wait::Battle(request.operation));
-        Ok(NativeResult::Suspend)
+        let operation = self.world.request_battle(setup)?.operation.clone();
+        self.suspend(Wait::Battle(operation))
     }
 }

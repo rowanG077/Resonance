@@ -1,5 +1,6 @@
 //! Portable paths shared by directory loading and ZIP submission.
 use anyhow::{Context, Result, ensure};
+use std::sync::Arc;
 
 pub fn validate_asset_path(name: &str) -> Result<()> {
     let path = std::path::Path::new(name);
@@ -37,8 +38,6 @@ pub fn validate_path(path: &str) -> Result<()> {
         !path.chars().any(char::is_control)
             && !path.contains(['<', '>', '"', '|', '?', '*'])
             && path.split('/').all(|part| !part.is_empty()
-                && part != "."
-                && part != ".."
                 && !part.ends_with([' ', '.'])
                 && !reserved_name(part)),
         "invalid content path {path:?}"
@@ -46,17 +45,19 @@ pub fn validate_path(path: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn valid_id(id: &str, limit: usize) -> bool {
+    (1..=limit).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
 pub fn validate_media_name(name: &str) -> Result<()> {
     let (bank, member) = name.split_once('#').context("expected bank#member")?;
     validate_path(bank)?;
     validate_path(member)?;
     ensure!(
-        !bank.contains('.')
-            && !bank.starts_with("localization/")
-            && (1..=128).contains(&member.len())
-            && member
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')),
+        !bank.contains('.') && !bank.starts_with("localization/") && valid_id(member, 128),
         "invalid media name {name}"
     );
     Ok(())
@@ -97,11 +98,19 @@ pub fn split_language(path: &str) -> (Option<&str>, &str) {
     }
 }
 
+/// Both forms of a document patch reserve the same public asset name.
+pub fn document_patch_target(path: &str) -> Option<String> {
+    let stem = path
+        .strip_suffix(".patch.jsonc")
+        .or_else(|| path.strip_suffix(".patch.sym"))?;
+    Some(format!("{stem}.jsonc"))
+}
+
 /// The ZIP checker and the game agree on which paths are assets, private
 /// media storage (possibly supplying one named member), or documentation.
 pub enum PackageEntry {
     Content,
-    Storage(Option<String>),
+    Storage(Option<Arc<str>>),
     Ignored,
 }
 
@@ -146,19 +155,22 @@ fn validate_package_path(path: &str, directory: bool) -> Result<PackageEntry> {
             Some(id) => format!("localization/{id}/{name}"),
             None => name,
         };
-        return Ok(Storage(Some(key)));
+        return Ok(Storage(Some(key.into())));
     }
     ensure!(
         directory || !path.ends_with(".json"),
         "metadata must use .jsonc: {path}"
     );
     if !directory
-        && language.is_none()
-        && let Some(stem) = path.strip_suffix(".jsonc.patch")
+        && let Some(target) = path.strip_suffix(".txt")
+        && (target.ends_with(".jsonc") || target.ends_with(".patch.sym"))
     {
         anyhow::bail!(
-            "unexpected {path}. Use {stem}.patch.sym for a typed patch or localization/<language>/{path} for a translation diff"
+            "unexpected {path}. Show file name extensions and remove the final .txt to save it as {target}"
         );
+    }
+    if !directory && let Some(stem) = path.strip_suffix(".jsonc.patch") {
+        anyhow::bail!("unexpected {path}. Use {stem}.patch.jsonc to change individual properties");
     }
     Ok(Content)
 }
@@ -172,31 +184,41 @@ pub struct PackageInventory {
 
 #[derive(Debug, Clone)]
 struct Declaration {
-    path: Box<str>,
+    path: Arc<str>,
     directory: bool,
     // Collection, loose media file, or patch supplying this logical name.
-    via: Option<Box<str>>,
+    via: Option<Arc<str>>,
 }
 
 impl Declaration {
-    fn source(&self) -> &str {
-        self.via.as_deref().unwrap_or(&self.path)
+    fn source(&self) -> &Arc<str> {
+        self.via.as_ref().unwrap_or(&self.path)
     }
 }
 
+/// A media member belongs to its bank, just as a file belongs to its folder.
+fn ancestors(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(path), |p| {
+        p.rsplit_once(['/', '#']).map(|(parent, _)| parent)
+    })
+}
+
 impl PackageInventory {
-    pub fn insert(&mut self, path: &str, directory: bool) -> Result<PackageEntry> {
+    pub fn insert(&mut self, file: impl Into<Arc<str>>, directory: bool) -> Result<PackageEntry> {
+        let file = file.into();
+        let path = file.as_ref();
         let kind = validate_package_path(path, directory)?;
-        self.record(path, directory, None, false)?;
+        self.record(file.clone(), directory, None, false)?;
         match &kind {
-            PackageEntry::Storage(Some(key)) => self.member(key, path)?,
+            PackageEntry::Storage(Some(key)) => self.member(key.clone(), file)?,
             PackageEntry::Content if !directory => {
-                if let Some(stem) = path.strip_suffix(".patch.sym") {
-                    self.member(&format!("{stem}.jsonc"), path)?;
-                } else if let Some(target) = path.strip_suffix(".patch")
-                    && (target.ends_with(".sym") || target.starts_with("localization/"))
+                if let Some(target) = path.strip_suffix(".patch")
+                    && (target.ends_with(".sym")
+                        || target.ends_with(".messages") && target.starts_with("localization/"))
                 {
-                    self.member(target, path)?;
+                    self.record(target.into(), false, Some(file), false)?;
+                } else {
+                    self.reserve_patch(path, &file)?;
                 }
             }
             _ => {}
@@ -204,26 +226,33 @@ impl PackageInventory {
         Ok(kind)
     }
 
-    pub fn member(&mut self, name: &str, source: &str) -> Result<()> {
+    pub fn member(&mut self, name: Arc<str>, source: Arc<str>) -> Result<()> {
+        self.reserve_patch(&name, &source)?;
         self.record(name, false, Some(source), false)
     }
 
+    fn reserve_patch(&mut self, path: &str, source: &Arc<str>) -> Result<()> {
+        if let Some(target) = document_patch_target(path) {
+            self.record(target.into(), false, Some(source.clone()), false)?;
+        }
+        Ok(())
+    }
+
     /// The merged namespace permits a later layer to replace the exact same file.
-    pub fn overlay(&mut self, name: &str, directory: bool) -> Result<()> {
+    pub fn overlay(&mut self, name: Arc<str>, directory: bool) -> Result<()> {
         self.record(name, directory, None, true)
     }
 
     fn record(
         &mut self,
-        path: &str,
+        path: Arc<str>,
         directory: bool,
-        via: Option<&str>,
+        mut via: Option<Arc<str>>,
         replace: bool,
     ) -> Result<()> {
         use std::collections::hash_map::Entry;
-        let mut name = path;
-        loop {
-            let folder = directory || name != path;
+        for name in ancestors(&path) {
+            let folder = directory || name != path.as_ref();
             match self.names.entry(name.to_lowercase()) {
                 Entry::Occupied(entry) => {
                     let first = entry.get();
@@ -232,61 +261,43 @@ impl PackageInventory {
                         folder || replace,
                         "package supplies both {} and {} for {name}",
                         first.source(),
-                        via.unwrap_or(path)
+                        via.as_deref().unwrap_or(&path)
                     );
                     // An existing exact name has already registered every parent.
                     return Ok(());
                 }
                 Entry::Vacant(slot) => {
                     slot.insert(Declaration {
-                        path: name.into(),
+                        path: if folder { name.into() } else { path.clone() },
                         directory: folder,
-                        via: if folder { None } else { via.map(Into::into) },
+                        via: if folder { None } else { via.take() },
                     });
                 }
             }
-            let Some((parent, _)) = name.rsplit_once(['/', '#']) else {
-                return Ok(());
-            };
-            name = parent;
         }
+        Ok(())
     }
 
     /// Check a proposed export against both declarations and implicit directories.
-    pub fn supplier(&self, path: &str) -> Result<Option<&str>> {
-        let mut name = path;
-        loop {
+    pub fn supplier(&self, path: &str) -> Result<Option<&Arc<str>>> {
+        for name in ancestors(path) {
             if let Some(entry) = self.names.get(&name.to_lowercase()) {
                 entry.check(name, name != path)?;
                 return Ok((name == path).then(|| entry.source()));
             }
-            let Some((parent, _)) = name.rsplit_once(['/', '#']) else {
-                return Ok(None);
-            };
-            name = parent;
         }
-    }
-
-    /// A full document replaces its translations too. A line diff in any
-    /// language needs the input it had before the export.
-    pub fn translation_diff(&self, owner: &str) -> Option<&str> {
-        self.names.values().find_map(|entry| {
-            let path = entry.via.as_deref()?;
-            (path.ends_with(".patch")
-                && matches!(split_language(&entry.path), (Some(_), target) if target == owner))
-            .then_some(path)
-        })
+        Ok(None)
     }
 
     pub fn remove(&mut self, name: &str) {
         self.names.remove(&name.to_lowercase());
     }
 
-    pub fn directories(self) -> impl Iterator<Item = String> {
+    pub fn directories(self) -> impl Iterator<Item = Arc<str>> {
         self.names
             .into_values()
             .filter(|n| n.directory)
-            .map(|n| n.path.into())
+            .map(|n| n.path)
     }
 }
 

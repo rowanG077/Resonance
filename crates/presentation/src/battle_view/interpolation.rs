@@ -9,6 +9,8 @@ pub(crate) struct Input<'a> {
     pub alpha: f32,
 }
 struct Accessory {
+    key: Key,
+    frame: accessories::Frame,
     tint: ([u8; 4], [u8; 4]),
     uv: Option<(usize, [f32; 2], [f32; 2])>,
     bones: Matrices,
@@ -16,47 +18,56 @@ struct Accessory {
 }
 
 struct SparklePair {
+    sample: accessories::Sparkle,
     from: Vec3,
     to: Vec3,
     alpha: [f32; 2],
 }
 
-struct SceneryAppearance {
-    phase: Layer,
+pub(super) struct Scenery {
+    bones: Matrices,
+    pub pose: Vec<Matrix>,
+    pub phase: Layer,
     from: [u8; 4],
     to: [u8; 4],
+}
+
+impl Scenery {
+    pub fn color(&self, alpha: f32) -> [u8; 4] {
+        color(self.from, self.to, alpha)
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Cache {
     key: Option<((u32, u64), bool)>,
-    scenery: BTreeMap<u8, Matrices>,
+    pub scenery: BTreeMap<u8, Scenery>,
     attachments: Vec<Accessory>,
-    appearances: BTreeMap<u8, SceneryAppearance>,
-    pub scenery_poses: BTreeMap<u8, Vec<Matrix>>,
-    pub accessories: Vec<(resonance_battle::ResourceId, Key, accessories::Frame)>,
-    pub independent: Vec<[f32; 3]>,
-    pose_tick: u64,
+    pub order: ActorOrder,
     pub next_uv_tick: u64,
-    sparkles_pairs: Vec<SparklePair>,
-    pub sparkles: Vec<accessories::Sparkle>,
+    sparkles: Vec<SparklePair>,
 }
 impl Cache {
-    pub fn sample(
-        &mut self,
-        view: &mut View,
-        input: &Input<'_>,
-        rendered: &BattleFrame,
-    ) -> Result<()> {
+    pub fn accessories(
+        &self,
+    ) -> impl Iterator<Item = (ResourceId, Key, &accessories::Frame)> + Clone {
+        self.attachments
+            .iter()
+            .map(|a| (a.source.resource, a.key, &a.frame))
+    }
+    pub fn sparkles(&self) -> impl Iterator<Item = &accessories::Sparkle> + Clone {
+        self.sparkles.iter().map(|p| &p.sample)
+    }
+    pub fn sample(&mut self, view: &View, input: &Input<'_>, rendered: &BattleFrame) -> Result<()> {
         if self.key != Some((input.revision, input.next.is_some())) {
             self.prepare(view, input)?;
         }
         let alpha = input.alpha;
-        for (&slot, matrices) in &mut self.scenery {
-            matrices.sample(alpha, self.scenery_poses.get_mut(&slot).unwrap());
+        for scenery in self.scenery.values_mut() {
+            scenery.bones.sample(alpha, &mut scenery.pose);
         }
-        self.independent.clear();
-        for (pair, (_, key, out)) in self.attachments.iter_mut().zip(&mut self.accessories) {
+        for pair in &mut self.attachments {
+            let out = &mut pair.frame;
             pair.bones.sample(alpha, &mut out.bones.global);
             out.world = accessories::placement(
                 &pair.source,
@@ -75,11 +86,15 @@ impl Cache {
                 );
                 out.uv = Some((texture, [uv.x, uv.y]));
             }
-            if matches!(key, Key::Independent(_)) {
-                self.independent.push(out.world[3][..3].try_into().unwrap());
-            }
         }
-        for (pair, out) in self.sparkles_pairs.iter().zip(&mut self.sparkles) {
+        let independent = self
+            .attachments
+            .iter()
+            .filter(|a| matches!(a.key, Key::Independent(_)))
+            .map(|a| a.frame.world[3][..3].try_into().unwrap());
+        self.order.sort(rendered, independent)?;
+        for pair in &mut self.sparkles {
+            let out = &mut pair.sample;
             out.position = pair.from.lerp(pair.to, alpha);
             // The output keeps the committed atlas palette and lifetime.
             out.opacity = 1.;
@@ -88,114 +103,73 @@ impl Cache {
         }
         Ok(())
     }
-    pub fn appearance(&self, slot: u8, alpha: f32) -> (Layer, [u8; 4]) {
-        let appearance = &self.appearances[&slot];
-        (
-            appearance.phase,
-            color(appearance.from, appearance.to, alpha),
-        )
-    }
-    fn prepare(&mut self, view: &mut View, input: &Input<'_>) -> Result<()> {
-        let source = input.source;
-        let next = input.next.unwrap_or(source);
-        let elapsed = view.scenery_clock.pose - self.pose_tick;
-        self.pose_tick = view.scenery_clock.pose;
-        let mut next_clock = view.scenery_clock;
-        if input.next.is_some() {
-            next_clock.advance(next);
-        }
-        self.next_uv_tick = next_clock.uv;
+    fn prepare_scenery(
+        &mut self,
+        stage: &Stage,
+        models: &Models,
+        current: &SceneryFrame,
+        source: &BattleFrame,
+        forecast: Option<&BattleFrame>,
+    ) -> Result<()> {
+        let forecast = forecast
+            .map(|next| current.next(stage, models, next))
+            .transpose()?;
+        let next = forecast.as_ref().unwrap_or(current);
+        self.next_uv_tick = next.uv;
         self.scenery.clear();
-        self.scenery_poses.clear();
-        self.attachments.clear();
-        self.accessories.clear();
-        self.appearances.clear();
-        self.sparkles_pairs.clear();
-        self.sparkles.clear();
-        for (&slot, model) in &view.scenery_models {
-            let from = model.pose(self.pose_tick)?;
-            let to = if next_clock.pose == self.pose_tick {
-                from.clone()
-            } else {
-                model.pose(next_clock.pose)?
-            };
-            self.scenery.insert(slot, Matrices::new(&from, &to));
-            self.scenery_poses.insert(slot, from.global);
-        }
-        let mut next_color = view.stage_color.clone();
-        if input.next.is_some() {
-            next_color.advance(next.clock, &next.cues);
-            next_color.advance_unison(next.clock, next.unison.as_ref());
-        }
-        for (slot, part) in &view.scenery {
-            let mut from = view.stage_color.color();
-            let mut to = next_color.color();
-            let layer = &view.stage.layers[usize::from(*slot)];
-            let mut phase = if layer.foreground {
+        for (&slot, from) in &current.layers {
+            let to = &next.layers[&slot];
+            let layer = &stage.layers[usize::from(slot)];
+            let phase = if layer.minimum_alpha.is_some() && current.near(stage, source, slot)? {
+                Layer::CameraSideScenery
+            } else if layer.foreground {
                 Layer::Foreground
             } else {
                 Layer::Scene(0)
             };
-            if let Some(minimum) = layer.minimum_alpha {
-                let alpha = view.scenery_alpha.entry(*slot).or_insert(u8::MAX);
-                let point = |future: bool| {
-                    let attachment = match layer.joint.as_ref() {
-                        Some(&bone) => Mat4::from_cols_array_2d(
-                            &self.scenery[&0].endpoint(usize::from(bone), future),
-                        ),
-                        None => Mat4::IDENTITY,
-                    };
-                    (stage_world(&view.stage, if future { next } else { source })
-                        * attachment
-                        * Mat4::from_translation(Vec3::from_array(part.spec.scene.translation)))
-                    .transform_point3(
-                        self.scenery
-                            .get(slot)
-                            .filter(|_| self.scenery_poses.get(slot).is_some_and(|m| !m.is_empty()))
-                            .map_or(Vec3::ZERO, |m| {
-                                let root = m.endpoint(0, future);
-                                Vec3::new(root[3][0], root[3][1], root[3][2])
-                            }),
-                    )
-                };
-                // Interpolate the fade while keeping the committed camera's draw pass.
-                let near = camera_side(source, point(false))?;
-                if near {
-                    phase = Layer::CameraSideScenery;
-                }
-                *alpha = fade_alpha(*alpha, minimum, view.stage.fade_step, elapsed, near);
-                let future = fade_alpha(
-                    *alpha,
-                    minimum,
-                    view.stage.fade_step,
-                    next_clock.pose - self.pose_tick,
-                    camera_side(next, point(true))?,
-                );
-                from[3] = (u16::from(from[3]) * u16::from(*alpha) / 255) as u8;
-                to[3] = (u16::from(to[3]) * u16::from(future) / 255) as u8;
-            }
-            self.appearances
-                .insert(*slot, SceneryAppearance { phase, from, to });
+            let tint = |time: &SceneryFrame, opacity| {
+                let mut color = time.tint.color();
+                color[3] = (u16::from(color[3]) * u16::from(opacity) / 255) as u8;
+                color
+            };
+            self.scenery.insert(
+                slot,
+                Scenery {
+                    bones: Matrices::new(&from.bones, &to.bones),
+                    pose: from.bones.global.clone(),
+                    phase,
+                    from: tint(current, from.alpha),
+                    to: tint(next, to.alpha),
+                },
+            );
         }
+        Ok(())
+    }
+
+    fn prepare(&mut self, view: &View, input: &Input<'_>) -> Result<()> {
+        let source = input.source;
+        self.prepare_scenery(&view.stage, &view.models, &view.scenery, source, input.next)?;
+        self.attachments.clear();
+        self.sparkles.clear();
         let mut independent = 0;
-        for state in &mut view.accessories {
+        for state in &view.accessories {
             let from = state.sample(source)?;
-            let (future, to) = state.predict(source, next)?;
+            let prediction = input
+                .next
+                .map(|next| state.predict(source, next))
+                .transpose()?;
             if state.source.sparkle_texture().is_some() {
-                let mut pairs = BTreeMap::<
-                    _,
-                    (Option<&accessories::Sparkle>, Option<&accessories::Sparkle>),
-                >::new();
-                for particle in state.sparkles() {
-                    pairs.entry(particle.id).or_default().0 = Some(particle);
-                }
-                for particle in future.sparkles() {
-                    pairs.entry(particle.id).or_default().1 = Some(particle);
-                }
-                for (_, (a, b)) in pairs {
+                let current = state.sparkles(&from);
+                let future = prediction
+                    .as_ref()
+                    .map_or(current, |(state, poses)| state.sparkles(poses));
+                for [i, j] in pairs(current, future, |s| s.id) {
+                    let a = i.map(|i| &current[i]);
+                    let b = j.map(|j| &future[j]);
                     let source = a.or(b).unwrap();
                     let target = b.unwrap_or(source);
-                    self.sparkles_pairs.push(SparklePair {
+                    self.sparkles.push(SparklePair {
+                        sample: source.clone(),
                         from: source.position,
                         to: target.position,
                         alpha: [
@@ -203,27 +177,20 @@ impl Cache {
                             b.map_or(0., accessories::Sparkle::alpha),
                         ],
                     });
-                    self.sparkles.push(source.clone());
                 }
             }
             for frame in from {
-                let future = to
-                    .iter()
-                    .find(|next| next.pass == frame.pass && next.bones.len() == frame.bones.len())
+                let future = prediction
+                    .as_ref()
+                    .and_then(|(_, frames)| frames.get(usize::from(frame.pass)))
+                    .filter(|next| next.pass == frame.pass && next.bones.len() == frame.bones.len())
                     .unwrap_or(&frame);
                 let key = if state.source.attachment.is_none() {
                     let key = Key::Independent(independent);
                     independent += 1;
                     key
                 } else {
-                    Key::Accessory(
-                        state.source.owner,
-                        frame.pass,
-                        matches!(
-                            state.source.style,
-                            resonance_game::battle::encounter::AccessoryStyle::Ordinary
-                        ),
-                    )
+                    state.attached_key(frame.pass)
                 };
                 let uv = frame
                     .uv
@@ -235,33 +202,32 @@ impl Cache {
                     uv,
                     source: state.source.clone(),
                     bones: Matrices::new(&frame.bones, &future.bones),
+                    key,
+                    frame,
                 });
-                self.accessories.push((state.source.resource, key, frame));
             }
         }
         self.key = Some((input.revision, input.next.is_some()));
         Ok(())
     }
 }
-fn color(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
-    std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t).round() as u8)
-}
-fn camera_side(frame: &BattleFrame, point: Vec3) -> Result<bool> {
-    let camera = frame.camera.context("battle scenery has no camera")?;
-    Ok(scenery_in_foreground(
-        Vec2::new(camera.eye[0], camera.eye[2]),
-        Vec2::new(camera.focus[0], camera.focus[2]),
-        Vec2::new(point.x, point.z),
-    ))
-}
-fn fade_alpha(alpha: u8, minimum: u8, step: u8, elapsed: u64, near: bool) -> u8 {
-    let target = if near { minimum } else { u8::MAX };
-    let step = (u64::from(step) * elapsed).min(255) as u8;
-    if alpha > target {
-        alpha.saturating_sub(step).max(target)
-    } else {
-        alpha.saturating_add(step).min(target)
+/// Publish in birth order even when a predicted frame reorders its particles.
+pub(crate) fn pairs<T, K: Ord>(
+    from: &[T],
+    to: &[T],
+    id: impl Fn(&T) -> K,
+) -> impl Iterator<Item = [Option<usize>; 2]> {
+    let mut pairs = BTreeMap::<_, [Option<usize>; 2]>::new();
+    for (side, particles) in [from, to].into_iter().enumerate() {
+        for (index, particle) in particles.iter().enumerate() {
+            pairs.entry(id(particle)).or_default()[side] = Some(index);
+        }
     }
+    pairs.into_values()
+}
+
+pub(crate) fn color(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
+    std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t).round() as u8)
 }
 
 /// Attached swords can travel farther than the actor's root during a swing.
@@ -279,8 +245,7 @@ pub(crate) fn continuous_weapon(
         && if a.attachment.is_some() {
             continuous_owner()
         } else {
-            Vec3::from_slice(&a.world[3]).distance_squared(Vec3::from_slice(&b.world[3]))
-                <= 128. * 128.
+            crate::battle::nearby(Vec3::from_slice(&a.world[3]), Vec3::from_slice(&b.world[3]))
         }
 }
 
@@ -294,7 +259,67 @@ pub(crate) fn continuous_model(
         && a.visible == b.visible
         && a.grounded_host == b.grounded_host
         && a.bones.len() == b.bones.len()
-        && Vec3::from_array(a.world[3][..3].try_into().unwrap())
-            .distance_squared(Vec3::from_array(b.world[3][..3].try_into().unwrap()))
-            <= 128. * 128.
+        && crate::battle::nearby(Vec3::from_slice(&a.world[3]), Vec3::from_slice(&b.world[3]))
+}
+
+#[test]
+#[ignore = "requires Martel Temple 1 scenery at RESONANCE_TEST_ASSETS; CPU only"]
+fn scenery_fades_follow_committed_cameras_even_when_draws_are_skipped() -> Result<()> {
+    use resonance_battle::{BattleClock, CameraPose};
+    use resonance_game::battle::stage;
+
+    let library = crate::test_support::required_library()?;
+    let key = battle_stage::document::Key::new("battle/arenas/martel-temple-1")?;
+    let (files, stage) = stage::prepare_named(&library, &key, Diagnostics::new(true), || false)?;
+    let mut models = Models::default();
+    for (slot, animation) in stage::Model::load(&files, &stage)? {
+        models.scenery.insert(
+            slot,
+            super::Scenery {
+                animation,
+                part: None,
+            },
+        );
+    }
+    // A one-degree turn puts the first attached pillar in front of the camera.
+    let frame = |yaw| {
+        let mut camera = CameraPose {
+            eye: [0.; 3],
+            focus: [0., 40., 0.],
+            pitch: 12.,
+            yaw,
+            radius: 1000.,
+        };
+        camera.place_eye();
+        BattleFrame {
+            camera: Some(camera),
+            ..default()
+        }
+    };
+    let (far, near) = (frame(27.), frame(28.));
+    let held = BattleFrame {
+        clock: BattleClock::Held,
+        ..near.clone()
+    };
+    let mut cache = Cache::default();
+    for draw_every_visit in [false, true] {
+        let mut current = SceneryFrame::opening(&stage, &models)?;
+        cache.prepare_scenery(&stage, &models, &current, &far, Some(&near))?;
+        assert_eq!(cache.scenery[&1].color(0.5)[3], 191);
+        for (frame, expected) in [
+            (&far, 255),
+            (&near, 127),
+            (&held, 127),
+            (&near, 0),
+            (&near, 0),
+            (&far, 128),
+        ] {
+            current = current.next(&stage, &models, frame)?;
+            if draw_every_visit || matches!(expected, 127 | 128) {
+                cache.prepare_scenery(&stage, &models, &current, frame, None)?;
+                assert_eq!(cache.scenery[&1].color(0.)[3], expected);
+            }
+        }
+    }
+    Ok(())
 }

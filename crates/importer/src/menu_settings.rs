@@ -1,0 +1,206 @@
+//! Localized training manual, name editor and customization documents.
+use crate::prelude::*;
+use crate::{menu_labels, text};
+use resonance_content::{menu_data::*, options};
+
+pub(crate) fn cook(job: Import<'_>) -> Result<()> {
+    let menu = job.source.menu()?;
+    job.output.save(MANUAL_PATH, &manual(&menu)?)?;
+    job.output.save(RENAME_PATH, &rename(&menu)?)?;
+    let options = customize(&menu, job.source)?;
+    options.validated_defaults()?;
+    job.output.save(options::PATH, &options)
+}
+
+fn manual(source: &Menu<'_>) -> Result<TrainingManual> {
+    // Chapter counts and flags filter the nine-by-five topic grid.
+    native!(reader source; directory { names: 0x8b95f8, topics: 0x8b9610 });
+    let counts = source.image.slice(0x768e9c, MANUAL_CHAPTERS)?;
+    let flags = source.image.slice(0x770a68, MANUAL_CHAPTERS * 5)?;
+    let chapters = read_rows(counts.iter().enumerate(), |(chapter, &count)| {
+        (1..=5)
+            .contains(&count)
+            .require("invalid Steam manual chapter length")?;
+        let mut entries = Vec::new();
+        for topic in 0..usize::from(count) {
+            let index = chapter * 5 + topic;
+            let name = source.caption(topics, index as u32 * 2)?;
+            let body = source.word(topics + index as u32 * 8 + 4)?;
+            let paragraphs = read_rows(&source.bank.menu_paragraphs(body)?, |text| match index {
+                // Basic attacks, EX Skills, both combo topics and setting orders.
+                // The Unison diagrams retain their distinct A/B assignments.
+                1 | 5 | 10 | 11 | 21 => text::action_prompt(text),
+                _ => crate::text::decode(text, 9),
+            })?;
+            entries.push(ManualTopic {
+                name,
+                learned_flag: u16::from(flags[index]),
+                paragraphs,
+            });
+        }
+        Ok(ManualChapter {
+            name: source.caption(names, chapter as u32)?,
+            topics: entries,
+        })
+    })?;
+    let data = TrainingManual {
+        title: source.caption(source.directory(0x8b943c)?, 3)?,
+        chapters,
+    };
+    data.validate()?;
+    Ok(data)
+}
+
+fn rename(source: &Menu<'_>) -> Result<RenameData> {
+    // The keyboard labels have their own language directory,
+    // independent of the default party names.
+    let labels = source.directory(0x8bfcf0)?;
+    let label = |index| source.caption(labels, index);
+    native!(reader source; directory { names: 0x8bfcd8, keyboard: 0x8bfcc0 });
+    let data = RenameData {
+        defaults: read_table(0..9, |i| {
+            Ok((
+                crate::characters::source_key(i + 1)?,
+                source.caption(names, i)?,
+            ))
+        })?,
+        keyboard: source.caption(keyboard, 0)?,
+        heading: label(0)?,
+        delete: label(1)?,
+        default: label(2)?,
+        commands: [label(3)?, label(4)?, label(5)?],
+    };
+    data.validate()?;
+    Ok(data)
+}
+
+fn named<T>(names: &[&str], values: impl IntoIterator<Item = T>) -> BTreeMap<String, T> {
+    names.iter().map(|s| (*s).to_owned()).zip(values).collect()
+}
+
+fn colors(row: &[u8]) -> WindowColors {
+    let rgba = |at| row[at..at + 4].try_into().unwrap();
+    WindowColors {
+        menu: rgba(0),
+        dialogue: rgba(4),
+        choice: rgba(8),
+        popup: rgba(12),
+        shade_top: rgba(16),
+        shade_bottom: rgba(20),
+        selection: rgba(24),
+    }
+}
+
+pub(super) fn window_themes(image: &PeImage) -> Result<([WindowColors; 3], u8)> {
+    let rows = image.rows::<28>(0x7838d4, 3)?;
+    let window = (image.byte(0x8c5b0c + 0xaa)? >> 2) & 3;
+    (window < 3).require("invalid default window")?;
+    Ok((std::array::from_fn(|i| colors(&rows[i])), window))
+}
+
+fn customize(source: &Menu<'_>, steam: &Source) -> Result<options::Document> {
+    let mut engine = match steam.language {
+        Language::English => options::engine().clone(),
+        Language::French => serde_json::from_str(include_str!("menu_settings/french.json"))?,
+        Language::Spanish => serde_json::from_str(include_str!("menu_settings/spanish.json"))?,
+        Language::German => serde_json::from_str(include_str!("menu_settings/german.json"))?,
+        Language::Italian => serde_json::from_str(include_str!("menu_settings/italian.json"))?,
+    };
+    let caption = menu_labels::localization(steam)?;
+    // Steam's keyboard-only prompts don't describe our controller editor.
+    // Reuse the matching native commands and the display preview question.
+    for (key, source) in [
+        ("keymap_back", "mn_custom_button_back"),
+        ("action_cancel", "mn_custom_button_cancel"),
+        ("action_menu", "mn_custom_button_menu"),
+        ("action_move_left", "mn_custom_move_left"),
+        ("action_move_right", "mn_custom_move_right"),
+        ("action_walk", "mn_custom_button_walk"),
+        ("display_fullscreen", "mn_custom_text_full_screen"),
+    ] {
+        engine.labels.insert(key.into(), caption(source)?);
+    }
+    // Graphics API and sampling technique names are shared across languages.
+    for (key, value) in &options::engine().labels {
+        engine
+            .labels
+            .entry(key.clone())
+            .or_insert_with(|| value.clone());
+    }
+    engine.confirmations.insert(
+        "display".into(),
+        caption("mn_custom_text_ask_settings")?.replace('\u{a0}', " "),
+    );
+    lookup!(mut engine.options["resolution"] => "missing resolution option")?.name =
+        caption("mn_custom_text_resolution")?;
+    native!(reader source; directory { names: 0x8c6550, help: 0x8c6568, labels: 0x8c6688 });
+    // Movie subtitles use the string eleven places after the first caption,
+    // with no row in the language directory. The controls row keeps its engine text.
+    for (index, &key) in (0..).zip(&options::OPTIONS[..13]) {
+        let text = |table| match index {
+            10 => source
+                .bank
+                .menu(source.word(table)? + 11, encoding_rs::WINDOWS_1252),
+            11 | 12 => source.caption(table, index - 1),
+            _ => source.caption(table, index),
+        };
+        engine.options.entry(key.into()).or_insert(CustomizeOption {
+            name: text(names)?,
+            description: text(help)?,
+        });
+    }
+    let (themes, window) = window_themes(source.image)?;
+    let native = source.image.slice(0x8c5b0c, 0x11c)?;
+    let defaults = columns! { CustomizeSettings {
+        bytes native => { message_speed: 0, battle_rank: 0xb9 };
+        bits native[0xa4] => { stereo: 1 };
+        bits native[1] => {
+            battle_voiceover: 1, event_voiceover: 2, skit_notifications: 4,
+            movie_subtitles: 8, battle_auto_zoom: 16, rumble: 32,
+        };
+    } with {
+        window,
+        background: native[0xaa] >> 4,
+        colors: themes[usize::from(window)].clone(),
+        volumes: columns! { Volumes {
+            bytes native => {
+                music: 0xa5, effects: 0xa6, voice: 0xa7, battle_effects: 0xa8, battle_voice: 0xa9,
+            };
+        } },
+        ..Default::default()
+    } };
+    let controls = named(&options::BUTTONS, options::ACTIONS.map(String::from));
+    let mut captions = engine.labels;
+    captions.extend([
+        ("stereo".into(), "STEREO".into()),
+        ("mono".into(), "MONO".into()),
+        ("color".into(), "□".into()),
+        ("volume".into(), "♪".into()),
+    ]);
+    captions.extend(captions! {
+        directories |_, dir, i| source.caption(source.directory(dir)?, i);
+        0x8c66a0, 0, "" => [audio_english, audio_japanese],
+        0x8c6640, 0, "" => [cancel_help, default_help],
+        0x8c6580, 0, "" => [on, off],
+    }?);
+    captions.insert("cancel".into(), source.caption(labels, 13)?);
+    captions.insert("default".into(), source.caption(labels, 14)?);
+    let mut actions = source.strings(0x8c6628, 6)?;
+    actions.insert(4, engine.delay_spell);
+    let mut volumes = source.strings(0x8c6610, 5)?;
+    volumes.push(engine.audio_output);
+    Ok(options::Document {
+        options: engine.options,
+        difficulties: named(&options::DIFFICULTIES, source.strings(0x8c65b0, 3)?),
+        actions: named(&options::ACTIONS, actions),
+        color_groups: named(
+            &options::COLOR_GROUPS,
+            read_rows(1..=7, |i| source.caption(labels, i))?,
+        ),
+        volume_channels: named(&options::VOLUME_CHANNELS, volumes),
+        defaults: options::Defaults::from_settings(&defaults, &themes, controls)?,
+        themes: named(&options::WINDOWS, themes),
+        labels: captions,
+        confirmations: engine.confirmations,
+    })
+}

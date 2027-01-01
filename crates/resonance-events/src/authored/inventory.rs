@@ -1,32 +1,20 @@
 //! Party inventory and learning. Asset keys carry their full identity, including a title's owner.
 use super::*;
-use crate::party::EquipmentInventoryFull;
+use crate::party::{EquipSource, EquipmentInventoryFull};
 use resonance_content::{items, session::NARIKIRI_SLOT};
 use symphonia_constants::{EquipmentSlot, TitleLookup};
 
 const ARTE: Type = Type::Asset("game::artes::Arte");
 const TITLE: Type = Type::Asset("game::titles::Title");
 const RECIPE: Type = Type::Asset("game::recipes::Recipe");
-const SLOT: Type = Type::Enum {
-    name: "game::party::EquipmentSlot",
-    variants: &[
-        variant("Weapon", EquipmentSlot::Weapon as i32, &[]),
-        variant("Body", EquipmentSlot::Body as i32, &[]),
-        variant("Head", EquipmentSlot::Head as i32, &[]),
-        variant("Accessory1", EquipmentSlot::Accessory1 as i32, &[]),
-        variant("Accessory2", EquipmentSlot::Accessory2 as i32, &[]),
-        variant("Arm", EquipmentSlot::Arm as i32, &[]),
-        variant("Narikiri", NARIKIRI_SLOT as i32, &[]),
-    ],
-};
-const EQUIPPED_ITEM: Type = Type::Enum {
-    name: "game::party::EquippedItem",
-    variants: &[variant("Empty", 0, &[]), variant("Item", 1, &[ITEM])],
-};
-
-enum EquipmentChange {
-    Equip(items::Key),
-    Unequip(usize),
+field_types! {
+    SLOT: party::EquipmentSlot = enum {
+        Weapon = EquipmentSlot::Weapon as i32, Body = EquipmentSlot::Body as i32,
+        Head = EquipmentSlot::Head as i32, Accessory1 = EquipmentSlot::Accessory1 as i32,
+        Accessory2 = EquipmentSlot::Accessory2 as i32, Arm = EquipmentSlot::Arm as i32,
+        Narikiri = NARIKIRI_SLOT as i32,
+    }
+    EQUIPPED_ITEM: party::EquippedItem = enum { Empty = 0, Item(ITEM) = 1 }
 }
 
 // The imported calls discard the transaction result. Authored scripts can branch
@@ -34,49 +22,35 @@ enum EquipmentChange {
 fn change_equipment(
     host: &mut NativeHost<'_>,
     character: &NativeValue,
-    change: EquipmentChange,
-) -> Result<NativeResult, String> {
-    let data = host
-        .resources
-        .session_data
-        .as_deref()
-        .ok_or("item definitions missing")?;
+    change: impl FnOnce(
+        &mut crate::party::Party,
+        &resonance_content::session::SessionData,
+        usize,
+    ) -> anyhow::Result<bool>,
+) -> Reply {
+    let data = host.resources.session().ok_or("item definitions missing")?;
     let character = host.character(character)?;
     let party = host.party_mut()?;
     let member = party.member_index(&character)?;
-    let (slot, item) = match &change {
-        EquipmentChange::Equip(key) => {
-            let Some(kind) = data.items.get(key).ok_or("unknown item")?.equipment_kind else {
-                return Ok(NativeResult::Continue(Some(0)));
-            };
-            let slot = party.members[member].preferred_equipment_slot(kind);
-            (slot, Some(key))
-        }
-        EquipmentChange::Unequip(slot) => (*slot, None),
-    };
-    let changed = match party.equip_slot(data, member, slot, item) {
+    let changed = match change(party, data, member) {
         Ok(changed) => changed,
         Err(error) if error.is::<EquipmentInventoryFull>() => false,
         Err(error) => return Err(error.to_string()),
     };
-    Ok(NativeResult::Continue(Some(changed.into())))
+    answer(changed)
 }
 
 fn title_args(host: &NativeHost<'_>, title: &NativeValue) -> Result<[NativeValue; 2], String> {
     let key = host.key::<resonance_content::titles::Entry>(title)?;
     let owner = &host.resources.entry(&key)?.character;
-    Ok([ResourceLibrary::asset(owner), title.clone()])
+    Ok([owner.script_value(), title.clone()])
 }
 
 fn item_limit(host: &NativeHost<'_>, key: &items::Key) -> Result<u8, String> {
-    let data = host
-        .resources
-        .session_data
-        .as_deref()
-        .ok_or("item definitions missing")?;
+    let data = host.resources.session().ok_or("item definitions missing")?;
     Ok(host
         .active_party()?
-        .item_limit(data.items.get(key).ok_or("unknown item")?))
+        .item_limit(data.rules.items.get(key).map_err(|_| "unknown item")?))
 }
 
 // The scenario primitive clamps. A typed transaction must move the entire quantity.
@@ -85,20 +59,20 @@ fn transfer_item(
     args: &[NativeValue],
     memory: &mut Memory,
     give: bool,
-) -> Result<NativeResult, String> {
+) -> Reply {
     let count = args[1].as_scalar()?;
     if count <= 0 {
         return Err("item count must be positive".into());
     }
     let item = host.resources.item(&args[0])?;
-    let stock = host.active_party()?.items.get(&item).copied().unwrap_or(0);
+    let stock = host.active_party()?.item_count(&item);
     let available = if give {
         item_limit(host, &item)?.saturating_sub(stock)
     } else {
         stock
     };
     if count > i32::from(available) {
-        return Ok(NativeResult::Continue(Some(0)));
+        return answer(0);
     }
     let delta = if give { count } else { -count };
     host.scenario(
@@ -112,12 +86,12 @@ field_api! {
     party::item_count(item: ITEM) -> I32 => GetItemCount;
     party::item_stack_limit(item: ITEM) -> I32 => |h, a, _| {
         let limit = item_limit(h, &h.resources.item(&a[0])?)?;
-        Ok(NativeResult::Continue(Some(limit.into())))
+        answer(limit)
     };
     party::give_item(item: ITEM, count: I32) -> Bool => |h, a, m| transfer_item(h, a, m, true);
     party::take_item(item: ITEM, count: I32) -> Bool => |h, a, m| transfer_item(h, a, m, false);
     party::gald() -> I32 => |h, _a, _m| {
-        Ok(NativeResult::Continue(Some(h.active_party()?.gald as i32)))
+        answer(h.active_party()?.gald as i32)
     };
     party::spend_gald(amount: I32) -> Bool => |h, a, m| {
         let amount = a[0].as_scalar()?;
@@ -125,24 +99,27 @@ field_api! {
             return Err("gald amount must be positive".into());
         }
         if h.active_party()?.gald < amount as u32 {
-            return Ok(NativeResult::Continue(Some(0)));
+            return answer(0);
         }
         h.scenario(NativeCall::AddGald, &[(-amount).into()], m)?;
-        Ok(NativeResult::Continue(Some(1)))
+        answer(1)
     };
 
     party::equip_item(character: CHARACTER, item: ITEM) -> Bool => |h, a, _| {
         let item = h.resources.item(&a[1])?;
-        change_equipment(h, &a[0], EquipmentChange::Equip(item))
+        change_equipment(h, &a[0], |party, data, member| {
+            party.equip(data, member, &item, EquipSource::Authored)
+        })
     };
     party::unequip_item(character: CHARACTER, slot: SLOT) -> Bool => |h, a, _| {
-        change_equipment(h, &a[0], EquipmentChange::Unequip(a[1].as_scalar()? as usize))
+        let slot = a[1].as_scalar()? as usize;
+        change_equipment(h, &a[0], |party, data, member| party.equip_slot(data, member, slot, None))
     };
     party::equipped_item(character: CHARACTER, slot: SLOT) -> EQUIPPED_ITEM => |h, a, _| {
         let slot = a[1].as_scalar()? as usize;
-        Ok(NativeResult::TypedValues(match h.member(&a[0])?.equipped(slot) {
+        Ok(NativeResult::Values(match h.member(&a[0])?.equipped(slot) {
             None => vec![0.into(), 0.into()],
-            Some(item) => vec![1.into(), ResourceLibrary::asset(item)],
+            Some(item) => vec![1.into(), item.script_value()],
         }))
     };
 

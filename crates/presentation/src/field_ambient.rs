@@ -1,5 +1,8 @@
 //! Continuous field effects use bounded particle arrays and shared sprite draws.
-use super::{draw_order::Layer, field_effects::Quad};
+use super::{
+    draw_order::Layer,
+    field_effects::{Quad, merge_pairs},
+};
 use bevy::prelude::*;
 use resonance_content::{
     effect::VerticalAnchor,
@@ -61,9 +64,7 @@ impl Ambient {
                     }
                 })
                 .collect(),
-            tick: None,
-            future: Vec::new(),
-            predicted: None,
+            ..Default::default()
         }
     }
 
@@ -85,48 +86,42 @@ impl Ambient {
         camera: Quat,
         quads: &mut Vec<(Layer, usize, Quad)>,
     ) {
-        self.advance(world);
+        Self::advance(&mut self.emitters, self.tick, world);
+        self.tick = Some(world.effect_tick);
         if let Some((next, _, revision)) = next {
             let key = (world.effect_tick, revision);
             if self.predicted != Some(key) {
                 self.future.clone_from(&self.emitters);
-                // Swap only the disposable arrays; committed emitters and RNG never advance.
-                std::mem::swap(&mut self.emitters, &mut self.future);
-                let tick = self.tick;
-                self.advance(next);
-                self.tick = tick;
-                std::mem::swap(&mut self.emitters, &mut self.future);
+                // Committed emitters and RNG never advance during prediction.
+                Self::advance(&mut self.future, self.tick, next);
                 self.predicted = Some(key);
             }
         } else {
             self.predicted = None;
         }
+        let (next_world, alpha) = next.map_or((world, 0.), |(world, a, _)| (world, a));
+        let brightness =
+            world.brightness() + (next_world.brightness() - world.brightness()) * alpha;
         for (index, emitter) in self.emitters.iter().enumerate() {
+            let future = next.map(|_| &self.future[index]);
             emitter.draw(
-                world.effect_tick,
                 camera,
-                world.brightness(),
-                next.map(|(world, alpha, _)| {
-                    (
-                        &self.future[index],
-                        world.effect_tick,
-                        world.brightness(),
-                        alpha,
-                    )
-                }),
+                brightness,
+                [world.effect_tick, next_world.effect_tick],
+                future,
+                alpha,
                 quads,
             );
         }
     }
-    fn advance(&mut self, world: &GameWorld) {
+    fn advance(emitters: &mut [Emitter], previous: Option<u32>, world: &GameWorld) {
         let tick = world.effect_tick;
-        let elapsed = self.tick.map_or(1, |previous| tick.wrapping_sub(previous));
-        self.tick = Some(tick);
+        let elapsed = previous.map_or(1, |p| tick.wrapping_sub(p));
         let player = world
             .actors
             .get(&world.controlled_actor)
             .map(|a| a.position);
-        for emitter in &mut self.emitters {
+        for emitter in emitters {
             let active = emitter.recipe.gate.active(
                 world.texture_animation_enabled,
                 &world.texture_bindings,
@@ -207,27 +202,14 @@ impl Emitter {
                 ..
             } => {
                 let Some(player) = player else { return };
+                let [min, max] = horizontal_offsets;
+                let width = (i64::from(max) - i64::from(min) + 1) as u32;
                 for flake in &mut self.snow {
                     if flake.speed == 0 {
-                        flake.position = [
-                            player[0]
-                                + sample(
-                                    &mut self.random,
-                                    (i64::from(horizontal_offsets[1])
-                                        - i64::from(horizontal_offsets[0])
-                                        + 1) as u32,
-                                ) as f32
-                                + horizontal_offsets[0] as f32,
-                            player[1]
-                                + sample(
-                                    &mut self.random,
-                                    (i64::from(horizontal_offsets[1])
-                                        - i64::from(horizontal_offsets[0])
-                                        + 1) as u32,
-                                ) as f32
-                                + horizontal_offsets[0] as f32,
-                            player[2] + height,
-                        ];
+                        let mut offset = |axis: usize| {
+                            player[axis] + sample(&mut self.random, width) as f32 + min as f32
+                        };
+                        flake.position = [offset(0), offset(1), player[2] + height];
                         flake.speed = fall_speed[0]
                             + sample(
                                 &mut self.random,
@@ -246,18 +228,15 @@ impl Emitter {
 
     fn draw(
         &self,
-        tick: u32,
         camera: Quat,
         brightness: f32,
-        next: Option<(&Self, u32, f32, f32)>,
+        [tick, next_tick]: [u32; 2],
+        next: Option<&Self>,
+        alpha: f32,
         quads: &mut Vec<(Layer, usize, Quad)>,
     ) {
         let sprite = &self.recipe.sprite;
-        let (future, next_tick, next_brightness, alpha) = next
-            .map_or((&[][..], tick, brightness, 0.), |(e, t, b, a)| {
-                (e.sprites.as_slice(), t, b, a)
-            });
-        let brightness = brightness + (next_brightness - brightness) * alpha;
+        let future = next.map_or(&[][..], |e| e.sprites.as_slice());
         let endpoint = |p: &BillboardEffect, tick: u32| {
             let [r, g, b, _] = p.rgba.map(|c| f32::from(c) * 4. / 255. * brightness);
             Quad::new(
@@ -269,7 +248,17 @@ impl Emitter {
                 VerticalAnchor::Center,
             )
         };
-        for (current, next) in sprite_pairs(&self.sprites, future) {
+        // Fire sprites born together have distinct lifetimes. Expired layers
+        // precede the survivor at that tick, even across a clock wrap.
+        let pairs = merge_pairs(&self.sprites, future, |a, b| {
+            let age = a.born.wrapping_sub(b.born) as i32;
+            if age == 0 && a.lifetime != b.lifetime {
+                std::cmp::Ordering::Less
+            } else {
+                age.cmp(&0)
+            }
+        });
+        for (current, next) in pairs {
             let quad = Quad::between(
                 current.map(|p| endpoint(p, tick)),
                 next.map(|p| endpoint(p, next_tick)),
@@ -280,55 +269,29 @@ impl Emitter {
         if let AmbientEmission::Snow { size, color, .. } = self.recipe.emission {
             let [r, g, b, a] = color.map(|v| f32::from(v) / 255.);
             for (index, flake) in self.snow.iter().enumerate() {
-                let future = next
-                    .and_then(|(next, _, _, _)| next.snow.get(index))
-                    .unwrap_or(flake);
-                let position = match (flake.speed != 0, future.speed != 0) {
-                    (true, true) => Vec3::from_array(flake.position)
-                        .lerp(Vec3::from_array(future.position), alpha),
-                    (true, false) => Vec3::from_array(flake.position),
-                    (false, true) => Vec3::from_array(future.position),
-                    (false, false) => continue,
+                let future = next.map_or(flake, |e| &e.snow[index]);
+                let position = |flake: &Snowflake| {
+                    (flake.speed != 0).then(|| Vec3::from_array(flake.position))
                 };
-                let opacity = if flake.speed == 0 {
-                    alpha
-                } else if future.speed == 0 {
-                    1. - alpha
-                } else {
-                    1.
+                let (center, opacity) = match (position(flake), position(future)) {
+                    (Some(a), Some(b)) => (a.lerp(b, alpha), 1.),
+                    (Some(a), None) => (a, 1. - alpha),
+                    (None, Some(b)) => (b, alpha),
+                    _ => continue,
                 };
-                quads.push((
-                    Layer::Effects,
-                    self.material,
-                    Quad::new(
-                        position,
-                        camera,
-                        [size; 2],
-                        sprite.uv,
-                        [r * brightness, g * brightness, b * brightness, a * opacity],
-                        VerticalAnchor::Center,
-                    ),
-                ));
+                let color = [r * brightness, g * brightness, b * brightness, a * opacity];
+                let quad = Quad::new(
+                    center,
+                    camera,
+                    [size; 2],
+                    sprite.uv,
+                    color,
+                    VerticalAnchor::Center,
+                );
+                quads.push((Layer::Effects, self.material, quad));
             }
         }
     }
-}
-
-// Emitters retain chronological birth order. Fire's two layers have distinct lifetimes.
-fn sprite_pairs<'a>(
-    from: &'a [BillboardEffect],
-    to: &'a [BillboardEffect],
-) -> impl Iterator<Item = (Option<&'a BillboardEffect>, Option<&'a BillboardEffect>)> {
-    let (mut a, mut b) = (from.iter().peekable(), to.iter().peekable());
-    std::iter::from_fn(move || match (a.peek(), b.peek()) {
-        (Some(x), Some(y)) if x.born == y.born && x.lifetime == y.lifetime => {
-            Some((a.next(), b.next()))
-        }
-        (Some(x), Some(y)) if (x.born.wrapping_sub(y.born) as i32) > 0 => Some((None, b.next())),
-        (Some(_), _) => Some((a.next(), None)),
-        (_, Some(_)) => Some((None, b.next())),
-        _ => None,
-    })
 }
 
 fn sample(state: &mut u32, count: u32) -> u32 {
@@ -344,8 +307,8 @@ mod tests {
     use super::*;
     use resonance_content::{effect::SpriteRecipe, field::EnvironmentGate};
 
-    fn recipe(emission: AmbientEmission) -> AmbientParticles {
-        AmbientParticles {
+    fn weather(emission: AmbientEmission) -> Ambient {
+        let recipe = AmbientParticles {
             gate: EnvironmentGate::Always,
             sprite: SpriteRecipe {
                 texture: "weather.png".into(),
@@ -355,18 +318,16 @@ mod tests {
                 repeat: false,
             },
             emission,
-        }
+        };
+        Ambient::new([(recipe, 0)])
     }
 
     #[test]
     fn speculative_weather_reuses_its_endpoint_and_keeps_live_particles_and_rng() {
-        let mut ambient = Ambient::new([(
-            recipe(AmbientEmission::Fire {
-                position: [0.; 3],
-                size: 20.,
-            }),
-            0,
-        )]);
+        let mut ambient = weather(AmbientEmission::Fire {
+            position: [0.; 3],
+            size: 20.,
+        });
         let mut source = GameWorld::default();
         source.effect_tick = 4;
         let mut next = GameWorld::default();
@@ -381,17 +342,19 @@ mod tests {
         assert_eq!(ambient.future[0].sprites[0].position, next_position);
         let width = 2. * (fire.size[0] / 2.).trunc();
         assert_eq!(fire.size[0], width);
-        let calls = resonance_simulation_memory::system_calls();
+        let calls = resonance_game::simulation_memory::system_calls();
         for alpha in [0.1, 0.5, 0.9] {
             quads.clear();
             ambient.render(&source, Some((&next, alpha, 1)), Quat::IDENTITY, &mut quads);
             let [left, right, ..] = quads[0].2.positions().map(Vec3::from_array);
-            assert!((left.distance(right) - (width - 2. * alpha)).abs() < 1e-5);
-            assert_eq!(ambient.future[0].sprites.as_ptr(), next_address);
-            assert_eq!(ambient.emitters[0].random, random);
-            assert_eq!(ambient.emitters[0].sprites[0].position, [0.; 3]);
+            resonance_content::observe! {format_args!("prediction {alpha}");
+                (left.distance(right) - (width - 2. * alpha)).abs() < 1e-5;
+                ambient.future[0].sprites.as_ptr() => next_address;
+                ambient.emitters[0].random => random;
+                ambient.emitters[0].sprites[0].position => [0.;3];
+            }
         }
-        assert_eq!(resonance_simulation_memory::system_calls(), calls);
+        assert_eq!(resonance_game::simulation_memory::system_calls(), calls);
         quads.clear();
         ambient.render(&next, None, Quat::IDENTITY, &mut quads);
         assert_eq!(ambient.emitters[0].sprites[0].position, next_position);
@@ -399,19 +362,16 @@ mod tests {
 
     #[test]
     fn emissions_are_bounded_and_gates_stop_births_without_erasing_live_particles() {
-        let mut ambient = Ambient::new([(
-            recipe(AmbientEmission::Drifting {
-                interval_ticks: 4,
-                lifetime_ticks: 13,
-                spawn_position: [0.; 3],
-                spawn_step: [0.; 3],
-                spawn_counts: [1; 3],
-                velocity_per_tick: [1., 0., 0.],
-                size: [10.; 2],
-                color: [64; 4],
-            }),
-            0,
-        )]);
+        let mut ambient = weather(AmbientEmission::Drifting {
+            interval_ticks: 4,
+            lifetime_ticks: 13,
+            spawn_position: [0.; 3],
+            spawn_step: [0.; 3],
+            spawn_counts: [1; 3],
+            velocity_per_tick: [1., 0., 0.],
+            size: [10.; 2],
+            color: [64; 4],
+        });
         let emitter = &mut ambient.emitters[0];
         let capacity = emitter.sprites.capacity();
         for tick in 0..1000 {
@@ -427,36 +387,31 @@ mod tests {
         assert!(emitter.sprites.is_empty());
         let mut world = GameWorld::default();
         let mut quads = Vec::new();
-        world.effect_tick = 2000;
-        ambient.render(&world, None, Quat::IDENTITY, &mut quads);
-        world.effect_tick = 1_000_000;
-        quads.clear();
-        ambient.render(&world, None, Quat::IDENTITY, &mut quads);
-        assert_eq!(ambient.emitters[0].sprites.capacity(), capacity);
-        assert_eq!(ambient.emitters[0].sprites.len(), 4);
-        assert!(
-            ambient.emitters[0]
-                .sprites
-                .iter()
-                .all(|p| p.position[0] <= 12.)
-        );
+        for tick in [2000, 1_000_000] {
+            world.effect_tick = tick;
+            quads.clear();
+            ambient.render(&world, None, Quat::IDENTITY, &mut quads);
+        }
+        let sprites = &ambient.emitters[0].sprites;
+        resonance_content::observe! { "after jumping ahead";
+            sprites.capacity() => capacity;
+            sprites.len() => 4;
+            sprites.iter().all(|p| p.position[0] <= 12.);
+        }
     }
 
     #[test]
     fn atmosphere_duration_size_and_discrete_samples_keep_previous_appearance() {
-        let mut ambient = Ambient::new([(
-            recipe(AmbientEmission::Drifting {
-                interval_ticks: 8,
-                lifetime_ticks: 121,
-                spawn_position: [1024., -2184., 253.],
-                spawn_step: [-124., 0., 32.],
-                spawn_counts: [8, 1, 8],
-                velocity_per_tick: [0., 32., 0.],
-                size: [2048., 896.],
-                color: [63, 51, 31, 128],
-            }),
-            0,
-        )]);
+        let mut ambient = weather(AmbientEmission::Drifting {
+            interval_ticks: 8,
+            lifetime_ticks: 121,
+            spawn_position: [1024., -2184., 253.],
+            spawn_step: [-124., 0., 32.],
+            spawn_counts: [8, 1, 8],
+            velocity_per_tick: [0., 32., 0.],
+            size: [2048., 896.],
+            color: [63, 51, 31, 128],
+        });
         let emitter = &mut ambient.emitters[0];
         let mut random = 1;
         let mut births = Vec::new();
@@ -478,37 +433,31 @@ mod tests {
                 .collect();
             assert_eq!(emitter.sprites.len(), live.len());
             for (actual, (born, position)) in emitter.sprites.iter().zip(live) {
-                assert_eq!(
-                    actual.position,
-                    [
-                        position[0],
-                        position[1] + 32. * (tick - born) as f32,
-                        position[2]
-                    ]
-                );
-                assert_eq!(actual.size, [2048., 896.]);
-                assert_eq!(actual.lifetime, 121);
+                let elapsed = (tick - born) as f32;
+                let [x, y, z] = *position;
                 let mut previous = BillboardEffect::default();
                 previous.born = *born;
                 previous.rgba = [63, 51, 31, 128];
                 previous.fade = Fade::tail(121);
-                assert_eq!(actual.alpha(tick), previous.alpha(tick));
+                resonance_content::observe! { format_args!("particle {born} at {tick}");
+                    actual.position => [x,y+32.*elapsed,z];
+                    actual.size => [2048.,896.];
+                    actual.lifetime => 121;
+                    actual.alpha(tick) => previous.alpha(tick);
+                }
             }
         }
         assert_eq!(emitter.random, random);
-        let mut ambient = Ambient::new([(
-            recipe(AmbientEmission::Snow {
-                count: 4096,
-                horizontal_offsets: [-1023, 1024],
-                spawn_height: 800.,
-                fall_speed_per_tick: [3, 18],
-                size: 12.,
-                color: [240, 240, 255, 112],
-                fog_color: [0, 0, 31, 16],
-                fog_range: [100., 10000.],
-            }),
-            0,
-        )]);
+        let mut ambient = weather(AmbientEmission::Snow {
+            count: 4096,
+            horizontal_offsets: [-1023, 1024],
+            spawn_height: 800.,
+            fall_speed_per_tick: [3, 18],
+            size: 12.,
+            color: [240, 240, 255, 112],
+            fog_color: [0, 0, 31, 16],
+            fog_range: [100., 10000.],
+        });
         let emitter = &mut ambient.emitters[0];
         emitter.step(0, true, Some([137., -218., 40.]));
         let mut random = 1;
@@ -524,19 +473,16 @@ mod tests {
 
     #[test]
     fn snow_recycles_around_the_current_player_in_one_fixed_buffer() {
-        let mut ambient = Ambient::new([(
-            recipe(AmbientEmission::Snow {
-                count: 4096,
-                horizontal_offsets: [-20, 21],
-                spawn_height: 10.,
-                fall_speed_per_tick: [3, 5],
-                size: 12.0,
-                color: [255; 4],
-                fog_color: [0; 4],
-                fog_range: [0., 1000.],
-            }),
-            0,
-        )]);
+        let mut ambient = weather(AmbientEmission::Snow {
+            count: 4096,
+            horizontal_offsets: [-20, 21],
+            spawn_height: 10.,
+            fall_speed_per_tick: [3, 5],
+            size: 12.0,
+            color: [255; 4],
+            fog_color: [0; 4],
+            fog_range: [0., 1000.],
+        });
         let emitter = &mut ambient.emitters[0];
         let allocation = emitter.snow.as_ptr();
         emitter.step(0, true, Some([0.; 3]));

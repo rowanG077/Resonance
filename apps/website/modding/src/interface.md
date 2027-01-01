@@ -573,10 +573,12 @@ resolution on each axis. Paint the 128 × 128 region starting at 1638, 2.
 Keep the metadata unchanged if you increase the resolution again.
 
 For one completely independent icon, use a small KTX2 with its own path.
-In the item definition set the image to that path, the size to `[32,32]`
-and the rectangle to `[0,0,32,32]`. If you adapt [Pear Gel](items.md),
-also remove the icon-copying block in its overlay. That later step would
-otherwise replace your new reference with the Pear icon again.
+For [Pear Gel](items.md), replace the value `"items/pear"` in the `icon`
+field with this object. Use the actual path and dimensions of your image.
+
+```json
+{ "image": "ui/orchard/pear.ktx2", "size": [32,32], "rect": [0,0,32,32] }
+```
 
 ## Textures and palettes
 
@@ -594,11 +596,10 @@ For an example of a bank, follow `overlays` in
 of entries and each entry's palette images, including repeated artwork
 and unused `null` slots. A script can select them by position.
 
-A bank slot can be a path or an object with `images`, optional `size`
-and `sampler`. Banks can wrap the list in an object with a shared
-`sampler` and `entries`. A slot's sampler replaces the whole shared
-setting. Use `{}` to restore the bank defaults of clamp and linear
-filtering. For example, this sampler mirrors horizontally and clamps
+A populated bank slot is an object with an `images` list, optional `size`
+and optional `sampler`. For example, `{"images":["ui/title.ktx2"]}` uses
+clamp and linear filtering. A supplied sampler defaults to repeat wrapping
+on both axes and linear filtering. For example, this sampler mirrors horizontally and clamps
 vertically.
 
 ```json
@@ -614,17 +615,10 @@ also use mipmaps. Keep `lod` settings such as `bias`, `min`, `max` and
 Steam's default speed is 0, which shows text immediately. Try making
 the preview reveal one character every three updates. Run
 `./resonance mod init workshop/slow-text`, then create
-`workshop/slow-text/game/options.patch.sym`.
+`workshop/slow-text/game/options.patch.jsonc`.
 
-```text
-script assets;
-use assets::Options;
-
-pub fn patch(original: Options) -> Options {
-    let mut options = original;
-    options.defaults.message_speed = 3;
-    return options;
-}
+```json
+{ "defaults": { "message_speed": 3 } }
 ```
 
 Test with a separate player data directory.
@@ -653,11 +647,29 @@ Copy `draft.settings` into a mutable local, change the relevant field
 and pass the whole record to `customize::edit`. The stock script stops
 sliders at each end, wraps choices and selects a side directly for switches.
 
-`game/strategy.jsonc` defines choices, lanes and presets. Keep the mode
-selectors stable for saves. Use character keys for eligibility and
-per-character orders. Changing orders keeps the translated name in
-Strategy and battle quick orders. Renaming saves the player's choice
-until reset. Its keyboard has nine rows of ten characters.
+`game/strategy.jsonc` uses the same three selectors for presets, saved
+orders and companion AI. The `groups` arrays are action, skill/magic and
+position in that order. Keep the choice order when changing the displayed
+`text.name`, the one or two `text.description` lines or the eligible
+`characters`. Omit `characters` for all party members.
+
+| Group | Choice indices starting at zero |
+| --- | --- |
+| Action | Attack freely, attack close, attack far, attack same, scatter, aim high, block magic, reduce, protect friend |
+| Skill/magic | Use skills freely, at once, keep reserve, retain, save, do not use, moderation, heal, support |
+| Position | Move freely, frontlines, don't pursue, hold position, long-range skills, long-range magic, skills and magic |
+
+For example, set a preset's `default` to `[1, 1, 0]` for Attack Close, At Once
+and the character's own starting position. A character override of
+`[null, 2, null]` selects Keep Reserve and inherits the other two choices.
+Keys in `characters` and `default_positions` are character paths.
+`positions` sets the six fixed lanes, each `front`, `middle` or `rear`.
+Changing orders keeps the translated name in Strategy and battle quick
+orders. The player's custom name survives until reset.
+
+The `keyboard` string contains nine rows of ten characters. The nine `keys`
+are the three mode captions, move right, move left, delete, confirm, cancel
+and restore. Use a single space for a blank mode caption.
 
 ## Change an existing menu screen
 
@@ -1189,8 +1201,8 @@ line breaks, trailing spaces and placeholders such as `%d` when
 | Under `game/menu/` | What you can edit |
 | --- | --- |
 | `synopsis.jsonc` | Months, entries, headings, titles and ordered `text`. Use `""` for a blank line. An empty event update displays no lines. Remove that update to recover the default text. |
-| `rename.jsonc` | Reset spellings, commands and an eight-row, thirteen-cell keyboard. Spaces are selectable on both keyboards. |
-| `presentation.jsonc`, `world-map.jsonc` | Status and technique captions, map names and field locations. |
+| `rename.jsonc` | Reset spellings, commands (confirm, restore, cancel) and a 104-character keyboard string in eight rows of thirteen cells. Spaces are selectable on both keyboards. |
+| `presentation.jsonc`, `world-map.jsonc` | Status and technique captions, map names (Sylvarant then Tethe’alla) and field locations. |
 | `grade-shop.jsonc`, `crafting.jsonc` | Grade Shop order, prices, exclusions and benefits, plus crafting menu text. |
 | `monster-book.jsonc`, `figurines.jsonc` | Book presentation. Look up individual entries under `monsters/` and `figurines/`. Follow a figurine's preview model to change its artwork. |
 
@@ -1207,21 +1219,79 @@ The plain, ornate and gold window styles have seven-color themes in
 `game/options.jsonc`. Explicit reset colors override the theme. Changing
 styles resets the colors and selects the window fill.
 
+For a framed window, `frame` lists eleven pieces in this order. Start
+with the top, bottom, left and right edges. Add the top left, top right,
+bottom left and bottom right corners. Finish with the bottom right, top
+left and bottom left ornaments. Omit `frame` for a plain bevel.
+
 Each window can override `cursor` and `cursor_trail_alpha` (default 128)
 for the seven fading copies in menus and dialogue choices.
 `flourish_outset` shifts the upper-left ornament outward and
 `right_flourish_inset` shifts the lower-right ornament inward, in
 horizontal and vertical units.
 
-`ui/dialogue.jsonc` selects the font, symbols, shading, five patterns,
-lined and plain fills, cursor and selection behavior. Its optional
+`ui/dialogue.jsonc` selects the font, cursor and selection behavior.
+Its nine `textures` are symbols, shading, the five patterns, lined fill
+and plain fill, in that order. In `selection`, `mode` is 0 for plain,
+1 for ornate or 2 for gold. Set `bob_step` in radians per tick.
+Its optional
 `layout` adjusts horizontal and vertical `scale`, the `speaker_width`
 multiplier and `head_clearance` between speaker and pointer. The defaults
 are unit scales and 12 units of clearance. Steam supplies its own values.
 
-Check `ui/battle/battle.jsonc` for character art, commands and HP/TP
-colors. `ui/game-over/game-over.jsonc` sets the background size and
-load/title captions. The [credits](movies.md#credits) have their own layout.
+### Sprite slots
+
+Each group in `sprites.rects` is an array of `[x, y, width, height]`
+rectangles. Indices start at zero and match the menu script's sprite
+index. Keep the slots in order when replacing artwork. A party row always
+runs Lloyd, Colette, Genis, Raine, Sheena, Zelos, Presea, Regal, Kratos.
+
+| Group | Slot order |
+| --- | --- |
+| `portraits`, `petrified_portraits`, `strategy_characters` | Party order |
+| `elements` | Water, wind, fire, earth, lightning, ice, light, darkness |
+| `item_tabs` | All, consumables, weapons, body, head, arms, accessories, ingredients, key items |
+| `items` | Category IDs 1–48 including reserved cells, then greens. Individual items and recipes supply their own icon rectangles in their catalogues. |
+| `tech_ranks`, `cooking_stars` | Intermediate then advanced, earned then available |
+| `condition_icons` | Four poison frames, four reserved, paralysis left/right twice, curse, glow |
+| `equipment_markers` | Three improvement frames, three reduction frames, unchanged, equipped |
+| `technique` | Center, right active, left inactive, right inactive, left active, then low/medium/high/empty for the right and then the left |
+| `world_hud` | Map frame, compass center, direction, north, east, west, south |
+| `numbers`, `leader` | One rectangle each |
+| `buttons` | Stick neutral/up/down/right/left, paired rest/pressed frames for A, B, X, Y, L, R and Start, left/middle/right panel, Z pair, C stick neutral/up/down, D-pad neutral/up/down/right/left |
+| `blackjack` | Ace to king in spades, diamonds, clubs and hearts. Then back, Lloyd, Colette, table, felt, seal, four stars, eight border cells in reading order skipping the center, then thirteen rank labels. |
+| `slots` | Bar, seven, swords, shield, armor, crest, gel, four jackpot frames, unlit/lit pairs for 25, 500, 100, 1, 5, 10 and 50, cabinet, coins, five unlit/lit line pairs on each side starting on the left, wood, trim, button side, filigree, button well |
+| `casino_portraits` | Dealer then party order, with neutral/happy/surprised/sad expressions and rest/blink/talk for each expression. Two feather frames follow the last portrait. |
+| `casino_labels` | Win, lose, draw, then enabled and disabled pairs for Spin, Max and Bet |
+
+### Battle artwork
+
+`ui/battle/battle.jsonc` uses the same party and element orders as the
+menu. To change the Items caption, edit `commands.names[4]`. To hide
+Lloyd's battle portrait, set `portraits[0]` to `null` and leave the
+other eight entries in place. Gradients run from top to bottom. Four-corner
+colors run top left, top right, bottom left, bottom right.
+
+| Field | Slot order |
+| --- | --- |
+| `portraits`, `commands.faces`, `notices.faces` | Party order |
+| `commands.icons`, `commands.names` | Techniques, Unison, Strategy, Equipment, Items, Escape |
+| `commands.selector_labels`, `commands.selector_colors` | User, target |
+| `meters.bars`, `meters.numbers`, `recovery_colors`, `feedback.scan_vitals` | HP, TP |
+| `damage.colors`, `combo.anchors`, `combo.bar_colors` | Party, enemy |
+| `damage.sizes` | Normal, guarded, critical |
+| `result_colors` | Experience, statistics, notice |
+| `targets` | Frame, players 1–4 |
+| `stat_backdrops`, `stat_colors`, `combo.number_colors` | First line then second line for backdrops, top then bottom for colors |
+| `stat_icons` | Attack, defense, up, magic attack, physical barrier, magical barrier, accuracy/curse, reduced item effect, Holy Song, down |
+| `unison_buttons` | A/B, X/Y |
+| `notices.icons`, `notices.icon_origins` | Arte, spell, item, outcome |
+| `feedback.scan_icons` | Neutral, eight elements, headings |
+| `feedback.escape`, `feedback.escape_positions` | Frame, needle and fill for the gauge, left then right for positions |
+
+`ui/game-over/game-over.jsonc` sets the background size and lists the
+load and return-to-title captions in `choices`, in that order. The
+[credits](movies.md#credits) have their own layout.
 
 ## Input icons
 
@@ -1250,12 +1320,13 @@ menu typeface without changing dialogue or shifting existing columns.
 
 `fonts/dialogue/font.jsonc` and `fonts/battle/font.jsonc` select
 separate atlases. `width` and `height` define the coordinate grid.
-`line_height`, `glyph_size` and `advance` set default spacing and size.
-A glyph gives its `characters` and `position` and can override `size`
-and `advance`. Here's the Steam dialogue entry for the exclamation mark.
+`line_height` sets the vertical spacing. Each entry in `glyphs` maps
+all letters in `characters` to one `rect` (left, top, width, height)
+and one horizontal `advance`. For example, the Steam dialogue entry
+for the exclamation mark is
 
 ```json
-{"advance":8,"characters":"!","position":[27,1]}
+{"characters":"!","rect":[27,1,24,24],"advance":8}
 ```
 
 For a spacing exercise, copy **`ui/dialogue.jsonc`** into a test mod.
@@ -1265,8 +1336,8 @@ farther away. These widths control both cropping and spacing in units
 of 1/48 of a cell. Dialogue uses the font's `advance` when the character
 has no width override.
 
-Characters can share a bitmap. A list of strings concatenates without
-spaces. To give one letter its own bitmap, remove it from its group,
+Each character must appear only once. To give a letter its own bitmap,
+remove it from its group,
 paint the new glyph and add a single mapping. Test both fonts for
 coverage and clipping. Give the dialogue font a replacement glyph
 (`U+FFFD`). Both language selectors show the language ID if a label

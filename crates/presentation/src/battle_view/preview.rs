@@ -1,8 +1,9 @@
 //! A standalone particle stage. Use the same effect timeline, geometry and
 //! materials as an encounter, without loading a battle, title or player data.
-use super::{ActorOrder, AssetsForView, LAYER, Part, RenderInstances, effects, model_particles};
-use crate::{materials::GeometryMesh, scene::SampledImages};
-use anyhow::{Result, ensure};
+use super::{ActorOrder, AssetsForView, LAYER, PartSource, RenderInstances, effects};
+use crate::prelude::*;
+use crate::scene::SampledImages;
+use anyhow::Result;
 use bevy::{
     asset::io::{AssetSourceBuilder, memory::MemoryAssetReader},
     camera::{RenderTarget, visibility::RenderLayers},
@@ -10,19 +11,16 @@ use bevy::{
     prelude::*,
 };
 use resonance_battle::{
-    Activity, Actor, ActorFrame, ActorId, BattleFrame, Cue, EffectAppearance, EffectRequest,
-    Effects, EquipmentAttributes, Side,
+    Actor, ActorId, BattleFrame, Cue, EffectAppearance, EffectRequest, Effects,
+    EquipmentAttributes, Side,
 };
 use resonance_content::{
     action::{Effect, EffectRef},
-    diagnostics::Diagnostics,
-    library::Library,
     model_preview::document::TOON_RAMP,
     preparation::ASSET_LIMIT,
     prepared::Files,
 };
 use resonance_game::battle::encounter;
-use std::{path::PathBuf, sync::Arc, time::Duration};
 
 struct Source {
     root: PathBuf,
@@ -36,7 +34,6 @@ struct Stage {
     initial: Effects,
     playing: Effects,
     draws: effects::Effects,
-    models: model_particles::Pool,
     toon: Handle<Image>,
     frame: BattleFrame,
     request: EffectRequest,
@@ -54,10 +51,10 @@ impl Source {
         self.revision += 1;
         let diagnostics = Diagnostics::new(true);
         let library = Library::open_paths(&self.root, &self.mods)?;
-        let mut files = library.snapshot();
+        let mut files = library.prepare(diagnostics.clone(), &|| false);
         let reference = EffectRef::new(&self.key)?;
         let member = reference.member(library.catalogue()?)?;
-        let source = Arc::new(Effect::capture(&mut files, &reference.bank, &|| false)?);
+        let source = Arc::new(Effect::capture(&mut files, &reference.bank)?);
         let lit = source
             .actors
             .iter()
@@ -65,7 +62,7 @@ impl Source {
         if lit {
             files.read(TOON_RAMP, ASSET_LIMIT)?;
         }
-        let files = Files::from_snapshot(files, || false, diagnostics.clone())?;
+        let files = Files::from_snapshot(files)?;
         let (bank, render, templates) = encounter::preview_effect(&files, &source, member)?;
         let appearance = EffectAppearance {
             resource: render.resource,
@@ -84,16 +81,15 @@ impl Source {
                 files.read(path)?.to_vec(),
             )?))
         };
-        let draws =
+        let mut draws =
             effects::Effects::load_with(vec![render], None, diagnostics, |page| image(&page.path))?;
         let toon = if lit { image(TOON_RAMP)? } else { default() };
-        let mut models = model_particles::Pool::default();
         for model in templates {
-            let RenderInstances::Particles(offsets) = model.instances else {
-                anyhow::bail!("effect preview requires particle models");
-            };
-            let mut parts = Vec::new();
-            for spec in model.parts {
+            if let RenderInstances::Particles(offsets) = &model.instances {
+                (model.parts.len() == offsets.len())
+                    .require("particle layer bone mappings differ")?;
+            }
+            draws.models.load(model, |spec| {
                 let path = format!("{}/{}", self.revision, spec.scene.mesh);
                 self.meshes
                     .root
@@ -103,11 +99,10 @@ impl Source {
                     .scene
                     .textures
                     .iter()
-                    .map(|p| image(p))
+                    .map(|p| image(p).map(Some))
                     .collect::<Result<_>>()?;
-                parts.push(Part::unbound(spec.into(), gltf, textures));
-            }
-            models.load(model.resource, parts, offsets, model.suppressed_nodes)?;
+                Ok(Some(PartSource::new(spec, gltf, textures)))
+            })?;
         }
         let state = Actor::new(
             Side::Party,
@@ -116,24 +111,13 @@ impl Source {
         );
         let actor = ActorId::from_index(0)?;
         let frame = BattleFrame {
-            actors: vec![ActorFrame {
-                effect_center: state.effect_origin(),
-                state,
-                activity: Activity::Idle,
-                paralysis_recoil: false,
-                normal_landing_attack: false,
-                cast_releasing: false,
-                cast_target: None,
-                stun_remaining: 0,
-                stun_struggling: false,
-            }],
+            actors: vec![resonance_game::battle::event_models::idle_actor(state)],
             ..default()
         };
         Ok(Stage {
             playing: initial.clone(),
             initial,
             draws,
-            models,
             toon,
             frame,
             tick: 0,
@@ -155,11 +139,10 @@ impl Source {
 impl Stage {
     fn despawn(self, commands: &mut Commands) {
         self.draws.despawn(commands);
-        self.models.despawn(commands);
     }
 
     fn front_view(&self) -> Vec3 {
-        if self.models.stats().templates > 0 {
+        if self.draws.models.stats().templates > 0 {
             Vec3::new(0., 130., 3600.)
         } else {
             Vec3::new(0., 40., 900.)
@@ -215,8 +198,7 @@ pub fn preview_effect(root: PathBuf, mods: Vec<PathBuf>, key: String) -> Result<
         AssetSourceBuilder::new(move || Box::new(meshes.clone())),
     );
     crate::display::preview_window(&mut app);
-    app.add_plugins(crate::battle::configure_publication)
-        .init_resource::<GeometryMesh>();
+    app.add_plugins(crate::battle::configure_publication);
     let server = app.world().resource::<AssetServer>().clone();
     let stage = source.load(
         &mut app.world_mut().resource_mut::<Assets<Image>>(),
@@ -246,8 +228,7 @@ pub fn preview_effect(root: PathBuf, mods: Vec<PathBuf>, key: String) -> Result<
     )
     .add_systems(Update, move_camera)
     .add_systems(PostUpdate, play.in_set(crate::battle::PublishBattle));
-    ensure!(app.run() == AppExit::Success, "effect preview stopped");
-    Ok(())
+    (app.run() == AppExit::Success).require("effect preview stopped")
 }
 
 fn move_camera(
@@ -292,6 +273,7 @@ fn play(
     mut commands: Commands,
     server: Res<AssetServer>,
     mut assets: AssetsForView,
+    mut batches: Query<&mut super::Batch>,
     mut sampled: ResMut<SampledImages>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -341,49 +323,26 @@ fn play(
         }
     }
     let mut publish = |stage: &mut Stage, tick, commands: &mut Commands| -> Result<bool> {
-        if stage.tick == 0 {
-            if !stage.models.prepare(
-                &mut default(),
-                &server,
-                &mut assets,
-                &mut sampled,
-                &stage.toon,
-                &stage.draws.model_styles(),
-                &Diagnostics::new(true),
-            )? {
-                return Ok(false);
-            }
-            stage.draws.prepare(
-                commands,
-                &assets.geometry_mesh.0,
-                (&mut assets.surfaces, &mut assets.images),
-                &mut sampled,
-                None,
-                &mut default(),
-            )?;
+        if stage.tick == 0
+            && !stage
+                .draws
+                .prepare(&server, &mut assets, &mut sampled, &stage.toon, None)?
+        {
+            return Ok(false);
         }
         stage.seek(tick)?;
         let particles = stage.playing.frames();
-        let order = ActorOrder {
-            actors: vec![0],
-            independent: vec![],
-        };
-        stage.draws.apply_models(
-            &mut stage.models,
-            &particles,
-            &order,
-            [300., 800., -200.],
-            commands,
-            &mut assets.surfaces,
-        )?;
+        let order = ActorOrder::preview(vec![0]);
         stage.draws.apply(
-            (&stage.frame, &[]),
+            effects::View::Battle(&stage.frame, Mat3::from_quat(camera.rotation), None),
             &default(),
             &particles,
             &[],
-            Mat3::from_quat(camera.rotation),
-            commands,
+            [300., 800., -200.],
             &order,
+            commands,
+            &mut batches,
+            &mut assets.surfaces,
         )?;
         Ok(true)
     };

@@ -16,8 +16,15 @@ impl Random {
         self.0
     }
 
+    /// Skip a known number of draws. Each output width consumes one step.
+    pub fn advance(&mut self, draws: u64) {
+        self.0 = self
+            .0
+            .wrapping_add(draws.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    }
+
     pub fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        self.advance(1);
         let mut value = self.0;
         value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -41,6 +48,7 @@ mod tests {
     fn saved_stream_resumes_independently_of_other_streams() {
         let mut gameplay = Random::default();
         let mut cosmetic = Random::new(u64::MAX);
+        let mut skipped = cosmetic;
         gameplay.next_u32();
         let saved = serde_json::to_vec(&gameplay).unwrap();
         let mut restored: Random = serde_json::from_slice(&saved).unwrap();
@@ -51,7 +59,11 @@ mod tests {
             assert_eq!(restored.next_u32(), draw);
             draws.push(draw);
         }
-        assert!(draws.windows(2).any(|pair| pair[0] != pair[1]));
-        assert_eq!(gameplay, restored);
+        skipped.advance(16);
+        crate::observe!(
+            draws.windows(2).any(|pair| pair[0] != pair[1]),
+            gameplay => restored,
+            skipped => cosmetic,
+        );
     }
 }

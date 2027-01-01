@@ -1,5 +1,6 @@
 //! Startup recording uses the same scenario runner as field and battle validation.
 use super::*;
+use resonance_content::Required;
 
 pub(super) fn capture(mut app: App, at: CaptureAt, path: &std::path::Path) -> Result<()> {
     use saves::{CheckpointReplay, ScenarioEvent as Event, ScenarioStep as Step};
@@ -7,10 +8,8 @@ pub(super) fn capture(mut app: App, at: CaptureAt, path: &std::path::Path) -> Re
         CaptureAt::LoadedScene => (Event::LoadedSceneReady, 600),
         CaptureAt::TitleTick(tick) => (Event::TitleTick { tick }, tick.saturating_add(1)),
         CaptureAt::BootTick(tick) => {
-            anyhow::ensure!(
-                tick < app.world().resource::<boot::Playback>().duration(),
-                "logo tick exceeds startup duration"
-            );
+            (tick < app.world().resource::<boot::Playback>().duration())
+                .require("logo tick exceeds startup duration")?;
             (Event::Boot { tick }, tick + 1)
         }
         CaptureAt::MovieFrame(frame) => {
@@ -31,21 +30,18 @@ pub(super) fn capture(mut app: App, at: CaptureAt, path: &std::path::Path) -> Re
             (Event::Movie { resource: 0, frame }, updates)
         }
     };
-    saves::capture_image(
-        app,
-        path,
-        &CheckpointReplay::new(vec![Step::wait(event, updates), Step::capture("capture")]),
-    )
+    CheckpointReplay::new(vec![Step::wait(event, updates), Step::capture("capture")])
+        .prepare(false)?
+        .run(app, saves::Destination::Image(path))
 }
 
 pub(super) fn record(mut app: App, output: PathBuf) -> Result<()> {
     use saves::{CheckpointReplay, ScenarioEvent as Event, ScenarioStep as Step};
     let ticks = app.world().resource::<RunOptions>().record_title_ticks;
-    anyhow::ensure!(
-        (1..=7200).contains(&ticks),
-        "record-title-ticks must be 1..7200"
-    );
-    anyhow::ensure!(!output.exists(), "recording directory already exists");
+    (1..=7200)
+        .contains(&ticks)
+        .require("record-title-ticks must be 1..7200")?;
+    (!output.exists()).require("recording directory already exists")?;
     let mut steps = Vec::new();
     if app.world().resource::<boot::Playback>().active() {
         let duration = app.world().resource::<boot::Playback>().duration();
@@ -87,13 +83,13 @@ pub(super) fn record(mut app: App, output: PathBuf) -> Result<()> {
         steps.push(Step::capture(format!("title-{tick}")));
         title_wait = 600;
     }
-    saves::record_app(&mut app, &output, &CheckpointReplay::new(steps), false)
+    CheckpointReplay::new(steps)
+        .prepare(false)?
+        .run(app, saves::Destination::Recording(&output))
 }
 
 pub(super) fn check_exit(app: &App) -> Result<()> {
-    anyhow::ensure!(
-        app.should_exit().is_none(),
-        "recording application exited before completion"
-    );
-    Ok(())
+    app.should_exit()
+        .is_none()
+        .require("recording application exited before completion")
 }

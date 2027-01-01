@@ -1,26 +1,19 @@
 //! Enumerate live field interactions from independent exploration checkpoints.
 //! Run discovered choice branches through scripts, dialogue and the real silent mixer.
 use super::{field_audio::validation::Playback, new_game};
-use anyhow::{Context as ContextExt, Result, ensure};
-use resonance_content::{
-    effect::FieldEffects, field::FieldAssets, font::DialogueArt, prepared::Files,
-};
+use crate::prelude::*;
+use anyhow::{Context as ContextExt, Result};
+use resonance_content::font::{BitmapFont, DialogueArt};
 use resonance_events::input::{Button, Buttons};
-use resonance_events::{PersistentState, party::Party};
 use resonance_game::{
     clock::{UPDATE_RATE_DENOMINATOR, UPDATE_RATE_NUMERATOR},
     field::{FieldCheckpoint, FieldEntry, FieldInput, FieldSession},
 };
-use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    fs,
-    path::Path,
-};
-use symphonia_constants::{GlobalId, PartyCharacterId, StoryStage};
-use symphonia_script::scenario::known_global_address;
+use std::{collections::VecDeque, fs};
+use symphonia_constants::{PartyCharacterId, StoryStage};
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
-enum Target {
+pub(crate) enum Target {
     Entry,
     Actor(i32),
     Trigger { key: u32, confirmed: bool },
@@ -36,8 +29,8 @@ pub fn check_field_events(
     story: i32,
     output: &Path,
 ) -> Result<()> {
-    let package = new_game::FieldPackage::prepare(root, key, &mut Default::default(), || false)?;
-    let files = package.files.clone();
+    let package = new_game::FieldPackage::prepare(root, key, &mut Default::default())?;
+    let files = &package.menu().files;
     let definition = files.resource(key)?;
     let library = files
         .library()
@@ -55,11 +48,11 @@ pub fn check_field_events(
         .iter()
         .map(|&id| library.native_key::<resonance_content::characters::Entry>(id.into()))
         .collect::<Result<Vec<_>>>()?;
-    let effects: FieldEffects = files
-        .json::<resonance_content::field::settings::Settings>(&package.assets.effects)?
-        .effects;
-    effects.validate()?;
-    let data = &package.data;
+    files
+        .document::<resonance_content::field::settings::Settings>(&package.assets.effects)?
+        .effects
+        .validate()?;
+    let data = &package.menu().session;
     let (_, font) = DialogueArt::select(library, |path| files.read(path))?;
     // Registry probes need a valid floor point even for rooms whose authored
     // entrances have not yet been captured by a navigation replay.
@@ -78,34 +71,22 @@ pub fn check_field_events(
     let position = std::array::from_fn(|axis| floor.iter().map(|p| p[axis]).sum::<f32>() / 3.);
     let new = |checkpoint: Option<&FieldCheckpoint>| -> Result<(FieldSession, Playback)> {
         let mut field = if let Some(checkpoint) = checkpoint {
-            package
-                .restore(checkpoint, package.files.catalogue()?.clone())?
-                .0
+            package.restore(checkpoint, files.catalogue()?.clone())?.0
         } else {
-            let mut party = Party::new(data, Default::default())?;
-            party.formation = formation.clone();
+            let mut persistent = new_game::story_progress(data, story)?;
+            let party = persistent.party.as_mut().unwrap();
+            party.formation.clone_from(&formation);
             party.restore_field_leader();
-            let mut persistent = PersistentState {
-                party: Some(party),
-                ..Default::default()
-            };
-            persistent.memory.write(
-                known_global_address(GlobalId::Story),
-                symphonia_script::Width::S32,
-                story,
-            )?;
-            let mut field = package.enter(FieldEntry {
+            package.visit(FieldEntry {
                 persistent,
                 position,
-                available_fields: package.files.catalogue()?.clone(),
+                available_fields: files.catalogue()?.clone(),
                 ..Default::default()
-            })?;
-            package.queue_entry(&mut field, resonance_game::field::EntryKind::Arrival);
-            field
+            })?
         };
-        let mut audio = Playback::new((*package.audio).clone(), &mut field);
+        let mut audio = Playback::new(package.audio.clone(), &mut field);
         for _ in 0..1000 {
-            check_effects(&field, &package.assets, &effects, &files)?;
+            check_effects(&field, &package)?;
             audio.step(&mut field)?;
             if field.player_has_control() || !field.dialogue.is_empty() || field.menu_is_open() {
                 return Ok((field, audio));
@@ -124,227 +105,32 @@ pub fn check_field_events(
             if !tried.insert(path.clone()) {
                 continue;
             }
-            ensure!(
-                tried.len() <= 128,
-                "event choice search exceeds 128 branches"
-            );
+            (tried.len() <= 128).require("event choice search exceeds 128 branches")?;
             let (mut field, mut audio) = new(if matches!(target, Target::Entry) {
                 None
             } else {
                 checkpoint.as_ref()
             })?;
-            let origin = match target {
-                Target::Entry => serde_json::json!({"initialization":true}),
-                Target::Actor(id) => {
-                    let actor = &field.events.world.actors[&id];
-                    serde_json::json!({"position":actor.position,"resource":actor.resource,"visible":actor.visible,"model_hidden":actor.appearance.model_hidden})
-                }
-                Target::Trigger { key, .. } => {
-                    serde_json::json!({"shape":format!("{:?}",field.events.world.triggers.iter().find(|t|t.key==key).unwrap().shape)})
-                }
-            };
-            let mut pages = BTreeMap::new();
-            let mut choices = BTreeSet::new();
-            let mut menus = BTreeSet::new();
-            let mut shops = BTreeSet::new();
-            let mut chosen = Vec::new();
-            let mut ticks = 0;
-            let mut last_progress = None;
-            let mut progress_tick = 0;
-            let result = (|| -> Result<()> {
-                ensure!(
-                    match target {
-                        Target::Entry => true,
-                        Target::Actor(id) => field.events.interact(id)?,
-                        Target::Trigger { key, confirmed } =>
-                            field.events.trigger(key, confirmed)?,
-                    },
-                    "registered field target did not start"
-                );
-                if matches!(target, Target::Entry) && field.checkpoint().is_ok() {
-                    return audio.finish();
-                }
-                while ticks < EVENT_LIMIT {
-                    for dialogue in field.dialogue.values().filter(|p| !p.closed) {
-                        let text: String = dialogue
-                            .current()
-                            .glyphs
-                            .iter()
-                            .map(|g| g.character)
-                            .collect();
-                        ensure!(
-                            text.chars().all(|c| matches!(c, '\n' | '\r' | '\u{c}')
-                                || font.glyphs.contains_key(&c)),
-                            "uncooked glyph in {text:?}"
-                        );
-                        pages.insert((dialogue.operation.id(), dialogue.page), text);
-                    }
-                    for choice in field
-                        .events
-                        .world
-                        .choices
-                        .values_mut()
-                        .filter(|c| c.operation.is_pending())
-                    {
-                        if choices.insert(choice.operation.id()) {
-                            let Some(lines) = choice.selection.lines_mut() else {
-                                continue;
-                            };
-                            let depth = chosen.len();
-                            ensure!(depth < 32, "event choice path exceeds 32 decisions");
-                            let selected = path.get(depth).copied().unwrap_or(lines.first_line);
-                            ensure!(
-                                (lines.first_line..=lines.last_line).contains(&selected),
-                                "choice branch changed unexpectedly"
-                            );
-                            if depth >= path.len() {
-                                for alternative in lines.first_line..=lines.last_line {
-                                    if alternative != selected {
-                                        let mut next = chosen.clone();
-                                        next.push(alternative);
-                                        pending.push_back(next);
-                                    }
-                                }
-                            }
-                            chosen.push(selected);
-                            lines.selected_line = selected;
-                        }
-                    }
-                    if let Some(menu) = &field.menu {
-                        menus.insert(format!("{:?}", menu.page()));
-                    }
-                    if let Some(shop) = &field.shop {
-                        shops.insert(shop.id.clone());
-                    }
-                    let in_menu = field.menu_is_open();
-                    let dialogue_ready = field.dialogue.values().any(|page| {
-                        !page.closed
-                            && !page.persistent
-                            && page.fully_revealed()
-                            && page.voice_finished()
-                    });
-                    let choosing = field
-                        .events
-                        .world
-                        .choices
-                        .values()
-                        .any(|choice| choice.operation.is_pending());
-                    field.step(FieldInput {
-                        pressed_buttons: Buttons::default()
-                            .with(
-                                Button::Accept,
-                                !in_menu && (dialogue_ready || choosing) && ticks % 30 == 10,
-                            )
-                            .with(Button::Cancel, in_menu && ticks % 30 == 10),
-                        ..Default::default()
-                    })?;
-                    ticks += 1;
-                    check_effects(&field, &package.assets, &effects, &files)?;
-                    audio.step(&mut field)?;
-                    // Looping music and idle animations do not count as event
-                    // progress. Spoken PCM, text reveal and scripted motion do.
-                    let world = &field.events.world;
-                    let progress = (
-                        chosen.len(),
-                        field.story_progress()?,
-                        world.input_enabled,
-                        field
-                            .dialogue
-                            .values()
-                            .filter(|page| !page.closed)
-                            .map(|page| {
-                                (
-                                    page.operation.id(),
-                                    page.page,
-                                    page.visible,
-                                    page.voice_finished(),
-                                )
-                            })
-                            .collect::<Vec<_>>(),
-                        audio.voice_position(),
-                        world
-                            .field_camera
-                            .as_ref()
-                            .and_then(|camera| camera.motion.as_ref())
-                            .map(|motion| {
-                                (motion.position.value, motion.angles.value, motion.fov.value)
-                            }),
-                        world
-                            .actors
-                            .iter()
-                            .filter(|(_, actor)| !world.input_enabled && actor.motion.is_some())
-                            .map(|(&id, actor)| (id, actor.position, actor.heading))
-                            .collect::<Vec<_>>(),
-                    );
-                    if last_progress.as_ref() != Some(&progress) {
-                        last_progress = Some(progress);
-                        progress_tick = ticks;
-                    }
-                    ensure!(
-                        ticks - progress_tick < STALL_LIMIT,
-                        "event made no presentation progress for thirty seconds: {:?}",
-                        field.events.pending_operations()
-                    );
-                    if let Some(camera) = &field.events.world.field_camera {
-                        ensure!(
-                            camera
-                                .position
-                                .iter()
-                                .chain(&camera.target)
-                                .all(|v| v.is_finite())
-                                && (1. ..179.).contains(&camera.fov_degrees())
-                                && camera.position != camera.target,
-                            "invalid field camera at tick {}",
-                            field.events.tick()
-                        );
-                    }
-                    if (field.player_has_control()
-                        && (!matches!(target, Target::Entry) || field.checkpoint().is_ok()))
-                        || field.events.world.field_transition.is_some()
-                    {
-                        audio.finish()?;
-                        return Ok(());
-                    }
-                }
-                anyhow::bail!(
-                    "event exceeded ten minutes: {:?}",
-                    field.events.pending_operations()
-                )
-            })();
+            let origin = target.origin(&field.events.world);
+            let mut branch = Branch::default();
+            let result = branch.run(target, &mut field, &mut audio, &package, font, &path);
             if matches!(target, Target::Entry)
                 && path.is_empty()
                 && result.is_ok()
                 && field.player_has_control()
             {
                 checkpoint = Some(field.checkpoint()?);
-                targets.extend(
-                    field
-                        .events
-                        .world
-                        .actors
-                        .keys()
-                        .filter(|&&id| field.events.has_interaction(id))
-                        .map(|&id| Target::Actor(id)),
-                );
-                targets.extend(
-                    field
-                        .events
-                        .world
-                        .triggers
-                        .iter()
-                        .map(|trigger| Target::Trigger {
-                            key: trigger.key,
-                            confirmed: trigger.transition.is_some(),
-                        }),
-                );
+                targets.extend(Target::available(&field));
             }
-            reports.push(serde_json::json!({"target":target,"origin":origin,"choices":chosen,"ticks":ticks,"error":result.err().map(|e|format!("{e:#}")),
+            pending.append(&mut branch.alternatives);
+            let world = &field.events.world;
+            reports.push(serde_json::json!({"target":target,"origin":origin,"choices":branch.chosen,"ticks":branch.ticks,"error":result.err().map(|e|format!("{e:#}")),
                 "audio":audio.report(),
-                "menus":menus,"shops":shops,
-                "story":field.story_progress()?,"event_flags":field.events.world.event_flags,
-                "transition":field.events.world.field_transition.as_ref().map(|t|serde_json::json!({"map":t.map,"position":t.position,"heading":t.heading})),
-                "pages":pages.values().collect::<Vec<_>>(),"items":field.events.world.party.as_ref().map(|p|&p.items),
-                "titles":field.events.world.party.as_ref().map(|p|p.members.iter().map(|m|&m.titles).collect::<Vec<_>>())}));
+                "menus":branch.menus,"shops":branch.shops,
+                "story":field.story_progress()?,"event_flags":world.event_flags,
+                "transition":world.field_transition.as_ref().map(|t|serde_json::json!({"map":t.map,"position":t.position,"heading":t.heading})),
+                "pages":branch.pages.values().collect::<Vec<_>>(),"items":world.party.as_ref().map(|p|&p.items),
+                "titles":world.party.as_ref().map(|p|p.members.iter().map(|m|&m.titles).collect::<Vec<_>>())}));
         }
     }
     let failures = reports.iter().filter(|r| !r["error"].is_null()).count();
@@ -358,40 +144,239 @@ pub fn check_field_events(
         "scope":"All entry choices, then active actors/triggers from the default completed entry and their discovered choices. Real field initialization, native services, dialogue glyphs, emitted effect recipes/textures and PCM synthesis against the captured named content. Registry invocation; does not establish natural navigation, destination entry or image/audio equivalence."}),
         )?,
     )?;
-    ensure!(
-        failures == 0,
-        "{failures} field event branches failed; see report"
-    );
-    Ok(())
+    (failures == 0).require_with(|| format!("{failures} field event branches failed; see report"))
 }
 
-fn check_effects(
-    field: &FieldSession,
-    assets: &FieldAssets,
-    effects: &FieldEffects,
-    files: &Files,
-) -> Result<()> {
+impl Target {
+    fn available(field: &FieldSession) -> impl Iterator<Item = Self> + '_ {
+        let events = &field.events;
+        let world = &events.world;
+        let actors = world
+            .actors
+            .keys()
+            .filter(|&&id| events.has_interaction(id))
+            .copied()
+            .map(Self::Actor);
+        actors.chain(world.triggers.iter().map(|t| Self::Trigger {
+            key: t.key,
+            confirmed: t.transition.is_some(),
+        }))
+    }
+
+    fn origin(self, world: &resonance_events::GameWorld) -> serde_json::Value {
+        match self {
+            Target::Entry => serde_json::json!({"initialization":true}),
+            Target::Actor(id) => {
+                let actor = &world.actors[&id];
+                serde_json::json!({"position":actor.position,"resource":actor.resource,"visible":actor.visible,"model_hidden":actor.appearance.model_hidden})
+            }
+            Target::Trigger { key, .. } => {
+                serde_json::json!({"shape":format!("{:?}",world.triggers.iter().find(|t|t.key==key).unwrap().shape)})
+            }
+        }
+    }
+
+    pub(crate) fn start(self, field: &mut FieldSession) -> Result<()> {
+        let started = match self {
+            Self::Entry => true,
+            Self::Actor(id) => field.events.interact(id)?,
+            Self::Trigger { key, confirmed } => field.events.trigger(key, confirmed)?,
+        };
+        started.require("registered field target did not start")
+    }
+}
+
+/// Keep the same button cadence for exhaustive probes and recorded routes.
+/// Moving the choice cursor and confirming are separate input edges.
+pub(crate) fn prompt(field: &FieldSession, tick: u32, vertical: f32) -> FieldInput {
+    if tick % 30 != 10 {
+        return FieldInput::default();
+    }
+    let menu = field.menu_is_open();
+    let ready = field.dialogue.values().any(|page| page.finished_page())
+        || field
+            .events
+            .world
+            .choices
+            .values()
+            .any(|choice| choice.operation.is_pending());
+    FieldInput {
+        direction: [0., vertical],
+        pressed_buttons: Buttons::default()
+            .with(Button::Accept, !menu && vertical == 0. && ready)
+            .with(Button::Cancel, menu),
+        ..Default::default()
+    }
+}
+
+#[derive(Default)]
+struct Branch {
+    pages: BTreeMap<(u64, usize), String>,
+    choices: BTreeSet<u64>,
+    menus: BTreeSet<String>,
+    shops: BTreeSet<resonance_content::menu_data::world_map::ShopKey>,
+    chosen: Vec<u8>,
+    alternatives: VecDeque<Vec<u8>>,
+    ticks: u32,
+}
+
+impl Branch {
+    /// Follow the fixed prefix, then queue one path for each untried answer.
+    fn observe(&mut self, field: &mut FieldSession, font: &BitmapFont, path: &[u8]) -> Result<()> {
+        for page in field.dialogue.values().filter(|page| !page.closed) {
+            let key = (page.operation.id(), page.page);
+            let current = page.current();
+            // The dialogue player validates controller prompts against the input
+            // atlas. Only text glyphs need an entry in the bitmap font.
+            for glyph in &current.glyphs {
+                let c = glyph.character;
+                (glyph.input_glyph.is_some()
+                    || matches!(c, '\n' | '\r' | '\u{c}')
+                    || font.glyphs.contains_key(&c))
+                .require_with(|| format!("uncooked glyph {c:?} in {:?}", current.text()))?;
+            }
+            self.pages.insert(key, current.text());
+        }
+        for choice in field.events.world.choices.values_mut() {
+            if !choice.operation.is_pending() || !self.choices.insert(choice.operation.id()) {
+                continue;
+            }
+            let Some(lines) = choice.selection.lines_mut() else {
+                continue;
+            };
+            let depth = self.chosen.len();
+            (depth < 32).require("event choice path exceeds 32 decisions")?;
+            let options = lines.first_line..=lines.last_line;
+            let selected = path.get(depth).copied().unwrap_or(lines.first_line);
+            options
+                .contains(&selected)
+                .require("choice branch changed unexpectedly")?;
+            if depth >= path.len() {
+                for alternative in options.filter(|&answer| answer != selected) {
+                    let mut next = self.chosen.clone();
+                    next.push(alternative);
+                    self.alternatives.push_back(next);
+                }
+            }
+            self.chosen.push(selected);
+            lines.selected_line = selected;
+        }
+        if let Some(menu) = &field.menu {
+            self.menus.insert(format!("{:?}", menu.page()));
+        }
+        if let Some(shop) = field.shop() {
+            self.shops.insert(shop.id.clone());
+        }
+        Ok(())
+    }
+    fn run(
+        &mut self,
+        target: Target,
+        field: &mut FieldSession,
+        audio: &mut Playback,
+        package: &new_game::FieldPackage,
+        font: &BitmapFont,
+        path: &[u8],
+    ) -> Result<()> {
+        target.start(field)?;
+        let entry = matches!(target, Target::Entry);
+        if entry && field.checkpoint().is_ok() {
+            return audio.finish();
+        }
+        let mut last_progress = None;
+        let mut progress_tick = 0;
+        while self.ticks < EVENT_LIMIT {
+            self.observe(field, font, path)?;
+            field.step(prompt(field, self.ticks, 0.))?;
+            self.ticks += 1;
+            check_effects(field, package)?;
+            audio.step(field)?;
+            // Looping music and idle animations do not count as event
+            // progress. Spoken PCM, text reveal and scripted motion do.
+            let world = &field.events.world;
+            let progress = (
+                self.chosen.len(),
+                field.story_progress()?,
+                world.input_enabled,
+                field
+                    .dialogue
+                    .values()
+                    .filter(|page| !page.closed)
+                    .map(|page| {
+                        (
+                            page.operation.id(),
+                            page.page,
+                            page.visible,
+                            page.voice_finished(),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                audio.voice_position(),
+                world
+                    .field_camera
+                    .as_ref()
+                    .and_then(|camera| camera.motion.as_ref())
+                    .map(|motion| (motion.position.value, motion.angles.value, motion.fov.value)),
+                world
+                    .actors
+                    .iter()
+                    .filter(|(_, actor)| !world.input_enabled && actor.motion.is_some())
+                    .map(|(&id, actor)| (id, actor.position, actor.heading))
+                    .collect::<Vec<_>>(),
+            );
+            if last_progress.as_ref() != Some(&progress) {
+                last_progress = Some(progress);
+                progress_tick = self.ticks;
+            }
+            (self.ticks - progress_tick < STALL_LIMIT).require_with(|| {
+                format!(
+                    "event made no presentation progress for thirty seconds: {:?}",
+                    field.events.pending_operations()
+                )
+            })?;
+            if let Some(camera) = &world.field_camera {
+                (camera
+                    .position
+                    .iter()
+                    .chain(&camera.target)
+                    .all(|v| v.is_finite())
+                    && (1. ..179.).contains(&camera.fov_degrees())
+                    && camera.position != camera.target)
+                    .require_with(|| {
+                        format!("invalid field camera at tick {}", field.events.tick())
+                    })?;
+            }
+            if (field.player_has_control() && (!entry || field.checkpoint().is_ok()))
+                || world.field_transition.is_some()
+            {
+                return audio.finish();
+            }
+        }
+        anyhow::bail!(
+            "event exceeded ten minutes: {:?}",
+            field.events.pending_operations()
+        )
+    }
+}
+fn check_effects(field: &FieldSession, package: &new_game::FieldPackage) -> Result<()> {
+    let effects = &package.effects;
+    let files = &package.menu().files;
     let world = &field.events.world;
     if !world.emotes.is_empty() {
         files.read(&effects.emote_texture)?;
     }
-    for billboard in world.billboards.values() {
+    for billboard in world.effects.billboards.values() {
         if let Some(index) = billboard.palette {
-            ensure!(
-                effects.palette.get(usize::from(index)).is_some(),
-                "uncooked effect palette {index}"
-            );
+            effects
+                .palette
+                .get(usize::from(index))
+                .is_some()
+                .require_with(|| format!("uncooked effect palette {index}"))?;
         }
         let texture = effects
             .sprites
             .get(&billboard.recipe)
             .map(|r| &r.texture)
-            .or_else(|| {
-                assets
-                    .particles
-                    .get(&i32::from(billboard.recipe))
-                    .map(|r| &r.texture)
-            })
             .with_context(|| {
                 format!(
                     "uncooked emitted billboard {} at tick {}",

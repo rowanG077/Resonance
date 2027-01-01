@@ -7,62 +7,144 @@ use super::{
     field_view::{ActorPart, State},
     materials::TitleSurface,
 };
-use crate::native::MeshMaterial3d;
-use anyhow::Result;
-use bevy::{
-    asset::RenderAssetUsages,
-    camera::visibility::NoFrustumCulling,
-    image::{ImageAddressMode, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor},
-    mesh::{Indices, PrimitiveTopology},
-    prelude::*,
+use crate::model_asset::Loader;
+use crate::{
+    native::{GeometryStream, StreamMaterial},
+    weapon_geometry::Vertices,
 };
+use anyhow::Result;
+use bevy::prelude::*;
 use resonance_content::{
     effect::{EmotePlacement, FieldEffects, RefractionRecipe, VerticalAnchor},
     field::{AmbientEmission, FieldAssets, HeatHaze},
 };
-use resonance_events::effect::{Blend, RotationOrder, SpriteOrientation};
-use std::collections::BTreeMap;
+use resonance_events::{
+    GameWorld,
+    effect::{BillboardEffect, Blend, RotationOrder, SpriteOrientation},
+};
+use std::{collections::BTreeMap, sync::Arc};
 
 const EMOTES: usize = 0;
 const STATUS: usize = 1;
 
 // Blend mode, then whether field fog is enabled.
 type SpriteMaterials = [[usize; 2]; 3];
-type Bindings = BTreeMap<(String, Blend, bool), usize>;
-
-struct Sprites<'a> {
-    server: &'a AssetServer,
-    surfaces: &'a mut Assets<TitleSurface>,
-    textures: &'a mut Vec<Handle<Image>>,
-    materials: &'a mut Vec<Handle<TitleSurface>>,
-    bindings: &'a mut Bindings,
+#[derive(Clone)]
+struct Sprite {
+    image: usize,
+    layers: [[Option<usize>; 2]; 3],
 }
 
-impl Sprites<'_> {
-    fn register(&mut self, path: &str, blend: Blend, field_fog: bool) -> usize {
-        let key = (path.to_owned(), blend, field_fog);
-        *self.bindings.entry(key).or_insert_with(|| {
-            let index = self.materials.len();
-            let color = load_image(self.server, path, false);
-            self.textures.push(color.clone());
-            self.materials.push(self.surfaces.add(TitleSurface {
-                color: Some(color.clone()),
-                sampling: Some(color),
-                field_fog,
-                blend: Some(blend),
-                clamp_color: true,
-                depth_test: true,
-                depth_write: false,
-                cull: resonance_content::CullFace::None,
-                ..default()
-            }));
-            index
-        })
+/// Scene defaults stay shared. Language changes and field overrides fork only
+/// the binding table, leaving the underlying textures and materials resident.
+#[derive(Clone)]
+pub(super) struct Sprites {
+    textures: Vec<Handle<Image>>,
+    materials: Vec<Handle<TitleSurface>>,
+    bindings: BTreeMap<String, Sprite>,
+}
+impl Sprites {
+    fn new(spec: &FieldEffects, loader: &Loader, surfaces: &mut Assets<TitleSurface>) -> Self {
+        let textures = vec![
+            loader.linear(&spec.emote_texture),
+            // AssetServer shares the first sampler by path. Match the UI atlas.
+            loader.sampled(
+                &spec.status_texture,
+                crate::field_ui::ui_sampler([true; 2], true),
+            ),
+        ];
+        let materials = textures
+            .iter()
+            .map(|color| {
+                surfaces.add(TitleSurface {
+                    color: Some(color.clone()),
+                    // World symbols share the UI atlas, with linear sampling.
+                    sampling: Some(textures[EMOTES].clone()),
+                    blend: Some(Blend::Alpha),
+                    depth_test: false,
+                    depth_write: false,
+                    cull: resonance_content::CullFace::None,
+                    ..default()
+                })
+            })
+            .collect();
+        Self {
+            textures,
+            materials,
+            bindings: default(),
+        }
     }
 
-    fn variants(&mut self, path: &str) -> SpriteMaterials {
-        Blend::ALL.map(|mode| std::array::from_fn(|fog| self.register(path, mode, fog != 0)))
+    fn register(
+        bank: &mut Arc<Self>,
+        loader: &Loader,
+        surfaces: &mut Assets<TitleSurface>,
+        path: &str,
+        blend: Blend,
+        field_fog: bool,
+    ) -> usize {
+        let (mode, fog) = (blend as usize, usize::from(field_fog));
+        if let Some(index) = bank
+            .bindings
+            .get(path)
+            .and_then(|sprite| sprite.layers[mode][fog])
+        {
+            return index;
+        }
+        let bank = Arc::make_mut(bank);
+        let sprite = bank.bindings.entry(path.to_owned()).or_insert_with(|| {
+            bank.textures.push(loader.linear(path));
+            Sprite {
+                image: bank.textures.len() - 1,
+                layers: default(),
+            }
+        });
+        let index = bank.materials.len();
+        sprite.layers[mode][fog] = Some(index);
+        let color = bank.textures[sprite.image].clone();
+        bank.materials.push(surfaces.add(TitleSurface {
+            field_fog,
+            blend: Some(blend),
+            clamp_color: true,
+            depth_write: false,
+            cull: resonance_content::CullFace::None,
+            ..TitleSurface::textured(Some(color))
+        }));
+        index
     }
+
+    fn variants(
+        bank: &mut Arc<Self>,
+        loader: &Loader,
+        surfaces: &mut Assets<TitleSurface>,
+        path: &str,
+    ) -> SpriteMaterials {
+        Blend::ALL.map(|mode| {
+            std::array::from_fn(|fog| Self::register(bank, loader, surfaces, path, mode, fog != 0))
+        })
+    }
+}
+impl std::ops::Deref for Artwork {
+    type Target = Sprites;
+    fn deref(&self) -> &Sprites {
+        &self.sprites
+    }
+}
+
+fn sprite_blend(additive: bool) -> Blend {
+    if additive {
+        Blend::Additive
+    } else {
+        Blend::Alpha
+    }
+}
+
+fn resolve_blend(previous: &mut Blend, additive: bool, mode: Option<Blend>) -> Blend {
+    let mode = mode.unwrap_or_else(|| sprite_blend(additive));
+    if mode != Blend::Previous {
+        *previous = mode;
+    }
+    *previous
 }
 
 /// A billboard can point at the same image bank as a screen overlay. Select
@@ -76,18 +158,16 @@ pub(super) fn change_language(world: &mut World, changes: &[super::field_ui::Ove
     world.resource_scope(|world, mut art: Mut<Artwork>| {
         let art = &mut *art;
         let mut surfaces = world.resource_mut::<Assets<TitleSurface>>();
-        let mut sprites = Sprites {
-            server: &server,
-            surfaces: &mut surfaces,
-            textures: &mut art.textures,
-            materials: &mut art.materials,
-            bindings: &mut art.bindings,
-        };
         for change in changes {
             if let Some(path) = &change.path
                 && let Some(bank) = art.overlay_materials.get_mut(&change.resource)
             {
-                bank[change.index] = Some(sprites.variants(path));
+                bank[change.index] = Some(Sprites::variants(
+                    &mut art.sprites,
+                    &Loader::new(&server, default()),
+                    &mut surfaces,
+                    path,
+                ));
             }
         }
     });
@@ -95,20 +175,24 @@ pub(super) fn change_language(world: &mut World, changes: &[super::field_ui::Ove
 
 /// Fixed default bindings have one owner; live draws and overrides remain scene-owned.
 #[derive(Resource)]
-pub(crate) struct Shared(Artwork);
+pub(crate) struct Shared(pub(crate) Artwork);
 
 impl Shared {
     pub(crate) fn new(
         settings: &resonance_content::field::settings::Settings,
         server: &AssetServer,
-        meshes: &mut Assets<Mesh>,
         surfaces: &mut Assets<TitleSurface>,
         files: &resonance_content::prepared::Files,
     ) -> Result<Self> {
         let mut spec = settings.effects.clone();
         merge_particles(&mut spec, &settings.particles)?;
         Ok(Self(Artwork::build(
-            spec, None, server, meshes, surfaces, files, None,
+            Arc::new(spec),
+            None,
+            &Loader::new(server, default()),
+            surfaces,
+            files,
+            None,
         )?))
     }
 
@@ -120,11 +204,24 @@ impl Shared {
             .chain([&self.0.flashback_mask])
     }
 
-    pub(crate) fn bindings(
-        &self,
-    ) -> impl Iterator<Item = (Handle<Mesh>, Handle<TitleSurface>)> + '_ {
+    #[cfg(test)]
+    pub(crate) fn bindings(&self) -> impl Iterator<Item = AssetId<TitleSurface>> + '_ {
         self.0.prepared_bindings()
     }
+}
+
+/// Bind the complete palette once, including map-specific and named sprites.
+/// Gameplay, validation and the live renderer retain the same snapshot.
+pub(crate) fn prepare(
+    field: &FieldAssets,
+    files: &resonance_content::prepared::Files,
+) -> Result<Arc<FieldEffects>> {
+    let settings =
+        files.document_arc::<resonance_content::field::settings::Settings>(&field.effects)?;
+    let mut spec = settings.effects.clone();
+    merge_particles(&mut spec, &field.particles)?;
+    spec.include_particles(files)?;
+    Ok(Arc::new(spec))
 }
 
 fn merge_particles(
@@ -149,23 +246,13 @@ fn merge_particles(
 #[derive(Component)]
 pub(super) struct EffectDraw;
 
-struct Draw {
-    entity: Entity,
-    mesh: Handle<Mesh>,
-    order: DrawOrder,
-    visible: bool,
-}
-
 #[derive(Resource)]
 pub(super) struct Artwork {
     drawn: std::collections::BTreeSet<Request>,
     drawn_tick: Option<u32>,
-    spec: FieldEffects,
-    textures: Vec<Handle<Image>>,
-    materials: Vec<Handle<TitleSurface>>,
-    bindings: Bindings,
-    warm_mesh: Handle<Mesh>,
-    draws: Vec<Vec<Draw>>,
+    spec: Arc<FieldEffects>,
+    sprites: Arc<Sprites>,
+    stream: GeometryStream,
     sprite_materials: BTreeMap<u16, SpriteMaterials>,
     overlay_materials: BTreeMap<u32, Vec<Option<SpriteMaterials>>>,
     pub(super) flashback_mask: Handle<Image>,
@@ -178,7 +265,7 @@ impl Artwork {
         self.drawn_tick == Some(tick) && self.drawn.contains(request)
     }
     pub(super) fn diagnostic(&self, world: &resonance_events::GameWorld) -> serde_json::Value {
-        let mut effects = world.billboards.iter().collect::<Vec<_>>();
+        let mut effects = world.effects.billboards.iter().collect::<Vec<_>>();
         effects.sort_unstable_by_key(|(_, effect)| effect.draw_order);
         let mut previous_blend = Blend::Additive;
         let billboards = effects
@@ -188,15 +275,7 @@ impl Artwork {
                     return None;
                 }
                 let recipe = self.spec.sprites.get(&effect.recipe)?;
-                let mut blend = effect.blend.unwrap_or(if recipe.additive {
-                    Blend::Additive
-                } else {
-                    Blend::Alpha
-                });
-                if blend == Blend::Previous {
-                    blend = previous_blend;
-                }
-                previous_blend = blend;
+                let blend = resolve_blend(&mut previous_blend, recipe.additive, effect.blend);
                 self.drawn(&Request::Billboard(*id), world.tick).then(|| {
                     serde_json::json!({
                         "id": id, "recipe": effect.recipe,
@@ -243,28 +322,25 @@ impl Artwork {
         self.spec.mouth_cycle[age as usize % self.spec.mouth_cycle.len()]
     }
     pub fn load(
-        field: &FieldAssets,
-        server: &AssetServer,
-        meshes: &mut Assets<Mesh>,
+        package: &crate::new_game::FieldPackage,
+        loader: &Loader,
         surfaces: &mut Assets<TitleSurface>,
-        files: &resonance_content::prepared::Files,
         shared: Option<&Shared>,
     ) -> Result<Self> {
-        files.read(&field.effects)?;
-        let mut spec = files
-            .document::<resonance_content::field::settings::Settings>(&field.effects)?
-            .effects
-            .clone();
-        merge_particles(&mut spec, &field.particles)?;
-        spec.include_particles(files)?;
-        Self::build(spec, Some(field), server, meshes, surfaces, files, shared)
+        Self::build(
+            package.effects.clone(),
+            Some(&package.assets),
+            loader,
+            surfaces,
+            &package.menu().files,
+            shared,
+        )
     }
 
     fn build(
-        spec: FieldEffects,
+        spec: Arc<FieldEffects>,
         field: Option<&FieldAssets>,
-        server: &AssetServer,
-        meshes: &mut Assets<Mesh>,
+        loader: &Loader,
         surfaces: &mut Assets<TitleSurface>,
         files: &resonance_content::prepared::Files,
         shared: Option<&Shared>,
@@ -273,48 +349,15 @@ impl Artwork {
             base.spec.emote_texture == spec.emote_texture
                 && base.spec.status_texture == spec.status_texture
         });
-        let mut textures = base.map_or_else(
-            || {
-                vec![
-                    load_image(server, &spec.emote_texture, false),
-                    load_image(server, &spec.status_texture, true),
-                ]
-            },
-            |base| base.textures.clone(),
+        let mut sprites = base.map_or_else(
+            || Arc::new(Sprites::new(&spec, loader, surfaces)),
+            |b| b.sprites.clone(),
         );
-        let emotes = textures[EMOTES].clone();
-        let status = textures[STATUS].clone();
-        let mut materials: Vec<_> = base.map_or_else(
-            || {
-                [emotes.clone(), status]
-                    .map(|color| {
-                        surfaces.add(TitleSurface {
-                            color: Some(color),
-                            // World symbols share the UI atlas, with linear sampling.
-                            sampling: Some(emotes.clone()),
-                            blend: Some(Blend::Alpha),
-                            depth_test: false,
-                            depth_write: false,
-                            cull: resonance_content::CullFace::None,
-                            ..default()
-                        })
-                    })
-                    .into()
-            },
-            |base| base.materials.clone(),
-        );
-        let mut bindings = base.map_or_else(BTreeMap::new, |base| base.bindings.clone());
-        let mut sprites = Sprites {
-            server,
-            surfaces,
-            textures: &mut textures,
-            materials: &mut materials,
-            bindings: &mut bindings,
-        };
+        let mut variants = |path: &str| Sprites::variants(&mut sprites, loader, surfaces, path);
         let sprite_materials = spec
             .sprites
             .iter()
-            .map(|(&kind, recipe)| (kind, sprites.variants(&recipe.texture)))
+            .map(|(&kind, recipe)| (kind, variants(&recipe.texture)))
             .collect();
         let mut overlay_materials = BTreeMap::new();
         for (&resource, path) in field.into_iter().flat_map(|field| &field.overlays) {
@@ -325,25 +368,23 @@ impl Artwork {
                 overlay
                     .textures
                     .iter()
-                    .map(|t| t.as_ref().map(|t| sprites.variants(&t.images[0])))
+                    .map(|t| t.as_ref().map(|t| variants(&t.images[0])))
                     .collect(),
             );
         }
-        let mut ambient_bindings: Vec<_> = field
-            .into_iter()
-            .flat_map(|field| &field.environment.particles)
-            .map(|recipe| {
-                let blend = if recipe.sprite.additive {
-                    Blend::Additive
-                } else {
-                    Blend::Alpha
-                };
-                (
-                    recipe.clone(),
-                    sprites.register(&recipe.sprite.texture, blend, true),
-                )
-            })
-            .collect();
+        let mut ambient_bindings = Vec::new();
+        for recipe in field.into_iter().flat_map(|f| &f.environment.particles) {
+            let sprite = &recipe.sprite;
+            let material = Sprites::register(
+                &mut sprites,
+                loader,
+                surfaces,
+                &sprite.texture,
+                sprite_blend(sprite.additive),
+                true,
+            );
+            ambient_bindings.push((recipe.clone(), material));
+        }
         for (recipe, material) in &mut ambient_bindings {
             if let AmbientEmission::Snow {
                 fog_color,
@@ -351,6 +392,7 @@ impl Artwork {
                 ..
             } = recipe.emission
             {
+                let materials = &mut Arc::make_mut(&mut sprites).materials;
                 let mut surface = surfaces.get(&materials[*material]).unwrap().clone();
                 surface.field_fog = false;
                 surface.fog_color = Vec4::from_array(fog_color.map(|v| f32::from(v) / 255.));
@@ -365,41 +407,27 @@ impl Artwork {
             &spec.refraction.sprite.texture,
             &spec.air_refraction.texture,
         ]
-        .map(|path| load_image(server, path, false));
+        .map(|path| loader.linear(path));
         let heat_haze = field
             .and_then(|field| field.environment.heat_haze.as_ref())
             .map(|recipe| {
-                let image = load_image(server, &recipe.sprite.texture, false);
-                textures.push(image.clone());
+                let image = loader.linear(&recipe.sprite.texture);
+                Arc::make_mut(&mut sprites).textures.push(image.clone());
                 (recipe.clone(), image)
             });
-        let warm = Quad::new(
-            Vec3::ZERO,
-            Quat::IDENTITY,
-            [1.; 2],
-            [0., 0., 1., 1.],
-            [1.; 4],
-            VerticalAnchor::Center,
-        );
         let flashback_mask = if let Some(base) =
             base.filter(|base| base.spec.flashback_mask == spec.flashback_mask)
         {
             base.flashback_mask.clone()
         } else {
-            load_image(server, &spec.flashback_mask, false)
+            loader.linear(&spec.flashback_mask)
         };
         Ok(Self {
             drawn: Default::default(),
             drawn_tick: None,
             spec,
-            textures,
-            materials,
-            bindings,
-            warm_mesh: base.map_or_else(
-                || meshes.add(Quad::mesh(std::iter::once(&warm))),
-                |base| base.warm_mesh.clone(),
-            ),
-            draws: Vec::new(),
+            sprites,
+            stream: default(),
             sprite_materials,
             overlay_materials,
             flashback_mask,
@@ -410,35 +438,34 @@ impl Artwork {
     }
     pub fn despawn(&mut self, world: &mut World) {
         self.ambient.reset();
-        for draw in self.draws.drain(..).flatten() {
-            world.despawn(draw.entity);
+        if let Some(root) = self.stream.root.take() {
+            world.despawn(root);
         }
     }
-    pub(super) fn prepared_bindings(
+    pub(crate) fn warm(
         &self,
-    ) -> impl Iterator<Item = (Handle<Mesh>, Handle<TitleSurface>)> + '_ {
-        self.materials
-            .iter()
-            .map(|material| (self.warm_mesh.clone(), material.clone()))
+        report: &mut crate::gpu_prepare::Report,
+        surfaces: &Assets<TitleSurface>,
+        shadow: Option<(Handle<Mesh>, Handle<TitleSurface>)>,
+        samples: u32,
+    ) {
+        let surface = |material: &Handle<TitleSurface>| {
+            surfaces
+                .get(material)
+                .expect("prepared field effect material")
+        };
+        for material in &self.materials {
+            report.field(None, surface(material), samples);
+        }
+        if let Some((mesh, material)) = shadow {
+            report.field(mesh.id(), surface(&material), samples);
+        }
     }
-}
 
-fn load_image(server: &AssetServer, path: &str, nearest: bool) -> Handle<Image> {
-    server
-        .load_builder()
-        .with_settings(move |s: &mut ImageLoaderSettings| {
-            // AssetServer shares the first load's settings by path. Match the UI atlas.
-            s.sampler = if nearest {
-                ImageSampler::Descriptor(ImageSamplerDescriptor {
-                    address_mode_u: ImageAddressMode::Repeat,
-                    address_mode_v: ImageAddressMode::Repeat,
-                    ..ImageSamplerDescriptor::nearest()
-                })
-            } else {
-                ImageSampler::linear()
-            };
-        })
-        .load(path.to_owned())
+    #[cfg(test)]
+    pub(super) fn prepared_bindings(&self) -> impl Iterator<Item = AssetId<TitleSurface>> + '_ {
+        self.materials.iter().map(Handle::id)
+    }
 }
 
 pub(super) struct Quad {
@@ -449,37 +476,95 @@ pub(super) struct Quad {
     color: [f32; 4],
 }
 
+/// Merge ordered emitter buffers without assigning new identities when a
+/// particle dies. A missing endpoint fades in or out over one update.
+pub(super) fn merge_pairs<'a, T>(
+    from: &'a [T],
+    to: &'a [T],
+    compare: impl Fn(&T, &T) -> std::cmp::Ordering,
+) -> impl Iterator<Item = (Option<&'a T>, Option<&'a T>)> {
+    use std::cmp::Ordering::*;
+    let (mut a, mut b) = (from.iter().peekable(), to.iter().peekable());
+    std::iter::from_fn(move || match (a.peek(), b.peek()) {
+        (Some(x), Some(y)) => Some(match compare(x, y) {
+            Equal => (a.next(), b.next()),
+            Less => (a.next(), None),
+            Greater => (None, b.next()),
+        }),
+        (Some(_), None) => Some((a.next(), None)),
+        (None, Some(_)) => Some((None, b.next())),
+        _ => None,
+    })
+}
+
+/// A particle is identified by its birth and artwork, not just its recycled ID.
+/// Endpoints retain their own clocks and brightness for interpolation.
+type Billboard<'a> = (&'a BillboardEffect, u32, f32);
 pub(super) struct ParticlePair<'a> {
-    pub id: i32,
-    pub current: Option<&'a resonance_events::effect::BillboardEffect>,
-    pub next: Option<&'a resonance_events::effect::BillboardEffect>,
+    id: i32,
+    current: Option<Billboard<'a>>,
+    next: Option<Billboard<'a>>,
+    alpha: f32,
+}
+impl ParticlePair<'_> {
+    fn active(&self) -> Billboard<'_> {
+        self.current.or(self.next).unwrap()
+    }
+    pub(super) fn sample(
+        &self,
+        uv: [f32; 4],
+        shade: impl Fn(&BillboardEffect, u32, f32) -> (Quat, [f32; 4]),
+    ) -> Quad {
+        let endpoint = |(particle, tick, brightness): Billboard| {
+            let (rotation, color) = shade(particle, tick, brightness);
+            Quad::new(
+                Vec3::from_array(particle.position),
+                rotation,
+                particle.size,
+                uv,
+                color,
+                particle.anchor,
+            )
+        };
+        Quad::between(
+            self.current.map(endpoint),
+            self.next.map(endpoint),
+            self.alpha,
+        )
+    }
 }
 pub(super) fn particle_pairs<'a>(
-    current: &'a BTreeMap<i32, resonance_events::effect::BillboardEffect>,
-    next: Option<&'a BTreeMap<i32, resonance_events::effect::BillboardEffect>>,
+    live: &'a GameWorld,
+    future: Option<(&'a GameWorld, f32)>,
 ) -> impl Iterator<Item = ParticlePair<'a>> {
-    let matches = |a: &resonance_events::effect::BillboardEffect,
-                   b: &resonance_events::effect::BillboardEffect| {
-        (a.born, a.recipe, a.texture, a.uv) == (b.born, b.recipe, b.texture, b.uv)
-    };
-    current
-        .iter()
-        .map(move |(&id, p)| ParticlePair {
-            id,
-            current: Some(p),
-            next: next.and_then(|n| n.get(&id)).filter(|n| matches(p, n)),
+    let identity = |p: &BillboardEffect| (p.born, p.recipe, p.texture, p.uv);
+    let current = &live.effects.billboards;
+    let alpha = future.map_or(0., |(_, a)| a);
+    let brightness = live.brightness();
+    let next_brightness = future.map_or(1., |(w, _)| w.brightness());
+    let continuing = current.iter().map(move |(&id, p)| ParticlePair {
+        id,
+        current: Some((p, live.tick, brightness)),
+        next: future.and_then(|(w, _)| {
+            let next = w.effects.billboards.get(&id)?;
+            (identity(next) == identity(p)).then_some((next, w.tick, next_brightness))
+        }),
+        alpha,
+    });
+    let births = future.into_iter().flat_map(move |(world, alpha)| {
+        world.effects.billboards.iter().filter_map(move |(&id, p)| {
+            current
+                .get(&id)
+                .is_none_or(|c| identity(c) != identity(p))
+                .then_some(ParticlePair {
+                    id,
+                    current: None,
+                    next: Some((p, world.tick, next_brightness)),
+                    alpha,
+                })
         })
-        .chain(
-            next.into_iter()
-                .flat_map(|n| n.iter())
-                .filter_map(move |(&id, p)| {
-                    (!current.get(&id).is_some_and(|c| matches(c, p))).then_some(ParticlePair {
-                        id,
-                        current: None,
-                        next: Some(p),
-                    })
-                }),
-        )
+    });
+    continuing.chain(births)
 }
 impl Quad {
     /// Interpolate rotation separately from the quantized endpoint dimensions.
@@ -528,6 +613,17 @@ impl Quad {
             color,
         }
     }
+    #[cfg(test)]
+    fn white(center: Vec3, size: [f32; 2], anchor: VerticalAnchor) -> Self {
+        Self::new(
+            center,
+            Quat::IDENTITY,
+            size,
+            [0., 0., 1., 1.],
+            [1.; 4],
+            anchor,
+        )
+    }
     fn place_emote(&mut self, frames: &[EmotePlacement]) {
         if let Some(frame) = frames.iter().find(|frame| frame.uv == self.uv) {
             let [left, top, right, bottom] = frame.rect;
@@ -552,32 +648,50 @@ impl Quad {
         ]
         .map(|v| v.to_array())
     }
+    pub(super) fn write(&self, vertices: &mut Vertices) {
+        vertices.billboard(self.positions(), self.uv, self.color);
+    }
     fn visible(&self) -> bool {
         self.color[3] > 0.
             && self.extents.x.abs() * 2. > 1.
             && (self.extents.y + self.extents.z).abs() > 1.
     }
-    pub(super) fn mesh<'a>(quads: impl IntoIterator<Item = &'a Self>) -> Mesh {
-        let mut positions = Vec::new();
-        let mut uv = Vec::new();
-        let mut colors = Vec::new();
-        let mut indices = Vec::new();
-        for quad in quads {
-            let base = positions.len() as u32;
-            positions.extend(quad.positions());
-            let [left, top, right, bottom] = quad.uv;
-            uv.extend([[left, top], [right, top], [right, bottom], [left, bottom]]);
-            colors.extend([quad.color; 4]);
-            indices.extend([base, base + 2, base + 1, base, base + 3, base + 2]);
+}
+
+impl Vertices {
+    /// Retain the native index order while writing directly to the triangle list.
+    pub(super) fn billboard(
+        &mut self,
+        positions: [[f32; 3]; 4],
+        [left, top, right, bottom]: [f32; 4],
+        color: [f32; 4],
+    ) {
+        let uv = [[left, top], [right, top], [right, bottom], [left, bottom]];
+        for index in [0, 2, 1, 0, 3, 2] {
+            self.vertex(
+                Vec3::from_array(positions[index]),
+                Vec3::Z,
+                uv[index],
+                color,
+            );
         }
-        Mesh::new(
-            PrimitiveTopology::TriangleList,
-            RenderAssetUsages::default(),
-        )
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
-        .with_inserted_indices(Indices::U32(indices))
+    }
+
+    pub(super) fn fan(
+        &mut self,
+        center: Vec3,
+        color: [f32; 4],
+        edge_alpha: f32,
+        rim: impl Fn(u32) -> Vec3,
+    ) {
+        let mut edge = color;
+        edge[3] = edge_alpha;
+        let points: [_; 8] = std::array::from_fn(|i| rim(i as u32));
+        for i in 0..8 {
+            self.vertex(center, Vec3::Z, [0.; 2], color);
+            self.vertex(points[i], Vec3::Z, [0.; 2], edge);
+            self.vertex(points[(i + 1) % 8], Vec3::Z, [0.; 2], edge);
+        }
     }
 }
 
@@ -616,23 +730,21 @@ pub(super) fn render(
     state: State,
     mut art: ResMut<Artwork>,
     images: Res<Assets<Image>>,
-    mut meshes: ResMut<Assets<Mesh>>,
     actors: Query<(&ActorPart, Option<&Rig>)>,
-    names: Query<&Name>,
     helper: TransformHelper,
     mut applied: ResMut<Applied>,
 ) {
-    if state.live.as_ref().is_some_and(|s| !s.ready_for_field) {
+    if !state.ready_for_field {
         return;
     }
-    let world = &state.get().events.world;
+    let world = &state.events.world;
     art.drawn.clear();
     art.drawn_tick = Some(world.tick);
-    let Some(camera) = &world.field_camera else {
+    if world.field_camera.is_none() {
         return;
-    };
+    }
     if art.textures.iter().any(|h| !images.contains(h)) {
-        for &id in world.billboards.keys() {
+        for &id in world.effects.billboards.keys() {
             applied.loading(Request::Billboard(id));
         }
         for &id in world.emotes.keys() {
@@ -672,16 +784,13 @@ pub(super) fn render(
             (sprites, alpha)
         })
     });
-    let camera = prediction.as_ref().map_or_else(
-        || super::field_view::camera_transform(camera),
-        |p| p.camera_transform(camera),
-    );
+    let camera = crate::field_view::prediction::view(world, prediction.as_deref());
     let side = Vec3::new(camera.right().x, camera.right().y, 0.).normalize_or_zero();
     let forward = Vec3::Z.cross(side);
     let brightness = world.brightness();
     let future = prediction
-        .as_ref()
-        .and_then(|p| p.field().map(|f| (&f.events.world, p.alpha)));
+        .as_deref()
+        .and_then(crate::field_view::Prediction::future);
     let mut quads = Vec::new();
     art.ambient.render(
         world,
@@ -689,38 +798,18 @@ pub(super) fn render(
         camera.rotation,
         &mut quads,
     );
-    let mut particles: Vec<_> =
-        particle_pairs(&world.billboards, future.map(|(w, _)| &w.billboards)).collect();
-    particles.sort_unstable_by_key(|p| {
-        (
-            p.current.or(p.next).unwrap().draw_order,
-            p.current.is_none(),
-            p.id,
-        )
-    });
+    let mut particles: Vec<_> = particle_pairs(world, future).collect();
+    particles.sort_unstable_by_key(|p| (p.active().0.draw_order, p.current.is_none(), p.id));
     let mut previous_blend = Blend::Additive;
     for pair in particles {
-        let effect = pair.current.or(pair.next).unwrap();
-        let tick = if pair.current.is_some() {
-            world.tick
-        } else {
-            future.unwrap().0.tick
-        };
+        let (effect, tick, _) = pair.active();
         if tick < effect.born {
             continue;
         }
         let Some(recipe) = art.spec.sprites.get(&effect.recipe) else {
             continue;
         };
-        let mut mode = effect.blend.unwrap_or(if recipe.additive {
-            Blend::Additive
-        } else {
-            Blend::Alpha
-        });
-        if mode == Blend::Previous {
-            mode = previous_blend;
-        }
-        previous_blend = mode;
+        let mode = resolve_blend(&mut previous_blend, recipe.additive, effect.blend);
         let (materials, uv) = if let Some((resource, image)) = effect.texture {
             let Some(Some(materials)) = art
                 .overlay_materials
@@ -737,23 +826,13 @@ pub(super) fn render(
             )
         };
         let layer = materials[mode as usize][usize::from(effect.field_fog)];
-        let endpoint = |p: &resonance_events::effect::BillboardEffect, tick, brightness| {
-            let rgb = p.rgba.map(|v| f32::from(v) * 4. / 255. * brightness);
-            Quad::new(
-                Vec3::from_array(p.position),
-                effect_rotation(p.orientation, p.rotation, p.rotation_order, camera.rotation),
-                p.size,
-                effect.uv.unwrap_or(uv),
-                [rgb[0], rgb[1], rgb[2], p.alpha(tick).clamp(0., 255.) / 255.],
-                p.anchor,
-            )
-        };
-        let current = pair.current.map(|p| endpoint(p, world.tick, brightness));
-        let next = pair.next.map(|p| {
-            let (w, _) = future.unwrap();
-            endpoint(p, w.tick, w.brightness())
+        let quad = pair.sample(effect.uv.unwrap_or(uv), |p, tick, brightness| {
+            let rotation =
+                effect_rotation(p.orientation, p.rotation, p.rotation_order, camera.rotation);
+            let mut color = p.rgba.map(|v| f32::from(v) * 4. / 255. * brightness);
+            color[3] = p.alpha(tick).clamp(0., 255.) / 255.;
+            (rotation, color)
         });
-        let quad = Quad::between(current, next, future.map_or(0., |(_, a)| a));
         if quad.visible() && pair.current.is_some() {
             art.drawn.insert(Request::Billboard(pair.id));
         }
@@ -825,7 +904,7 @@ pub(super) fn render(
                 continue;
             };
             let Some(anchor) =
-                anchor_position(rig, anchor_name, fallback, position, &names, &helper)
+                anchor_position(rig.joints(), anchor_name, fallback, position, &helper)
             else {
                 continue;
             };
@@ -877,75 +956,32 @@ pub(super) fn render(
     let art = &mut *art;
     sync_draws(
         &mut commands,
-        &mut meshes,
-        &art.materials,
-        &mut art.draws,
+        &art.sprites.materials,
+        &mut art.stream,
         &quads,
     );
 }
 
 fn sync_draws(
     commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
     materials: &[Handle<TitleSurface>],
-    draws: &mut Vec<Vec<Draw>>,
+    stream: &mut GeometryStream,
     quads: &[(Layer, usize, Quad)],
 ) {
-    // field_warm prepares every binding offscreen. Live draws only need meshes
-    // for actual effects; rewriting placeholder meshes would upload all unused
-    // material variants every frame, even in fields without any particles.
-    draws.resize_with(materials.len(), Vec::new);
-    // Only adjacent, compatible draws may merge; translucent overlap is ordered.
-    let mut used = vec![0; materials.len()];
-    for (order, run) in quads.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).enumerate() {
+    let mut stream = stream.record();
+    // Only adjacent, compatible quads may merge.
+    for (index, run) in quads.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).enumerate() {
         let (pass, layer, _) = run[0];
-        let order = DrawOrder(pass, order, 0);
-        let mesh = if let Some(draw) = draws[layer].get(used[layer]) {
-            *meshes.get_mut(&draw.mesh).unwrap() = Quad::mesh(run.iter().map(|(_, _, quad)| quad));
-            draw.mesh.clone()
-        } else {
-            meshes.add(Quad::mesh(run.iter().map(|(_, _, quad)| quad)))
-        };
-        if draws[layer].len() == used[layer] {
-            let entity = commands
-                .spawn((
-                    Transform::default(),
-                    NoFrustumCulling,
-                    EffectDraw,
-                    Mesh3d(mesh.clone()),
-                    MeshMaterial3d(materials[layer].clone()),
-                    Visibility::Inherited,
-                    order,
-                ))
-                .id();
-            draws[layer].push(Draw {
-                entity,
-                mesh: mesh.clone(),
-                order,
-                visible: true,
-            });
+        let vertices = stream.vertices();
+        for (_, _, quad) in run {
+            quad.write(vertices);
         }
-        let draw = &mut draws[layer][used[layer]];
-        // The mesh asset changed in place; reinserting it marks the draw.
-        draw.mesh = mesh.clone();
-        commands.entity(draw.entity).insert(Mesh3d(mesh));
-        if !draw.visible || draw.order != order {
-            commands
-                .entity(draw.entity)
-                .insert((Visibility::Inherited, order));
-            draw.visible = true;
-            draw.order = order;
-        }
-        used[layer] += 1;
+        stream.draw(
+            DrawOrder(pass, index, 0),
+            StreamMaterial::Title(materials[layer].clone()),
+        );
     }
-    for (draws, used) in draws.iter_mut().zip(used) {
-        for draw in draws.iter_mut().skip(used) {
-            if draw.visible {
-                commands.entity(draw.entity).insert(Visibility::Hidden);
-                draw.visible = false;
-            }
-        }
-    }
+    stream.submit(commands, GlobalTransform::IDENTITY, EffectDraw);
 }
 
 fn locator_anchor_position(
@@ -959,148 +995,105 @@ fn locator_anchor_position(
 }
 
 fn anchor_position(
-    rig: &Rig,
+    joints: impl Iterator<Item = crate::sparse_animation::affine::Joint>,
     anchor: &str,
     fallback: [f32; 3],
     position: [f32; 3],
-    names: &Query<&Name>,
     helper: &TransformHelper,
 ) -> Option<Vec3> {
-    match rig.bone(anchor, names).ok()? {
-        Some(bone) => helper
-            .compute_global_transform(bone)
-            .ok()
-            .map(|t| t.translation()),
-        None => Some(Vec3::from_array(position) + Vec3::from_array(fallback)),
+    for joint in joints {
+        if helper.name(joint)? == anchor {
+            return helper
+                .compute_global_transform(joint)
+                .ok()
+                .map(|pose| pose.translation());
+        }
     }
+    Some(Vec3::from_array(position) + Vec3::from_array(fallback))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestApp;
 
     #[test]
     fn default_effect_bindings_are_reused_without_retaining_field_overrides_or_draws() -> Result<()>
     {
-        let root = tempfile::tempdir()?;
-        std::fs::create_dir(root.path().join("effects"))?;
-        std::fs::write(
-            root.path().join("effects/default.ktx2"),
-            resonance_asset_writer::ktx2::encode_levels(1, 1, &[&[255; 4]])?,
+        let root = crate::test_support::Overlay::empty()?;
+        root.write(
+            "effects/default.ktx2",
+            resonance_formats::ktx2::encode_levels(1, 1, &[&[255; 4]])?,
         )?;
-        let mut app = App::new();
-        app.add_plugins((
-            MinimalPlugins,
-            AssetPlugin {
-                file_path: root.path().to_string_lossy().into_owned(),
-                ..default()
-            },
-            bevy::image::ImagePlugin::default(),
-        ));
+        let mut app = crate::test_support::image_app(&root.path());
         app.finish();
         app.cleanup();
-        let server = app.world().resource::<AssetServer>().clone();
+        let server = app.read_resource::<AssetServer>().clone();
         let settings = resonance_content::field::settings::test_fixture();
-        let mut meshes = Assets::<Mesh>::default();
         let mut surfaces = Assets::<TitleSurface>::default();
         let files = resonance_content::prepared::Files::default();
-        let shared = Shared::new(&settings, &server, &mut meshes, &mut surfaces, &files)?;
-        let counts = (meshes.len(), surfaces.len());
-        let mut first = Artwork::build(
-            settings.effects.clone(),
-            None,
-            &server,
-            &mut meshes,
-            &mut surfaces,
-            &files,
-            Some(&shared),
-        )?;
-        let second = Artwork::build(
-            settings.effects.clone(),
-            None,
-            &server,
-            &mut meshes,
-            &mut surfaces,
-            &files,
-            Some(&shared),
-        )?;
-        assert_eq!(
-            (meshes.len(), surfaces.len()),
-            counts,
-            "field reentry allocated default GPU bindings again"
-        );
-        assert_eq!(first.warm_mesh.id(), shared.0.warm_mesh.id());
-        assert_eq!(first.materials, shared.0.materials);
-        assert_eq!(second.materials, shared.0.materials);
-
+        let shared = Shared::new(&settings, &server, &mut surfaces, &files)?;
+        let count = surfaces.len();
+        let build = |spec, surfaces: &mut _| {
+            Artwork::build(
+                Arc::new(spec),
+                None,
+                &Loader::new(&server, default()),
+                surfaces,
+                &files,
+                Some(&shared),
+            )
+        };
+        let mut first = build(settings.effects.clone(), &mut surfaces)?;
+        let second = build(settings.effects.clone(), &mut surfaces)?;
+        resonance_content::observe! {"field reentry";
+            surfaces.len() => count, "allocated default GPU bindings again";
+            first.materials => shared.0.materials;
+            second.materials => shared.0.materials;
+        }
         let mut overridden = settings.effects.clone();
         overridden.sprites.get_mut(&0).unwrap().texture = "effects/override.ktx2".into();
-        let local = Artwork::build(
-            overridden,
-            None,
-            &server,
-            &mut meshes,
-            &mut surfaces,
-            &files,
-            Some(&shared),
-        )?;
-        let key = ("effects/override.ktx2".into(), Blend::Alpha, false);
-        assert!(local.bindings.contains_key(&key));
-        assert!(
-            !shared.0.bindings.contains_key(&key),
-            "a local variant enlarged the startup inventory"
-        );
-        assert_eq!(shared.0.materials.len(), counts.1);
-        first.draws.push(vec![Draw {
-            entity: app.world_mut().spawn_empty().id(),
-            mesh: meshes.add(Mesh::from(Rectangle::new(1., 1.))),
-            order: DrawOrder(Layer::Effects, 0, 0),
-            visible: true,
-        }]);
-        first.spec.palette[0] = [0; 4];
-        assert!(second.draws.is_empty() && shared.0.draws.is_empty());
-        assert_eq!(second.spec.palette[0], [255; 4]);
-        assert_eq!(shared.0.spec.palette[0], [255; 4]);
+        let local = build(overridden, &mut surfaces)?;
+        let binding = |bank: &Sprites| {
+            bank.bindings
+                .get("effects/override.ktx2")
+                .and_then(|s| s.layers[Blend::Alpha as usize][0])
+        };
+        resonance_content::observe! {"local sprite override";
+            binding(&local).is_some();
+            binding(&shared.0).is_none(),"a local variant enlarged the startup inventory";
+            shared.0.materials.len() => count;
+        }
+        first.stream.root = Some(app.spawn_node(()));
+        Arc::make_mut(&mut first.spec).palette[0] = [0; 4];
+        for untouched in [&second, &shared.0] {
+            assert!(untouched.stream.root.is_none());
+            assert_eq!(untouched.spec.palette[0], [255; 4]);
+        }
         Ok(())
     }
 
     #[test]
     fn rotating_quads_keep_quantized_dimensions_and_anchor_offsets() {
-        for anchor in [
-            VerticalAnchor::Center,
-            VerticalAnchor::Bottom,
-            VerticalAnchor::Top,
+        for (anchor, expected_height, [left, right]) in [
+            (VerticalAnchor::Center, 50., [0, 2]),
+            (VerticalAnchor::Bottom, 51., [2, 3]),
+            (VerticalAnchor::Top, 51., [0, 1]),
         ] {
             for degrees in [6_f32, 90., 180.] {
                 for alpha in [0., 0.25, 0.5, 0.75, 1.] {
-                    let quad = |rotation| {
-                        Quad::new(
-                            Vec3::new(10., 20., 30.),
-                            rotation,
-                            [101., 51.],
-                            [0., 0., 1., 1.],
-                            [1.; 4],
-                            anchor,
-                        )
-                    };
-                    let a = quad(Quat::IDENTITY);
-                    let mut b = quad(Quat::from_rotation_z(degrees.to_radians()));
-                    b.uv = [0.5, 0., 1., 1.];
-                    let expected_height = if matches!(anchor, VerticalAnchor::Center) {
-                        50.
-                    } else {
-                        51.
+                    let a = Quad::white(Vec3::new(10., 20., 30.), [101., 51.], anchor);
+                    let b = Quad {
+                        rotation: Quat::from_rotation_z(degrees.to_radians()),
+                        uv: [0.5, 0., 1., 1.],
+                        ..a
                     };
                     let result = Quad::between(Some(a), Some(b), alpha);
                     assert_eq!(result.uv, [0., 0., 1., 1.]);
                     let vertices = result.positions().map(Vec3::from_array);
                     assert!((vertices[0].distance(vertices[1]) - 100.).abs() < 0.0001);
                     assert!((vertices[0].distance(vertices[3]) - expected_height).abs() < 0.0001);
-                    let anchored = match anchor {
-                        VerticalAnchor::Center => (vertices[0] + vertices[2]) * 0.5,
-                        VerticalAnchor::Bottom => (vertices[2] + vertices[3]) * 0.5,
-                        VerticalAnchor::Top => (vertices[0] + vertices[1]) * 0.5,
-                    };
+                    let anchored = (vertices[left] + vertices[right]) * 0.5;
                     assert!(anchored.abs_diff_eq(result.center, 0.0001));
                 }
             }
@@ -1114,143 +1107,97 @@ mod tests {
         let mut actor = resonance_events::Actor::empty([-464., 933., -87.]);
         actor.visible = false;
         actor.interaction_anchor = true;
-        let fallback = [0., 0., 128.];
-        assert_eq!(
-            locator_anchor_position(&actor, actor.position, fallback),
-            Some(Vec3::new(-464., 933., 41.))
-        );
+        let anchor = |actor: &resonance_events::Actor| {
+            locator_anchor_position(actor, actor.position, [0., 0., 128.])
+        };
+        assert_eq!(anchor(&actor), Some(Vec3::new(-464., 933., 41.)));
         actor.resource = Some(0);
-        assert_eq!(
-            locator_anchor_position(&actor, actor.position, fallback),
-            None
-        );
+        assert_eq!(anchor(&actor), None);
         actor.resource = None;
         actor.interaction_anchor = false;
-        assert_eq!(
-            locator_anchor_position(&actor, actor.position, fallback),
-            None
-        );
+        assert_eq!(anchor(&actor), None);
     }
 
     #[test]
     fn inactive_effects_stop_uploading_and_reused_draws_preserve_order() {
-        let mut app = App::new();
-        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
-            .init_asset::<Mesh>();
+        use crate::native::Stream;
+        let mut world = World::new();
         let mut surfaces = Assets::<TitleSurface>::default();
         let materials: Vec<_> = (0..3)
             .map(|_| surfaces.add(TitleSurface::default()))
             .collect();
-        let mut draws = Vec::new();
+        let mut stream = GeometryStream::default();
         let quad = |layer, x| {
             (
                 Layer::Effects,
                 layer,
-                Quad::new(
-                    Vec3::new(x, 0., 0.),
-                    Quat::IDENTITY,
-                    [16.; 2],
-                    [0., 0., 1., 1.],
-                    [1.; 4],
-                    VerticalAnchor::Center,
-                ),
+                Quad::white(Vec3::X * x, [16.; 2], VerticalAnchor::Center),
             )
         };
-        let mut update = |app: &mut App, quads: &[_]| {
-            app.world_mut()
-                .resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
-                    sync_draws(
-                        &mut world.commands(),
-                        &mut meshes,
-                        &materials,
-                        &mut draws,
-                        quads,
-                    );
-                });
-            app.world_mut().flush();
-            app.update();
-            app.world_mut()
-                .resource_mut::<Messages<AssetEvent<Mesh>>>()
-                .drain()
-                .collect::<Vec<_>>()
+        let mut update = |world: &mut World, quads: &[_]| {
+            sync_draws(&mut world.commands(), &materials, &mut stream, quads);
+            world.flush();
+            stream.root
         };
-        assert!(update(&mut app, &[]).is_empty());
-        assert!(app.world().resource::<Assets<Mesh>>().is_empty());
-        update(&mut app, &[quad(1, 0.), quad(0, 10.), quad(1, 20.)]);
-        let mut query = app
-            .world_mut()
-            .query::<(Entity, &Mesh3d, &MeshMaterial3d<TitleSurface>, &DrawOrder)>();
-        let mut original: Vec<_> = query
-            .iter(app.world())
-            .map(|(e, mesh, material, order)| (order.1, e, mesh.0.clone(), material.0.clone()))
-            .collect();
-        original.sort_by_key(|(order, ..)| *order);
-        assert_eq!(original.len(), 3);
-        assert_eq!(
-            original.iter().map(|(_, _, _, m)| m).collect::<Vec<_>>(),
-            [&materials[1], &materials[0], &materials[1]]
-        );
-        for _ in 0..3 {
-            assert!(
-                update(&mut app, &[]).is_empty(),
-                "inactive meshes must not be uploaded"
-            );
-            for (_, entity, mesh, _) in &original {
-                assert_eq!(
-                    app.world().get::<Visibility>(*entity),
-                    Some(&Visibility::Hidden)
-                );
-                assert_eq!(
-                    app.world()
-                        .resource::<Assets<Mesh>>()
-                        .get(mesh)
-                        .unwrap()
-                        .count_vertices(),
-                    4
-                );
+        assert_eq!(update(&mut world, &[]), None);
+        let root = update(&mut world, &[quad(1, 0.), quad(0, 10.), quad(1, 20.)]).unwrap();
+        let geometry = |world: &World| {
+            let mut frame = crate::materials::GeometryFrame::default();
+            let draws = world.component::<Stream>(root).draws();
+            assert_eq!(draws.len(), 3);
+            for (index, draw) in draws.iter().enumerate() {
+                let StreamMaterial::Title(surface) = &draw.source else {
+                    panic!("billboard material")
+                };
+                assert_eq!(surface, &materials[[1, 0, 1][index]]);
+                assert_eq!(draw.order.1, index);
+                draw.append_to(&mut frame);
             }
+            frame.finish();
+            frame
+        };
+        let original = geometry(&world);
+        for _ in 0..3 {
+            assert_eq!(update(&mut world, &[]), Some(root));
+            assert_eq!(*world.component::<Visibility>(root), Visibility::Hidden);
+            assert_eq!(
+                geometry(&world).sources,
+                original.sources,
+                "inactive draws must not re-upload"
+            );
         }
-        update(
-            &mut app,
+        let resumed = update(
+            &mut world,
             &[quad(1, 30.), quad(1, 40.), quad(0, 50.), quad(1, 60.)],
         );
-        assert_eq!(app.world().resource::<Assets<Mesh>>().len(), 3);
-        for (order, entity, mesh, _) in &original {
+        assert_eq!(resumed, Some(root));
+        assert_eq!(*world.component::<Visibility>(root), Visibility::Inherited);
+        let packed = geometry(&world);
+        for (index, (_, range)) in packed.sources.iter().enumerate() {
+            assert_eq!(range.len(), if index == 0 { 12 } else { 6 });
             assert_eq!(
-                app.world().get::<Visibility>(*entity),
-                Some(&Visibility::Inherited)
+                packed.vertices[range.start as usize].position[0],
+                [22., 42., 52.][index]
             );
-            assert_eq!(app.world().get::<Mesh3d>(*entity).unwrap().0, *mesh);
-            assert_eq!(app.world().get::<DrawOrder>(*entity).unwrap().1, *order);
-            let mesh = app.world().resource::<Assets<Mesh>>().get(mesh).unwrap();
-            assert_eq!(mesh.count_vertices(), if *order == 0 { 8 } else { 4 });
-            let bevy::mesh::VertexAttributeValues::Float32x3(positions) =
-                mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap()
-            else {
-                panic!("positions")
-            };
-            assert_eq!(positions[0][0], [22., 42., 52.][*order]);
         }
     }
 
     #[test]
     fn rotation_order_changes_the_bolt_axis_before_camera_orientation() {
-        let axis = |order, orientation, camera| {
-            effect_rotation(orientation, [90.; 3], order, camera) * Vec3::Y
-        };
-        assert!(
-            axis(RotationOrder::Zyx, SpriteOrientation::World, Quat::IDENTITY)
-                .abs_diff_eq(Vec3::Y, 0.0001)
-        );
-        assert!(
-            axis(RotationOrder::Yxz, SpriteOrientation::World, Quat::IDENTITY)
-                .abs_diff_eq(Vec3::Z, 0.0001)
-        );
+        use RotationOrder::{Yxz, Zyx};
+        use SpriteOrientation::{Camera, World};
         let camera = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
-        assert!(
-            axis(RotationOrder::Yxz, SpriteOrientation::Camera, camera)
-                .abs_diff_eq(Vec3::NEG_Y, 0.0001)
-        );
+        for (order, orientation, view, expected) in [
+            (Zyx, World, Quat::IDENTITY, Vec3::Y),
+            (Yxz, World, Quat::IDENTITY, Vec3::Z),
+            (Yxz, Camera, camera, Vec3::NEG_Y),
+        ] {
+            let axis = effect_rotation(orientation, [90.; 3], order, view) * Vec3::Y;
+            assert!(
+                axis.abs_diff_eq(expected, 0.0001),
+                "{order:?} {orientation:?}"
+            );
+        }
         // Welgaia spins a vortex on the floor with RotationY and SpinY.
         let floor = effect_rotation(
             SpriteOrientation::WorldYUp,
@@ -1263,54 +1210,47 @@ mod tests {
 
     #[test]
     fn anchors_follow_the_presented_head_or_actor_origin_and_propagate_transform_errors() {
-        use bevy::ecs::system::RunSystemOnce;
         let mut world = World::new();
-        let root = world.spawn(Transform::from_xyz(900., 800., 700.)).id();
-        let mut node = |name, position| {
-            world
-                .spawn((
-                    Name::new(name),
-                    Transform::from_translation(position),
-                    ChildOf(root),
-                ))
-                .id()
-        };
-        let _geometry = node("head", Vec3::splat(999.));
-        let prefix = node("Bone_atama_extra", Vec3::splat(1.));
-        let wrong_case = node("bone_atama", Vec3::splat(2.));
-        let head_a = node("head", Vec3::splat(3.));
-        let head_b = node("head", Vec3::new(7., 8., 9.));
-        let broken = world.spawn((Name::new("head"), ChildOf(root))).id();
-        let unlabeled = world.spawn(Transform::IDENTITY).id();
-        let mut sample = |nodes: &[Entity], offset| {
-            let rig = Rig::new(nodes.iter().map(|&e| (e, Transform::IDENTITY)).collect());
+        let root = world.spawn_node(Transform::from_xyz(900., 800., 700.));
+        use crate::sparse_animation::affine::{Joint, PoseFixture};
+        let mut data = crate::model_asset::Data::fixture([0; 6]);
+        for (node, (name, position)) in data.nodes.iter_mut().zip([
+            ("head", Vec3::splat(999.)),
+            ("Bone_atama_extra", Vec3::splat(1.)),
+            ("bone_atama", Vec3::splat(2.)),
+            ("head", Vec3::splat(3.)),
+            ("head", Vec3::new(7., 8., 9.)),
+        ]) {
+            node.name = Some(Name::new(name));
+            node.transform = Transform::from_translation(position);
+        }
+        world.mount(root, data);
+        let [prefix, wrong_case, head_a, head_b, unlabeled] =
+            [1, 2, 3, 4, 5].map(|i| Joint::new(root, i));
+        let broken = Joint::new(Entity::PLACEHOLDER, 0);
+        let mut sample = |nodes: &[Joint], offset| {
+            let joints = nodes.to_vec();
             let mut actor = resonance_events::Actor::new(1, [10., 20., 30.]);
             actor.sample_field_model(false);
             actor.position = [40., 50., 60.];
-            world
-                .run_system_once(move |names: Query<&Name>, helper: TransformHelper| {
-                    anchor_position(
-                        &rig,
-                        "head",
-                        offset,
-                        actor.field_model_pose().position,
-                        &names,
-                        &helper,
-                    )
-                })
-                .unwrap()
+            world.run_once(move |helper: TransformHelper| {
+                anchor_position(
+                    joints.iter().copied(),
+                    "head",
+                    offset,
+                    actor.field_model_pose().position,
+                    &helper,
+                )
+            })
         };
-        assert_eq!(
-            sample(&[prefix, head_b, head_a], [0., 0., 128.]),
-            Some(Vec3::new(907., 808., 709.))
-        );
-        assert_eq!(
-            sample(&[prefix, wrong_case], [0., 0., 128.]),
-            Some(Vec3::new(10., 20., 158.))
-        );
-        assert_eq!(sample(&[], [0.; 3]), Some(Vec3::new(10., 20., 30.)));
-        assert_eq!(sample(&[broken], [0., 0., 128.]), None);
-        assert_eq!(sample(&[unlabeled], [0., 0., 128.]), None);
+        let offset = [0., 0., 128.];
+        resonance_content::observe! {"head anchor";
+            sample(&[prefix,head_b,head_a],offset) => Some(Vec3::new(907.,808.,709.));
+            sample(&[prefix,wrong_case],offset) => Some(Vec3::new(10.,20.,158.));
+            sample(&[],[0.;3]) => Some(Vec3::new(10.,20.,30.));
+            sample(&[broken],offset) => None;
+            sample(&[unlabeled],offset) => None;
+        }
     }
 
     #[test]
@@ -1329,21 +1269,15 @@ mod tests {
             &settings.effects.emote_texture,
             resonance_content::preparation::ASSET_LIMIT,
         )?;
-        let atlas = &resonance_asset_writer::texture::ktx2(&bytes)?[0];
+        let atlas = &resonance_formats::texture::ktx2(&bytes)?[0];
         for (kind, tick) in [
             (Kind::Surprise, 3),
             (Kind::ColorBurst, 1),
             (Kind::ColorBurst, 9),
         ] {
             for sprite in sprites(kind, tick, 0) {
-                let mut quad = Quad::new(
-                    Vec3::ZERO,
-                    Quat::IDENTITY,
-                    sprite.size,
-                    sprite.uv,
-                    [1.; 4],
-                    sprite.vertical_anchor,
-                );
+                let mut quad = Quad::white(Vec3::ZERO, sprite.size, sprite.vertical_anchor);
+                quad.uv = sprite.uv;
                 if !quad.visible() {
                     continue;
                 }
@@ -1387,22 +1321,13 @@ mod tests {
             (VerticalAnchor::Bottom, [3., 3., 0., 0.]),
             (VerticalAnchor::Top, [0., 0., -3., -3.]),
         ] {
-            let quad = Quad::new(
-                Vec3::ZERO,
-                Quat::IDENTITY,
-                [3.; 2],
-                [0.; 4],
-                [1.; 4],
-                anchor,
-            );
-            assert_eq!(
-                quad.positions().iter().map(|p| p[1]).collect::<Vec<_>>(),
-                expected
-            );
-            assert_eq!(
-                quad.positions().iter().map(|p| p[0]).collect::<Vec<_>>(),
-                [-1., 1., 1., -1.]
-            );
+            let mut quad = Quad::white(Vec3::ZERO, [3.; 2], anchor);
+            quad.uv = [0.; 4];
+            let positions = quad.positions();
+            resonance_content::observe! {format_args!("odd anchor {anchor:?}");
+                positions.map(|p| p[1]) => expected;
+                positions.map(|p| p[0]) => [-1.,1.,1.,-1.];
+            }
         }
     }
 }

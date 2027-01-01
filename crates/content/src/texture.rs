@@ -1,47 +1,23 @@
 //! Sampling metadata shared by physical textures and prepared artwork.
-use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
+use crate::prelude::*;
 
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(sparse, Copy, Default, PartialEq)]
 pub struct TextureLod {
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub bias: f32,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub min: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub max: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub edge: bool,
 }
 
-#[derive(
-    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(strict, sparse, Default, PartialEq)]
 pub struct Sampler {
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub wrap: [crate::TextureWrap; 2],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub min_filter: Filter,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub mag_filter: Filter,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub lod: TextureLod,
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, Default, PartialEq, Eq)]
 pub enum Filter {
     Nearest,
     #[default]
@@ -54,13 +30,10 @@ pub enum Filter {
 
 impl Sampler {
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            matches!(self.mag_filter, Filter::Nearest | Filter::Linear)
-                && self.lod.bias.is_finite()
-                && self.lod.min <= self.lod.max,
-            "invalid texture sampler"
-        );
-        Ok(())
+        (matches!(self.mag_filter, Filter::Nearest | Filter::Linear)
+            && self.lod.bias.is_finite()
+            && self.lod.min <= self.lod.max)
+            .require("invalid texture sampler")
     }
 }
 
@@ -87,8 +60,4 @@ mod tests {
         assert!(invalid.validate().is_err());
         Ok(())
     }
-
-    // Installed palette and draw coverage lives in physical_scene::tests,
-    // alongside the grouped material reader. Historical JSON pointers no longer
-    // describe the editable files.
 }

@@ -40,7 +40,7 @@
   ]},
   "artwork": {
     "models": {
-      "0": {"layers": [{"mesh": "battle/effects/martel-chamber/glass-choir/shard.glb", "materials": [{"meshes": [0]}]}]}
+      "0": {"layers": [{"mesh": "battle/effects/martel-chamber/glass-choir/shard.glb", "materials": [{"draw_order": 0}]}]}
     },
     "textures": {
       "bank-0": [{

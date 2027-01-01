@@ -1,4 +1,4 @@
-use super::*;
+use crate::prelude::*;
 
 pub const FLEXIBLE_BATTLE_PARTY_OPTION: usize = 19;
 pub const COMBINED_BATTLES_OPTION: usize = 20;
@@ -15,89 +15,39 @@ pub const CUSTOMIZE_OPTIONS: usize = 23;
 pub const TEXT_LANGUAGE_OPTION: usize = CUSTOMIZE_OPTIONS;
 pub const AUDIO_LANGUAGE_OPTION: usize = CUSTOMIZE_OPTIONS + 1;
 
-/// Portable saved preference; Automatic follows the host platform's default.
-#[derive(
-    Debug,
-    Default,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum GraphicsBackend {
-    #[default]
-    Automatic,
-    Dx12,
-    Vulkan,
-    Metal,
-}
-impl GraphicsBackend {
-    pub fn label_key(self) -> &'static str {
-        match self {
-            Self::Automatic => "backend_automatic",
-            Self::Dx12 => "backend_dx12",
-            Self::Vulkan => "backend_vulkan",
-            Self::Metal => "backend_metal",
-        }
+asset_choices! {
+    mapped label_key -> &'static str;
+    /// Portable saved preference; Automatic follows the host platform's default.
+    #[derive(Default, Hash)]
+    #[serde(rename_all = "snake_case")]
+    pub enum GraphicsBackend {
+        #[default]
+        Automatic => "backend_automatic",
+        Dx12 => "backend_dx12",
+        Vulkan => "backend_vulkan",
+        Metal => "backend_metal",
     }
 }
 
-/// Spatial techniques only: no history, reprojection or projection jitter.
-#[derive(
-    Debug,
-    Default,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum AntiAliasing {
-    Off,
-    SmaaLow,
-    SmaaMedium,
-    SmaaHigh,
-    SmaaUltra,
-    Msaa2,
-    #[default]
-    Msaa4,
-    Msaa8,
-    SmaaS2x,
+asset_choices! {
+    mapped label_key -> &'static str;
+    /// Spatial techniques only: no history, reprojection or projection jitter.
+    #[derive(Default, Hash)]
+    #[serde(rename_all = "snake_case")]
+    pub enum AntiAliasing {
+        Off => "aa_off",
+        SmaaLow => "aa_smaa_low",
+        SmaaMedium => "aa_smaa_medium",
+        SmaaHigh => "aa_smaa_high",
+        SmaaUltra => "aa_smaa_ultra",
+        Msaa2 => "aa_msaa2",
+        #[default]
+        Msaa4 => "aa_msaa4",
+        Msaa8 => "aa_msaa8",
+        SmaaS2x => "aa_smaa_s2x",
+    }
 }
 impl AntiAliasing {
-    pub const ALL: [Self; 9] = [
-        Self::Off,
-        Self::SmaaLow,
-        Self::SmaaMedium,
-        Self::SmaaHigh,
-        Self::SmaaUltra,
-        Self::Msaa2,
-        Self::Msaa4,
-        Self::Msaa8,
-        Self::SmaaS2x,
-    ];
-    pub fn label_key(self) -> &'static str {
-        match self {
-            Self::Off => "aa_off",
-            Self::SmaaLow => "aa_smaa_low",
-            Self::SmaaMedium => "aa_smaa_medium",
-            Self::SmaaHigh => "aa_smaa_high",
-            Self::SmaaUltra => "aa_smaa_ultra",
-            Self::Msaa2 => "aa_msaa2",
-            Self::Msaa4 => "aa_msaa4",
-            Self::Msaa8 => "aa_msaa8",
-            Self::SmaaS2x => "aa_smaa_s2x",
-        }
-    }
     /// Preserve the selected technique when available, otherwise use a
     /// supported spatial fallback. The renderer always offers Off and SMAA.
     pub fn supported_or_fallback(self, supported: &[Self]) -> Self {
@@ -123,32 +73,15 @@ impl AntiAliasing {
     }
 }
 
-#[derive(
-    Debug,
-    Default,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum DisplayMode {
-    #[default]
-    Windowed,
-    Borderless,
-    Fullscreen,
-}
-impl DisplayMode {
-    pub const ALL: [Self; 3] = [Self::Windowed, Self::Borderless, Self::Fullscreen];
-    pub fn label_key(self) -> &'static str {
-        match self {
-            Self::Windowed => "display_windowed",
-            Self::Borderless => "display_borderless",
-            Self::Fullscreen => "display_fullscreen",
-        }
+asset_choices! {
+    mapped label_key -> &'static str;
+    #[derive(Default)]
+    #[serde(rename_all = "snake_case")]
+    pub enum DisplayMode {
+        #[default]
+        Windowed => "display_windowed",
+        Borderless => "display_borderless",
+        Fullscreen => "display_fullscreen",
     }
 }
 
@@ -177,186 +110,171 @@ pub fn default_display_resolution() -> [u32; 2] {
     [640, 480]
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(sparse(description))]
 pub struct CustomizeOption {
     pub name: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-pub struct WindowColors {
-    pub menu: [u8; 4],
-    pub dialogue: [u8; 4],
-    pub choice: [u8; 4],
-    pub popup: [u8; 4],
-    pub shade_top: [u8; 4],
-    pub shade_bottom: [u8; 4],
-    pub selection: [u8; 4],
-}
-impl WindowColors {
-    pub fn groups(&self) -> [[u8; 4]; 7] {
-        [
-            self.menu,
-            self.dialogue,
-            self.choice,
-            self.popup,
-            self.shade_top,
-            self.shade_bottom,
-            self.selection,
-        ]
-    }
-    pub fn group_mut(&mut self, index: usize) -> &mut [u8; 4] {
-        [
-            &mut self.menu,
-            &mut self.dialogue,
-            &mut self.choice,
-            &mut self.popup,
-            &mut self.shade_top,
-            &mut self.shade_bottom,
-            &mut self.selection,
-        ][index]
-    }
-}
-
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-pub struct Volumes {
-    pub music: u8,
-    pub effects: u8,
-    pub voice: u8,
-    pub battle_effects: u8,
-    pub battle_voice: u8,
-}
-impl Volumes {
-    pub fn channels(&self) -> [u8; 5] {
-        [
-            self.music,
-            self.effects,
-            self.voice,
-            self.battle_effects,
-            self.battle_voice,
-        ]
-    }
-    pub fn channel_mut(&mut self, index: usize) -> &mut u8 {
-        [
-            &mut self.music,
-            &mut self.effects,
-            &mut self.voice,
-            &mut self.battle_effects,
-            &mut self.battle_voice,
-        ][index]
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
-pub struct CustomizeSettings {
-    #[serde(
-        default = "crate::localization::english",
-        skip_serializing_if = "crate::localization::is_english"
-    )]
-    pub text_language: String,
-    #[serde(
-        default = "crate::localization::english",
-        skip_serializing_if = "crate::localization::is_english"
-    )]
-    pub audio_language: String,
-    /// Updates between characters; zero reveals the text immediately.
-    pub message_speed: u8,
-    pub battle_rank: u8,
-    pub window: u8,
-    pub background: u8,
-    pub colors: WindowColors,
-    pub volumes: Volumes,
-    pub stereo: bool,
-    pub keymap: crate::input::Keymap,
-    pub battle_voiceover: bool,
-    pub event_voiceover: bool,
-    pub skit_notifications: bool,
-    pub movie_subtitles: bool,
-    pub battle_auto_zoom: bool,
-    pub rumble: bool,
-    pub flexible_battle_party: bool,
-    pub combined_battles: bool,
-    pub learn_elemental_artes: bool,
-    pub learn_both_arte_paths: bool,
-    pub graphics_backend: GraphicsBackend,
-    pub anti_aliasing: AntiAliasing,
-    pub vsync: bool,
-    pub experimental_high_fps: bool,
-    pub display_mode: DisplayMode,
-    pub resolution: [u32; 2],
-}
-impl Default for CustomizeSettings {
-    fn default() -> Self {
-        Self {
-            text_language: crate::localization::english(),
-            audio_language: crate::localization::english(),
-            message_speed: 3,
-            battle_rank: 0,
-            window: 1,
-            background: 5,
-            colors: WindowColors {
-                menu: [48, 104, 120, 216],
-                dialogue: [0, 72, 144, 232],
-                choice: [136, 40, 40, 232],
-                popup: [24, 88, 80, 232],
-                shade_top: [24, 48, 48, 216],
-                shade_bottom: [32, 80, 88, 216],
-                selection: [112, 144, 24, 128],
-            },
-            volumes: Volumes {
-                music: 127,
-                effects: 127,
-                voice: 127,
-                battle_effects: 127,
-                battle_voice: 127,
-            },
-            stereo: true,
-            keymap: Default::default(),
-            battle_voiceover: true,
-            event_voiceover: true,
-            skit_notifications: true,
-            movie_subtitles: true,
-            battle_auto_zoom: true,
-            rumble: true,
-            flexible_battle_party: false,
-            combined_battles: false,
-            learn_elemental_artes: false,
-            learn_both_arte_paths: false,
-            graphics_backend: Default::default(),
-            anti_aliasing: Default::default(),
-            vsync: false,
-            experimental_high_fps: false,
-            display_mode: Default::default(),
-            resolution: default_display_resolution(),
+// Saved fields, editor rows and reset values have one shared order. Output is
+// the stereo switch, so it has a label but no volume slider.
+macro_rules! indexed_settings {
+    (
+        $(#[$attr:meta])* $name:ident: $value:ty, $values:ident, $value_mut:ident,
+        { $($field:ident: $default:expr),+ $(,)? } $(, $extra_label:literal)?
+    ) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+        $(#[$attr])*
+        pub struct $name {
+            $(pub $field: $value,)+
         }
+        impl $name {
+            const DEFAULT: Self = Self { $($field: $default,)+ };
+            const COUNT: usize = [$(stringify!($field)),+].len();
+            pub(crate) const LABELS: [&'static str; [$(stringify!($field)),+ $(, $extra_label)?].len()] =
+                [$(stringify!($field)),+ $(, $extra_label)?];
+
+            pub fn $values(&self) -> [$value; Self::COUNT] {
+                [$(self.$field),+]
+            }
+
+            pub fn $value_mut(&mut self, index: usize) -> &mut $value {
+                [$(&mut self.$field),+][index]
+            }
+        }
+    };
+}
+
+indexed_settings! {
+    WindowColors: [u8; 4], groups, group_mut, {
+        menu: [48, 104, 120, 216],
+        dialogue: [0, 72, 144, 232],
+        choice: [136, 40, 40, 232],
+        popup: [24, 88, 80, 232],
+        shade_top: [24, 48, 48, 216],
+        shade_bottom: [32, 80, 88, 216],
+        selection: [112, 144, 24, 128],
     }
 }
+
+const MAX_VOLUME: u8 = 127;
+indexed_settings! {
+    #[derive(Copy)]
+    Volumes: u8, channels, channel_mut, {
+        music: MAX_VOLUME,
+        effects: MAX_VOLUME,
+        voice: MAX_VOLUME,
+        battle_effects: MAX_VOLUME,
+        battle_voice: MAX_VOLUME,
+    }, "output"
+}
+
+// The script receives switches in row order. Saved preferences and authored
+// defaults group gameplay and graphics separately. Describe each switch once.
+macro_rules! shared_settings {
+    ($declare:ident) => {
+        $crate::menu_data::shared_settings! {
+            $declare
+            original [battle_voiceover, event_voiceover, skit_notifications,
+                      movie_subtitles, battle_auto_zoom, rumble]
+            display [vsync, experimental_high_fps]
+            battle [flexible_battle_party, combined_battles, learn_elemental_artes, learn_both_arte_paths]
+        }
+    };
+    ($declare:ident original [$($original:ident),+] display [$($video:ident),+] battle [$($battle:ident),+]) => {
+        $declare! {
+            rows [
+                "message_speed", "difficulty", "window", "background", "colors", "volume", "controls",
+                $(stringify!($original),)+ "display_mode", "resolution", "anti_aliasing", "graphics_backend",
+                $(stringify!($video),)+ $(stringify!($battle),)+
+            ]
+            switches [$($original,)+ $($video,)+ $($battle),+]
+            $($original: bool = true;)+
+            $($battle: bool = false;)+
+            graphics_backend: GraphicsBackend = Default::default();
+            anti_aliasing: AntiAliasing = Default::default();
+            $($video: bool = false;)+
+            display_mode: DisplayMode = Default::default();
+            resolution: [u32; 2] = default_display_resolution();
+        }
+    };
+}
+pub(crate) use shared_settings;
+
+macro_rules! runtime_settings {
+    (rows $rows:tt switches [$($name:ident),+] $($field:ident: $ty:ty = $default:expr;)+) => {
+        pub const OPTION_NAMES: [&str; CUSTOMIZE_OPTIONS] = $rows;
+        impl CustomizeSettings {
+            pub const SWITCHES: &'static [symphonia_script::authored::NativeField] = &[
+                $(symphonia_script::authored::NativeField {
+                    name: stringify!($name), ty: symphonia_script::authored::Type::Bool
+                },)+
+            ];
+            pub fn switches(&self) -> [bool; Self::SWITCHES.len()] {
+                [$(self.$name),+]
+            }
+            pub fn set_switches(&mut self, [$($name),+]: [bool; Self::SWITCHES.len()]) {
+                $(self.$name = $name;)+
+            }
+        }
+
+        #[symphonia_script::asset(strict, PartialEq, Eq)]
+        pub struct CustomizeSettings {
+            #[serde(
+                default = "crate::localization::english",
+                skip_serializing_if = "crate::localization::is_english"
+            )]
+            pub text_language: String,
+            #[serde(
+                default = "crate::localization::english",
+                skip_serializing_if = "crate::localization::is_english"
+            )]
+            pub audio_language: String,
+            /// Updates between characters; zero reveals the text immediately.
+            pub message_speed: u8,
+            pub battle_rank: u8,
+            pub window: u8,
+            pub background: u8,
+            pub colors: WindowColors,
+            pub volumes: Volumes,
+            pub stereo: bool,
+            pub keymap: crate::input::Keymap,
+            $(pub $field: $ty,)+
+        }
+        impl Default for CustomizeSettings {
+            fn default() -> Self {
+                Self {
+                    text_language: crate::localization::english(),
+                    audio_language: crate::localization::english(),
+                    message_speed: 3,
+                    battle_rank: 0,
+                    window: 1,
+                    background: 5,
+                    colors: WindowColors::DEFAULT,
+                    volumes: Volumes::DEFAULT,
+                    stereo: true,
+                    keymap: Default::default(),
+                    $($field: $default,)+
+                }
+            }
+        }
+    };
+}
+shared_settings!(runtime_settings);
+
 impl CustomizeSettings {
     pub fn validate(&self) -> Result<()> {
         self.keymap.validate()?;
-        ensure!(
-            crate::localization::valid_id(&self.text_language),
-            "invalid text language ID {:?}",
-            self.text_language
-        );
-        ensure!(
-            crate::localization::valid_id(&self.audio_language),
-            "invalid audio language ID {:?}",
-            self.audio_language
-        );
-        ensure!(
-            self.message_speed <= 9
-                && self.battle_rank <= 2
-                && self.window < 3
-                && self.background < 6
-                && self.volumes.channels().iter().all(|&v| v <= 127)
-                && self.resolution.iter().all(|v| (1..=8192).contains(v)),
-            "invalid customization settings"
-        );
-        Ok(())
+        crate::localization::valid_id(&self.text_language)
+            .require_with(|| format!("invalid text language ID {:?}", self.text_language))?;
+        crate::localization::valid_id(&self.audio_language)
+            .require_with(|| format!("invalid audio language ID {:?}", self.audio_language))?;
+        (self.message_speed <= 9
+            && usize::from(self.battle_rank) < crate::options::DIFFICULTIES.len()
+            && usize::from(self.window) < crate::options::WINDOWS.len()
+            && usize::from(self.background) < crate::options::BACKGROUNDS.len()
+            && self.volumes.channels().iter().all(|&v| v <= MAX_VOLUME)
+            && self.resolution.iter().all(|v| (1..=8192).contains(v)))
+        .require("invalid customization settings")
     }
 }

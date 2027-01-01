@@ -1,7 +1,6 @@
 //! Orbiting particles retain their destination and can be released together.
-use super::{Births, normalized, palette, particle, rotated};
+use super::{ParticleRandom, normalized, rotated};
 use crate::{
-    Actor,
     effect::{BillboardController, Fade, SEAL_SPARK_SPRITE, STAR_SPRITE},
     world::random,
 };
@@ -15,7 +14,6 @@ pub(crate) struct Guided {
     gate: Option<[f32; 2]>,
     speed: f32,
     released: bool,
-    travelling: bool,
 }
 impl Guided {
     pub fn release(&mut self) {
@@ -23,9 +21,6 @@ impl Guided {
     }
 
     pub fn step(&mut self, position: &mut [f32; 3]) -> Option<([f32; 3], u32)> {
-        if self.travelling {
-            return None;
-        }
         let ready = self.gate.is_none_or(|gate| {
             (0..2).all(|i| {
                 position[i] > (gate[i] - 50.).trunc() && position[i] < (gate[i] + 50.).trunc()
@@ -33,10 +28,9 @@ impl Guided {
         });
         if self.released && ready {
             let delta = std::array::from_fn(|i| self.target[i] - position[i]);
-            let distance = delta.iter().map(|v| v * v).sum::<f32>().sqrt();
-            let lifetime = (distance / self.speed) as u32 + if self.gate.is_some() { 6 } else { 0 };
-            self.travelling = true;
-            return Some((normalized(delta).map(|v| v * self.speed), lifetime));
+            let (velocity, ticks) = super::travel(delta, self.speed);
+            let lifetime = ticks + if self.gate.is_some() { 6 } else { 0 };
+            return Some((velocity, lifetime));
         }
         let mut radial = std::array::from_fn(|i| position[i] - self.center[i]);
         if let Some((radius, limit, vertical)) = &mut self.expansion {
@@ -56,109 +50,75 @@ impl Guided {
         None
     }
 }
-
-#[derive(Debug, Clone, Default)]
-pub(super) struct Orbiting {
-    pub expanding: bool,
-    pub radius: f32,
-    pub count: u32,
-    pub size: f32,
-    pub variation: u32,
-    pub direction_target: [f32; 3],
-    pub target: [f32; 3],
-}
-impl Orbiting {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Keep independent timing and mutable emission state explicit at the call site"
-    )]
-    pub fn emit(
-        &mut self,
-        (owner, center): (i32, [f32; 3]),
-        actor: &Actor,
-        phase: &mut u8,
-        born: u32,
-        clock: u32,
-        rng: &mut u32,
-        out: &mut Births,
-    ) -> Result<(), String> {
-        random(rng);
-        if *phase == 2 {
-            out.release = Some(super::Release::Guided(owner));
-            *phase = 3;
+impl super::Emitter {
+    pub(super) fn orbiting(&mut self, visit: super::Visit<'_, '_>) -> Result<(), String> {
+        let expanding = self.recipe == super::EmitterRecipe::ExpandingOrbit;
+        let radius = self.args[0] as f32;
+        let target = self.vector(7);
+        let direction_target = self.vector(4);
+        let super::Visit { src, rng, out } = visit;
+        let center = src.center;
+        if self.phase == 2 {
+            for p in out.owned(src.owner) {
+                if let Some(BillboardController::Guided(motion)) = &mut p.controller {
+                    motion.release();
+                }
+            }
+            self.phase = 3;
         }
-        if *phase != 0 || self.expanding && clock.is_multiple_of(2) {
+        if self.phase != 0 || expanding && src.clock.is_multiple_of(2) {
             return Ok(());
         }
-        let count = if self.expanding {
-            self.count.min(1)
+        let count = if expanding {
+            self.args[1].min(1)
         } else {
-            self.count
+            self.args[1]
         };
         for _ in 0..count {
-            let star = !random(rng).is_multiple_of(2);
-            let mut p = particle(center, born, palette(108, rng), u32::MAX);
-            p.owner = Some(owner);
-            p.recipe = if star { STAR_SPRITE } else { SEAL_SPARK_SPRITE };
-            p.size = [self.size + super::stream::spread(rng, self.variation) as f32; 2];
-            p.rgba[3] = 150;
+            let image = rng.pick([SEAL_SPARK_SPRITE, STAR_SPRITE]);
+            let color = rng.palette(108);
+            let mut p = src.light(image, color, u32::MAX, self.vary(2, rng), 150);
+            p.owner = Some(src.owner);
             p.fade = Fade::Linear(0.);
-            if star {
-                p.rotation[2] = 45.;
-            }
-            p.angular_velocity[2] = if random(rng).is_multiple_of(2) {
-                -2.
-            } else {
-                2.
-            };
-            let (expansion, gate, speed) = if self.expanding {
-                let direction = normalized(std::array::from_fn(|i| {
-                    self.direction_target[i] - center[i]
-                }));
+            p.angular_velocity[2] = rng.signed(2.);
+            let (expansion, gate, speed) = if expanding {
+                let direction =
+                    normalized(std::array::from_fn(|i| direction_target[i] - center[i]));
                 p.position = std::array::from_fn(|i| center[i] + direction[i]);
                 let limit = (215 - random(rng) % 30) as f32;
                 let vertical = 15 - (random(rng) % 30) as i32;
-                let speed = (actor.movement_speed() + (random(rng) % 5) as f32).trunc();
+                let speed = (src.speed + rng.sample(5)).trunc();
                 if speed <= 0. {
                     return Err("orbit release needs positive speed".into());
                 }
                 (Some((1., limit, vertical)), None, speed)
             } else {
-                p.position[2] += 25. - (random(rng) % 50) as f32;
-                let (sin, cos) = ((random(rng) % 360) as f32).to_radians().sin_cos();
-                p.position[0] += cos * (self.radius + (random(rng) % 50) as f32);
-                p.position[1] += sin * (self.radius + (random(rng) % 50) as f32);
+                p.position[2] += 25. - rng.sample(50);
+                let (sin, cos) = rng.sample(360).to_radians().sin_cos();
+                p.position[0] += cos * (radius + rng.sample(50));
+                p.position[1] += sin * (radius + rng.sample(50));
                 let (sin, cos) = 135f32.to_radians().sin_cos();
                 (
                     None,
-                    Some([center[0] + cos * self.radius, center[1] + sin * self.radius]),
+                    Some([center[0] + cos * radius, center[1] + sin * radius]),
                     3.,
                 )
             };
-            let mut guided = Guided {
+            p.controller = Some(BillboardController::Guided(Guided {
                 center,
-                target: self.target,
+                target,
                 expansion,
                 gate,
                 speed,
-                turn: if random(rng).is_multiple_of(2) {
-                    2.
-                } else {
-                    -2.
-                },
+                turn: rng.pick([2., -2.]),
                 released: false,
-                travelling: false,
-            };
-            // The first visible pose already includes one orbit update.
-            guided.step(&mut p.position);
-            p.step();
-            p.controller = Some(BillboardController::Guided(guided));
+            }));
             out.push(p);
         }
-        if self.expanding {
-            self.count -= count;
+        if expanding {
+            self.args[1] -= count;
         } else {
-            *phase = 1;
+            self.phase = 1;
         }
         Ok(())
     }

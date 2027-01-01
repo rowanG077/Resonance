@@ -1,17 +1,15 @@
 //! Character-owned profiles and genuinely shared battle policies.
+use crate::arte::document::Key as Arte;
+use crate::prelude::*;
 use crate::{
     battle_action::{ActionPose, TargetPolicy},
     battle_profile as profile,
-    resources::{Key, Resource},
+    resources::Key,
     sound,
 };
-use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 pub type ProfileKey = Key<Character>;
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse(weapon_contact_sounds), omit_none, strict)]
 pub struct Party {
     pub technique_strategies: BTreeMap<TechniqueStrategy, Limits>,
     pub target_strategies: BTreeMap<TargetPolicy, TargetPolicy>,
@@ -19,23 +17,21 @@ pub struct Party {
     pub companion_normal_selection: profile::CompanionNormalSelection,
     pub entry: profile::Entry,
     pub death_voice_pairs: Vec<[crate::characters::Key; 2]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub affinity_voice: Option<AffinityVoice>,
+    #[asset_schema(as = "ContactSounds<sound::EffectKey>")]
     pub elemental_contact_sounds: ContactSounds<sound::Key>,
     /// Equipped weapon overrides for neutral, non-projectile hits.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[asset_schema(as = "BTreeMap<crate::items::Key, sound::EffectKey>")]
     pub weapon_contact_sounds: BTreeMap<crate::items::Key, sound::Key>,
     pub lethal_rescue_names: RescueNames,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct AffinityVoice {
     pub center: crate::characters::Key,
     /// Order breaks equal-affinity ties.
     pub among: Vec<crate::characters::Key>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Character {
     pub profile: profile::Profile<sound::Key>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
@@ -45,7 +41,6 @@ pub struct Character {
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub companion_tactics: profile::CompanionTactics,
     pub normal_attacks: BTreeMap<crate::battle_normal::document::Role, Normal>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub special_guard: Option<SpecialGuard>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chant_sequence: Vec<(u16, ActionPose)>,
@@ -53,49 +48,46 @@ pub struct Character {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub finishers: Vec<Finisher>,
     pub casting_voices: profile::VoicePolicy<sound::Key, crate::arte::document::Key>,
+    #[asset_schema(as = "sound::EffectKey")]
     pub contact_sound: sound::Key,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlimit_voice: Option<sound::Key>,
     pub item_use_offset: [f32; 3],
 }
 
 /// The character's defensive arte and its startup feedback.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct SpecialGuard {
     pub arte: crate::arte::document::Key,
     /// Program in the shared technique effect bank.
     pub effect: u16,
+    #[asset_schema(as = "sound::EffectKey")]
     pub sound: sound::Key,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice: Option<sound::Key>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Finisher {
-    pub output: crate::arte::document::Key,
+    pub output: Arte,
     pub trigger: FinisherTrigger,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_flag: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimum_story: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub learn_on_victory: Option<crate::arte::document::Key>,
+    pub item: Option<crate::items::Key>,
+    pub learn_on_victory: Option<Arte>,
 }
 
 impl Finisher {
     /// Hidden commands need prepared actions even before the character learns them.
-    pub(crate) fn required_artes(&self) -> impl Iterator<Item = &crate::arte::document::Key> {
+    pub(crate) fn required_artes(&self) -> impl Iterator<Item = &Arte> {
         let (input, training) = match &self.trigger {
-            FinisherTrigger::ChanceCast {
+            FinisherTrigger::Cast {
                 input,
                 required_uses,
                 ..
             } => (Some(input), Some(required_uses.keys())),
-            FinisherTrigger::OverlimitCast { input, .. }
-            | FinisherTrigger::OverlimitAttack { input, .. } => (Some(input), None),
-            FinisherTrigger::Buttons { .. } => (None, None),
+            FinisherTrigger::Martial(MartialTrigger::Overlimit { input, .. }) => {
+                (Some(input), None)
+            }
+            _ => (None, None),
         };
         std::iter::once(&self.output)
             .chain(&self.learn_on_victory)
@@ -104,37 +96,50 @@ impl Finisher {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(snake_case, strict)]
 pub enum FinisherTrigger {
-    ChanceCast {
-        input: crate::arte::document::Key,
-        required_uses: BTreeMap<crate::arte::document::Key, u16>,
+    Cast {
+        input: Arte,
+        required_uses: BTreeMap<Arte, u16>,
+        payment: CastReplacementTrigger,
+    },
+    #[serde(untagged)]
+    Martial(MartialTrigger),
+}
+
+#[symphonia_script::asset(snake_case, strict, Copy)]
+pub enum CastReplacementTrigger {
+    Chance {
         one_in: u16,
     },
-    OverlimitCast {
-        input: crate::arte::document::Key,
-        uses: u16,
+    /// Consume Over Limit when the replacement starts its release.
+    SpendOverlimit,
+}
+
+/// Resolve named command inputs and the optional blocking actor once at entry.
+/// A form supplies links, while a character profile supplies native activations.
+#[symphonia_script::asset(snake_case, strict, omit_none, PartialEq, symphonia_script::TryMap)]
+pub enum MartialTrigger<A = Arte, B = Option<(crate::characters::Key, crate::items::Key)>> {
+    Replace(Vec<A>),
+    FollowUp {
+        after: Vec<A>,
+        #[serde(default)]
+        hold_attack: bool,
     },
-    OverlimitAttack {
-        input: crate::arte::document::Key,
+    Overlimit {
+        input: A,
         uses: u16,
         condition: FinisherCondition,
     },
-    /// Hold Attack, Technique and Guard together.
     Buttons {
         hp_below_percent: u8,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         weapon: Option<crate::items::Key>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        item: Option<crate::items::Key>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        unless_equipped: Option<(crate::characters::Key, crate::items::Key)>,
+        #[serde(default)]
+        unless_equipped: B,
     },
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq)]
 pub enum FinisherCondition {
     Charged,
     LastSurvivorStrongCharge { maximum_hp_percent: u8 },
@@ -142,62 +147,41 @@ pub enum FinisherCondition {
     GroundAntiAirAerialCombo,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse(continuation, buffer_aerial_input), omit_none, strict)]
 pub struct Normal {
     pub action: crate::action::Key,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub continuation: crate::battle_normal::document::Choices,
     /// Read follow-up inputs as aerial directions even before this attack lifts off.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub buffer_aerial_input: bool,
     pub reach: [u16; 2],
     /// A second combo decision on the same attack timeline.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_retry_at: Option<u16>,
 }
 impl Resource for Character {
-    const FAMILY: &'static str = "battle-profile";
-    const ROOT: &'static str = "battle/profiles";
-    const ENTRY: &'static str = "profile.jsonc";
+    resource_paths!("battle-profile", "battle/profiles", "profile.jsonc");
     fn validate(&self) -> Result<()> {
         self.combat.validate()?;
         self.body_collider.validate()?;
         self.companion_tactics.validate()?;
-        ensure!(
-            crate::battle_normal::document::Role::ALL
-                .iter()
-                .all(|role| self.normal_attacks.contains_key(role)),
-            "battle profile requires every directional normal role"
-        );
-        ensure!(
-            self.item_use_offset.iter().all(|v| v.is_finite()),
-            "invalid item-use offset"
-        );
-        Ok(())
+        crate::battle_normal::document::Role::ALL
+            .iter()
+            .all(|role| self.normal_attacks.contains_key(role))
+            .require("battle profile requires every directional normal role")?;
+        self.item_use_offset
+            .iter()
+            .all(|v| v.is_finite())
+            .require("invalid item-use offset")
     }
     fn validate_links(&self, owner: &ProfileKey, library: &crate::library::Library) -> Result<()> {
-        crate::resources::property(
-            "$[\"contact_sound\"]",
-            sound::require_role(library, &self.contact_sound, sound::Role::Effect),
-        )?;
-        if let Some(guard) = &self.special_guard {
-            crate::resources::property(
-                "$[\"special_guard\"][\"sound\"]",
-                sound::require_role(library, &guard.sound, sound::Role::Effect),
-            )?;
-        }
         for (role, normal) in &self.normal_attacks {
-            let action = library
-                .catalogue::<crate::action::Definition>()?
-                .get(&normal.action)?;
-            ensure!(
-                matches!(
-                    action.execution,
-                    crate::action::Execution::Martial(_) | crate::action::Execution::Normal { .. }
-                ),
-                "profile {owner} normal {role:?} requires a normal or martial action"
-            );
+            let action = library.entry(&normal.action)?;
+            matches!(
+                action.execution,
+                crate::action::Execution::Martial(_) | crate::action::Execution::Normal { .. }
+            )
+            .require_with(|| {
+                format!("profile {owner} normal {role:?} requires a normal or martial action")
+            })?;
         }
         use crate::action::Execution;
         let artes = library.catalogue::<crate::arte::document::Entry>()?;
@@ -206,99 +190,64 @@ impl Resource for Character {
         for (index, rule) in self.finishers.iter().enumerate() {
             for key in rule.required_artes() {
                 let arte = artes.get(key)?;
-                ensure!(
-                    !matches!(actions.get(&arte.action)?.execution, Execution::Unavailable),
-                    "profile {owner} finishers[{index}] requires {key}, but {} is unavailable",
-                    arte.action
-                );
+                (!matches!(actions.get(&arte.action)?.execution, Execution::Unavailable)).require_with(|| format!("profile {owner} finishers[{index}] requires {key}, but {} is unavailable", arte.action))?;
             }
             let output = artes.get(&rule.output)?;
             if let Some((previous, reward)) =
                 rewards.insert(&rule.output, (index, &rule.learn_on_victory))
             {
-                ensure!(
-                    reward == &rule.learn_on_victory,
-                    "profile {owner} finishers[{previous}] and finishers[{index}] disagree on learn_on_victory for {}",
-                    rule.output
-                );
+                (reward == &rule.learn_on_victory).require_with(|| format!("profile {owner} finishers[{previous}] and finishers[{index}] disagree on learn_on_victory for {}", rule.output))?;
             }
-            ensure!(
-                output.rules.capabilities.family == Some(crate::arte::ArteFamily::Finisher)
-                    && output.rules.capabilities.spell
-                        == matches!(
-                            rule.trigger,
-                            FinisherTrigger::OverlimitCast { .. }
-                                | FinisherTrigger::ChanceCast { .. }
-                        ),
-                "profile {owner} has incompatible finisher {}",
-                rule.output
-            );
-            ensure!(
-                rule.learn_on_victory.is_none() || !output.rules.capabilities.spell,
-                "only martial finishers grant an arte on victory"
-            );
-            if let FinisherTrigger::OverlimitAttack {
-                condition:
-                    FinisherCondition::LastSurvivorStrongCharge { maximum_hp_percent }
-                    | FinisherCondition::LowHp { maximum_hp_percent },
-                ..
-            } = rule.trigger
-            {
-                ensure!(
-                    (1..=100).contains(&maximum_hp_percent),
-                    "profile {owner} finishers[{index}] for {} requires maximum_hp_percent in 1..=100",
-                    rule.output
-                );
-            }
+            use FinisherTrigger::{Cast, Martial};
+            use MartialTrigger::{Buttons, Overlimit};
+            let spell = output.rules.capabilities.spell;
+            (output.rules.capabilities.family == Some(crate::arte::ArteFamily::Finisher)
+                && spell == matches!(rule.trigger, Cast { .. }))
+            .require_with(|| {
+                format!("profile {owner} has incompatible finisher {}", rule.output)
+            })?;
+            (rule.learn_on_victory.is_none() || !spell)
+                .require("only martial finishers grant an arte on victory")?;
             match &rule.trigger {
-                FinisherTrigger::ChanceCast {
+                Cast {
                     input,
                     required_uses,
-                    one_in,
+                    payment,
                 } => {
-                    ensure!(
-                        *one_in > 0
-                            && !required_uses.is_empty()
-                            && required_uses
-                                .values()
-                                .all(|uses| (1..=crate::arte::MAX_USES).contains(uses))
-                            && input != &rule.output
-                            && artes.get(input)?.rules.capabilities.spell,
-                        "profile {owner} finishers[{index}] has invalid cast replacement for {}",
-                        rule.output
-                    );
+                    let valid = match payment {
+                        CastReplacementTrigger::Chance { one_in } => *one_in > 0,
+                        CastReplacementTrigger::SpendOverlimit => {
+                            required_uses.len() == 1 && required_uses.contains_key(input)
+                        }
+                    };
+                    (valid && !required_uses.is_empty() && required_uses.values().all(|uses| (1..=crate::arte::MAX_USES).contains(uses)) && input != &rule.output && artes.get(input)?.rules.capabilities.spell).require_with(|| format!("profile {owner} finishers[{index}] has invalid cast replacement for {}", rule.output))?;
                 }
-                FinisherTrigger::OverlimitCast { input, uses }
-                | FinisherTrigger::OverlimitAttack { input, uses, .. } => {
-                    ensure!(
-                        (1..=crate::arte::MAX_USES).contains(uses)
-                            && input != &rule.output
-                            && artes.get(input)?.rules.capabilities.spell
-                                == output.rules.capabilities.spell,
-                        "invalid finisher prerequisite for {}",
-                        rule.output
-                    );
+                Martial(Overlimit {
+                    input,
+                    uses,
+                    condition,
+                }) => {
+                    ((1..=crate::arte::MAX_USES).contains(uses)
+                        && input != &rule.output
+                        && !artes.get(input)?.rules.capabilities.spell)
+                        .require_with(|| {
+                            format!("invalid finisher prerequisite for {}", rule.output)
+                        })?;
+                    if let FinisherCondition::LastSurvivorStrongCharge { maximum_hp_percent }
+                    | FinisherCondition::LowHp { maximum_hp_percent } = condition
+                    {
+                        (1..=100).contains(maximum_hp_percent).require_with(|| format!("profile {owner} finishers[{index}] for {} requires maximum_hp_percent in 1..=100", rule.output))?;
+                    }
                 }
-                FinisherTrigger::Buttons {
-                    hp_below_percent,
-                    weapon,
-                    item,
-                    unless_equipped,
-                } => {
-                    ensure!(
-                        (1..=100).contains(hp_below_percent),
-                        "invalid finisher HP threshold"
-                    );
-                    let items = library.catalogue::<crate::items::Entry>()?;
-                    for key in weapon.iter().chain(item) {
-                        items.get(key)?;
-                    }
-                    if let Some((character, key)) = unless_equipped {
-                        library
-                            .catalogue::<crate::characters::Entry>()?
-                            .get(character)?;
-                        items.get(key)?;
-                    }
+                Martial(Buttons {
+                    hp_below_percent, ..
+                }) => {
+                    (1..=100)
+                        .contains(hp_below_percent)
+                        .require("invalid finisher HP threshold")?;
+                }
+                Martial(_) => {
+                    anyhow::bail!("profile {owner} finishers[{index}] requires a profile trigger")
                 }
             }
         }
@@ -307,8 +256,7 @@ impl Resource for Character {
 }
 use crate::strategy::{PositionStrategy, TechniqueStrategy};
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy)]
 pub struct Strategy {
     pub target: TargetPolicy,
     pub techniques: TechniqueStrategy,
@@ -317,10 +265,9 @@ pub struct Strategy {
 
 impl Strategy {
     pub fn from_ids([target, techniques, position]: [u8; 3]) -> Result<Self> {
-        ensure!(
-            (1..=8).contains(&target),
-            "invalid party targeting strategy"
-        );
+        (1..=8)
+            .contains(&target)
+            .require("invalid party targeting strategy")?;
         Ok(Self {
             target: target.try_into()?,
             techniques: techniques.try_into()?,
@@ -347,8 +294,7 @@ impl Strategy {
 pub use profile::CompanionLimits as Limits;
 
 /// Eight element-specific contact cues; neutral contacts belong to each character.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, array)]
 pub struct ContactSounds<A = u8> {
     pub water: A,
     pub wind: A,
@@ -360,38 +306,7 @@ pub struct ContactSounds<A = u8> {
     pub darkness: A,
 }
 
-impl<A> From<[A; 8]> for ContactSounds<A> {
-    fn from([water, wind, fire, earth, lightning, ice, light, darkness]: [A; 8]) -> Self {
-        Self {
-            water,
-            wind,
-            fire,
-            earth,
-            lightning,
-            ice,
-            light,
-            darkness,
-        }
-    }
-}
-
-impl<A> From<ContactSounds<A>> for [A; 8] {
-    fn from(v: ContactSounds<A>) -> Self {
-        [
-            v.water,
-            v.wind,
-            v.fire,
-            v.earth,
-            v.lightning,
-            v.ice,
-            v.light,
-            v.darkness,
-        ]
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, array)]
 pub struct RescueNames {
     pub angel_tear: String,
     pub revive: String,
@@ -400,100 +315,47 @@ pub struct RescueNames {
     pub reverse_doll: String,
 }
 
-impl From<[String; 5]> for RescueNames {
-    fn from(
-        [
-            angel_tear,
-            revive,
-            resurrect,
-            resurrection_ring,
-            reverse_doll,
-        ]: [String; 5],
-    ) -> Self {
-        Self {
-            angel_tear,
-            revive,
-            resurrect,
-            resurrection_ring,
-            reverse_doll,
-        }
-    }
-}
-
-impl From<RescueNames> for [String; 5] {
-    fn from(v: RescueNames) -> Self {
-        [
-            v.angel_tear,
-            v.revive,
-            v.resurrect,
-            v.resurrection_ring,
-            v.reverse_doll,
-        ]
-    }
-}
-
 impl Party {
     pub fn validate(&self) -> Result<()> {
         self.companion_positioning.validate()?;
         self.companion_normal_selection.validate()?;
-        ensure!(
-            TechniqueStrategy::ALL
-                .iter()
-                .all(|key| self.technique_strategies.contains_key(key)),
-            "party strategies require every technique policy"
-        );
+        TechniqueStrategy::ALL
+            .iter()
+            .all(|key| self.technique_strategies.contains_key(key))
+            .require("party strategies require every technique policy")?;
         for value in self.technique_strategies.values() {
             value.validate()?;
         }
-        ensure!(
-            TargetPolicy::PARTY.iter().all(|key| self
-                .target_strategies
-                .get(key)
-                .is_some_and(|v| TargetPolicy::PARTY.contains(v))),
-            "party strategies require all living-opponent handlers"
-        );
-        Ok(())
+        TargetPolicy::PARTY
+            .iter()
+            .all(|key| {
+                self.target_strategies
+                    .get(key)
+                    .is_some_and(|v| TargetPolicy::PARTY.contains(v))
+            })
+            .require("party strategies require all living-opponent handlers")
     }
     pub(crate) fn validate_links(
         &self,
-        path: &str,
+        _path: &str,
         library: &crate::library::Library,
     ) -> Result<()> {
-        for key in <[sound::Key; 8]>::from(self.elemental_contact_sounds.clone()) {
-            for property in
-                library.reference_properties(path, &key, "$[\"elemental_contact_sounds\"]")
-            {
-                crate::resources::property(
-                    property,
-                    crate::sound::require_role(library, &key, sound::Role::Effect),
-                )?;
-            }
-        }
-        for (weapon, key) in &self.weapon_contact_sounds {
-            let item = library.catalogue::<crate::items::Entry>()?.get(weapon)?;
-            ensure!(
-                item.category.equipment_kind() == Some(symphonia_constants::EquipmentClass::Weapon),
-                "contact sound requires a weapon, found {weapon}"
-            );
-            sound::require_role_at(
-                library,
-                path,
-                "$[\"weapon_contact_sounds\"]",
-                key,
-                sound::Role::Effect,
-            )?;
+        for weapon in self.weapon_contact_sounds.keys() {
+            let item = library.entry(weapon)?;
+            (item.category.equipment_kind() == Some(symphonia_constants::EquipmentClass::Weapon))
+                .require_with(|| format!("contact sound requires a weapon, found {weapon}"))?;
         }
         if let Some(policy) = &self.affinity_voice {
-            ensure!(
-                !policy.among.contains(&policy.center)
-                    && policy
-                        .among
-                        .iter()
-                        .collect::<std::collections::BTreeSet<_>>()
-                        .len()
-                        == policy.among.len(),
-                "affinity voice cohort must contain distinct characters apart from its center"
-            );
+            (!policy.among.contains(&policy.center)
+                && policy
+                    .among
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    == policy.among.len())
+            .require(
+                "affinity voice cohort must contain distinct characters apart from its center",
+            )?;
         }
         Ok(())
     }

@@ -1,0 +1,144 @@
+//! Shared melee and Pinion handlers dispatch by action member, independent of
+//! the catalogue row or the character executing the attack.
+use super::{Attack, Callback, HitRules, projectile_hit, schedule};
+use crate::prelude::*;
+use resonance_content::{
+    battle_conditions::{Duration, RecoveryKind},
+    battle_martial::{CallbackProjectile, CycloneCapture, Seal, SealChance},
+    battle_profile::Size,
+};
+
+pub(super) fn attach(
+    script: &Callback<'_>,
+    rules: HitRules<'_>,
+    projectiles: &[u8],
+    attack: &mut Attack,
+) -> Result<()> {
+    let image = script.image;
+    let member = script.member;
+    let code = script.code;
+    // Only one of the three action members emits a Pinion.
+    // All three apply the same melee effect.
+    let pinion = member <= 71 && member == u16::from(code[0x16]);
+    let projectile = |shot: &schedule::Launch| -> Result<_> {
+        let row =
+            crate::le::chunk::<400>(projectiles, shot.offset).context("missing seal projectile")?;
+        Ok((
+            shot.age,
+            CallbackProjectile {
+                hit: projectile_hit(rules, shot.hit, row)?,
+                member: u16::try_from(shot.offset / 400)?,
+            },
+        ))
+    };
+    attack.callbacks.seal = Some(match member {
+        63..=71 => {
+            let projectile = pinion
+                .then(|| projectile(&script.launches()?[0]))
+                .transpose()?;
+            stat(script, projectile)?
+        }
+        72 | 73 => drain(script)?,
+        77 => Seal::RecoveryDown {
+            at: script.age(code.len())?,
+            effects: [
+                script.initializer[0x42].into(),
+                script.initializer[0x89].into(),
+            ],
+            duration: Duration {
+                ticks: half(code, 0x30)?,
+                prolonged: half(code, 0x53)?,
+            },
+        },
+        80 => {
+            let shots = script.launches()?;
+            let [opening, finisher] = shots.as_slice() else {
+                bail!("missing Cyclone Seal launches")
+            };
+            let sizes = [Size::Small, Size::Medium, Size::Large, Size::Huge];
+            let size = usize::from(code[0x32]);
+            Seal::Cyclone {
+                marker: script.initializer[0x72].into(),
+                capture: CycloneCapture {
+                    radius: image.double_as_float(word(code, 0x63)?)?,
+                    resisted_from: *lookup!(sizes[size] => "unknown Cyclone size")?,
+                },
+                projectiles: [projectile(opening)?, projectile(finisher)?],
+                effects: [code[0x102].into(), code[0x17a].into()],
+            }
+        }
+        _ => unreachable!(),
+    });
+    Ok(())
+}
+
+fn stat(script: &Callback<'_>, pinion: Option<(u16, CallbackProjectile)>) -> Result<Seal> {
+    let code = script.code;
+    // Melee and projectile contacts share the final status effect.
+    // Read its stat, magnitude and timers from that shared definition.
+    let apply = (script.address + 0x134).wrapping_add(word(code, 0x130)?);
+    let helper = script.image.slice(apply, 0xa0)?;
+    let call = schedule::calls(helper, apply, 0x43d350)
+        .next()
+        .context("missing seal status helper")?;
+    let effect = match helper[0x40] {
+        0x68 => half(helper, 0x41)?,
+        0x6a => helper[0x41].into(),
+        _ => bail!("unknown seal effect selector"),
+    };
+    // The Absolute branch sets success directly. Both other branches
+    // compare random % 100 + luck / divisor to a threshold.
+    let chance = if script.member == u16::from(code[0x105]) {
+        None
+    } else {
+        let threshold = if pinion.is_some() {
+            code[0x116]
+        } else {
+            code[0xfd]
+        };
+        Some(SealChance {
+            base_percent: u16::from(100 - threshold),
+            luck_divisor: super::luck_divisor(word(code, 0xce)?, code[0xd6])?,
+        })
+    };
+    Ok(Seal::Stat {
+        at: script.age(code.len())?,
+        condition: crate::battle_party_native::hit_condition(word(helper, call - 6)?)?,
+        percent: i16::from(helper[call - 10] as i8),
+        duration: Duration {
+            ticks: half(helper, call - 0x32)?,
+            prolonged: half(helper, call - 0x14)?,
+        },
+        effect,
+        chance,
+        pinion,
+    })
+}
+
+fn drain(script: &Callback<'_>) -> Result<Seal> {
+    let code = script.code;
+    let vital = script
+        .calls(0x44e040)
+        .next()
+        .context("missing drain display")?;
+    let skill = script
+        .calls(0x442d90)
+        .next()
+        .context("missing drain EX check")?;
+    // The drain percentage is one plus a power of two, optionally doubled.
+    // Multiply the damage by that percentage before integer division by 100.
+    let mut percent = 1 + (1 << (code[0x3c] >> 6));
+    if code[0x3d..0x3f] == [0x03, 0xc9] {
+        percent *= 2;
+    }
+    Ok(Seal::Drain {
+        at: script.age(code.len())?,
+        vital: match code[vital - 3] {
+            0 => RecoveryKind::Hp,
+            1 => RecoveryKind::Tp,
+            _ => bail!("unknown seal vital"),
+        },
+        percent,
+        ex_bonus: code[skill + 14].into(),
+    })
+}

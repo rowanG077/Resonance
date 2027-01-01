@@ -1,30 +1,38 @@
 //! Bevy lifecycle adapter. Source initialization, mixing and destruction run on
 //! one worker. Bevy's audio-device plugin is never installed.
-use anyhow::{Context as ContextExt, Result, ensure};
+use crate::prelude::*;
+use anyhow::{Context as ContextExt, Result};
 use bevy::prelude::*;
-use resonance_playback::Decodable;
-use resonance_playback::{Control, Handle as PlaybackHandle, Mixer, Output, Suspended, Worker};
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, Instant},
+use resonance_audio::playback::{Callback, Clock, Decodable, device::Device as Endpoint};
+use resonance_audio::playback::{
+    Control, Handle as PlaybackHandle, Mixer, Output, Suspended, Worker,
 };
+use std::sync::{Condvar, Mutex};
 
+/// Own the pending decoder directly. Attachment transfers it to the mixer and
+/// leaves the typed component as the scene's lifetime marker for its sink.
 #[derive(Component)]
-#[require(PlaybackSettings)]
-pub(super) struct Player<T: Asset>(pub bevy::asset::Handle<T>);
-
-#[derive(Component, Clone, Copy, Default)]
-pub(super) struct PlaybackSettings {
+pub(super) struct Player<T: Send + Sync + 'static> {
+    pub source: Option<T>,
     pub paused: bool,
 }
-impl PlaybackSettings {
-    pub const ONCE: Self = Self { paused: false };
+impl<T: Send + Sync + 'static> Player<T> {
+    pub fn new(source: T) -> Self {
+        Self {
+            source: Some(source),
+            paused: false,
+        }
+    }
+    #[cfg(test)]
+    pub fn attached() -> Self {
+        Self {
+            source: None,
+            paused: false,
+        }
+    }
 }
 
-#[derive(Component)]
+#[derive(Component, Deref)]
 pub(super) struct Sink(pub PlaybackHandle);
 
 /// Short-lived sources can play alongside the field or a suspended battle.
@@ -32,15 +40,6 @@ pub(super) struct Sink(pub PlaybackHandle);
 #[derive(Resource)]
 pub(super) struct OutputMixer(pub Control);
 impl Sink {
-    pub fn pause(&self) {
-        self.0.pause();
-    }
-    pub fn play(&self) {
-        self.0.play();
-    }
-    pub fn empty(&self) -> bool {
-        self.0.empty()
-    }
     pub fn position(&self) -> Duration {
         self.0.position()
     }
@@ -52,18 +51,46 @@ impl Drop for Sink {
 }
 // CPAL's platform stream need not be Sync. It belongs to Bevy's main thread.
 pub(super) struct Device {
-    stream: Option<resonance_audio_device::Stream>,
-    clocked_sink: Option<ClockedSink>,
+    stream: Option<resonance_audio::playback::device::Stream>,
+    clocked_sink: Option<Deadline>,
     worker: Option<Worker>,
     suspended: Option<Suspended>,
-    pending_device: Option<resonance_audio_device::Device>,
+    pending_device: Option<Endpoint>,
     retry: Instant,
-    resume_game: bool,
-    recovering: bool,
     pub silent: bool,
     control: Control,
     output: Arc<Output>,
     report: Instant,
+}
+/// A lost device holds the simulation until a replacement is running. The
+/// player can still change their own pause while the output is unavailable.
+#[derive(Resource)]
+pub(super) struct Recovery {
+    preserve_pause: bool,
+}
+impl Recovery {
+    fn player_paused(world: &World) -> bool {
+        world
+            .get_resource::<super::testing::Controls>()
+            .is_some_and(|controls| controls.paused)
+    }
+
+    pub(super) fn begin(world: &mut World) {
+        // Standalone previews can have a paused clock without player controls.
+        let preserve_pause =
+            world.resource::<Time<Virtual>>().is_paused() && !Self::player_paused(world);
+        world.insert_resource(Self { preserve_pause });
+        world.resource_mut::<Time<Virtual>>().pause();
+    }
+
+    pub(super) fn finish(world: &mut World) {
+        let recovery = world
+            .remove_resource::<Self>()
+            .expect("audio recovery missing");
+        if !recovery.preserve_pause && !Self::player_paused(world) {
+            world.resource_mut::<Time<Virtual>>().unpause();
+        }
+    }
 }
 impl Drop for Device {
     fn drop(&mut self) {
@@ -87,40 +114,16 @@ pub(super) fn install_preview(app: &mut App) -> Result<Control> {
 
 fn open_device(silent: bool) -> Result<Device> {
     info!("Opening default audio output; silent={silent}");
-    let device = resonance_audio_device::Device::default_output()
-        .context("selecting default audio device")?;
+    let device = Endpoint::default_output().context("selecting default audio device")?;
     info!("Selected audio device: {:?}", device.description);
     let output = device.output();
-    let (control, mixer) = Mixer::new(output.clock.clone());
-    let converter = resonance_media::output::Resampler::new(device.description.rate)?;
-    let worker = Worker::start(mixer, Box::new(converter), output.clone())?;
-    let start = Instant::now();
-    while !output.ready() {
-        output.check()?;
-        ensure!(
-            start.elapsed() < Duration::from_secs(10),
-            "audio priming timed out"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    let mut device_state = Device::prime(output.clone(), device.description.rate, silent, "audio")?;
     let stream = device
         .start(output.clone(), silent)
         .with_context(|| format!("starting audio stream {:?}", device.description))?;
     info!("Audio output: {:?}; silent={silent}", device.description);
-    Ok(Device {
-        stream: Some(stream),
-        clocked_sink: None,
-        worker: Some(worker),
-        suspended: None,
-        pending_device: None,
-        retry: Instant::now(),
-        resume_game: false,
-        recovering: false,
-        silent,
-        control,
-        output,
-        report: Instant::now(),
-    })
+    device_state.stream = Some(stream);
+    Ok(device_state)
 }
 
 /// Consume the real mixer output at wall-clock cadence without opening a host
@@ -128,114 +131,149 @@ fn open_device(silent: bool) -> Result<Device> {
 pub(super) fn install_offscreen(app: &mut App) -> Result<()> {
     const RATE: u32 = 48_000;
     const PERIOD: usize = 512;
-    let output = Output::new(Arc::new(resonance_playback::Clock::new(RATE)), PERIOD);
-    let (control, mixer) = Mixer::new(output.clock.clone());
-    let converter = resonance_media::output::Resampler::new(RATE)?;
-    let worker = Worker::start(mixer, Box::new(converter), output.clone())?;
-    let start = Instant::now();
-    while !output.ready() {
-        output.check()?;
-        ensure!(
-            start.elapsed() < Duration::from_secs(10),
-            "offscreen audio priming timed out"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    let clocked_sink = ClockedSink::start(output.clone(), RATE, PERIOD)?;
-    app.insert_non_send(Device {
-        stream: None,
-        clocked_sink: Some(clocked_sink),
-        worker: Some(worker),
-        suspended: None,
-        pending_device: None,
-        retry: Instant::now(),
-        resume_game: false,
-        recovering: false,
-        silent: true,
-        control,
-        output,
-        report: Instant::now(),
-    });
+    let output = Output::new(Arc::new(Clock::new(RATE)), PERIOD);
+    let mut device = Device::prime(output.clone(), RATE, true, "offscreen audio")?;
+    let mut callback = Callback::new(output, true);
+    let mut samples = [0_f32; PERIOD * 2];
+    let mut frames = 0_u64;
+    let mut origin = None;
+    device.clocked_sink = Some(Deadline::start(
+        "resonance-muted-clock",
+        Some(Instant::now()),
+        move || {
+            // Start the sample clock on the first worker callback. Scheduler
+            // delays before launch must never turn into catch-up audio.
+            let start = *origin.get_or_insert_with(Instant::now);
+            callback.render(&mut samples, 2, Duration::ZERO, |v| v);
+            frames += PERIOD as u64;
+            Some(start + Duration::from_secs_f64(frames as f64 / f64::from(RATE)))
+        },
+    )?);
+    app.insert_non_send(device);
     app.add_systems(Last, (update, super::movie::pacing::update).chain());
     info!("Offscreen audio uses a clocked muted sink at {RATE} Hz; no host device");
     Ok(())
 }
 
-struct ClockedSink {
-    stopped: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+/// A replaceable deadline for the Winit wakeup or a periodic offscreen
+/// callback. No stale wakeups accumulate, even when a movie is paused.
+pub(crate) struct Deadline {
+    clock: Arc<(Mutex<Alarm>, Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
-impl ClockedSink {
-    fn start(output: Arc<Output>, rate: u32, period: usize) -> Result<Self> {
-        let stopped = Arc::new(AtomicBool::new(false));
-        let stop = stopped.clone();
-        let thread = std::thread::Builder::new()
-            .name("resonance-muted-clock".into())
+
+#[derive(PartialEq)]
+enum Alarm {
+    At(Option<Instant>),
+    Stop,
+}
+impl Deadline {
+    pub(super) fn start(
+        name: &str,
+        first: Option<Instant>,
+        mut fire: impl FnMut() -> Option<Instant> + Send + 'static,
+    ) -> Result<Self> {
+        let clock = Arc::new((Mutex::new(Alarm::At(first)), Condvar::new()));
+        let timer = clock.clone();
+        let worker = std::thread::Builder::new()
+            .name(name.into())
             .spawn(move || {
-                let mut callback = resonance_playback::Callback::new(output, true);
-                let mut samples = vec![0_f32; period * 2];
-                let start = Instant::now();
-                let mut frames = 0_u64;
-                while !stop.load(Ordering::Acquire) {
-                    let deadline = start + Duration::from_secs_f64(frames as f64 / f64::from(rate));
-                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-                    if stop.load(Ordering::Acquire) {
-                        break;
+                let (alarm, changed) = &*timer;
+                let mut state = alarm.lock().unwrap();
+                while let Alarm::At(next) = *state {
+                    let Some(at) = next else {
+                        state = changed.wait(state).unwrap();
+                        continue;
+                    };
+                    if let Some(wait) = at.checked_duration_since(Instant::now()) {
+                        state = changed.wait_timeout(state, wait).unwrap().0;
+                        continue;
                     }
-                    callback.render(&mut samples, 2, Duration::ZERO, |v| v);
-                    frames += period as u64;
+                    *state = Alarm::At(None);
+                    drop(state);
+                    let next = fire();
+                    state = alarm.lock().unwrap();
+                    // Respect any replacement or shutdown received during the callback.
+                    if *state == Alarm::At(None) {
+                        *state = Alarm::At(next);
+                    }
                 }
             })?;
         Ok(Self {
-            stopped,
-            thread: Some(thread),
+            clock,
+            worker: Some(worker),
         })
     }
-}
-impl Drop for ClockedSink {
-    fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+
+    pub(super) fn schedule(&self, at: Option<Instant>) {
+        let (alarm, changed) = &*self.clock;
+        let next = Alarm::At(at);
+        let mut current = alarm.lock().unwrap();
+        if *current != next {
+            *current = next;
+            changed.notify_one();
         }
     }
 }
-pub(super) fn attach<T: Asset + Decodable + Clone>(
+impl Drop for Deadline {
+    fn drop(&mut self) {
+        *self.clock.0.lock().unwrap() = Alarm::Stop;
+        self.clock.1.notify_one();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+pub(super) fn attach<T: Decodable + Send + Sync + 'static>(
     world: &mut World,
     control: &Control,
 ) -> Result<()> {
     let pending: Vec<_> = world
-        .query_filtered::<(Entity, &Player<T>, &PlaybackSettings), Without<Sink>>()
-        .iter(world)
-        .map(|(entity, player, settings)| (entity, player.0.clone(), settings.paused))
+        .query_filtered::<(Entity, &mut Player<T>), Without<Sink>>()
+        .iter_mut(world)
+        .filter_map(|(entity, mut player)| Some((entity, player.source.take()?, player.paused)))
         .collect();
-    for (entity, asset, paused) in pending {
-        let asset = world
-            .resource::<Assets<T>>()
-            .get(&asset)
-            .context("audio source asset missing")?
-            .clone();
-        let handle = control.play(paused, move || {
-            use resonance_playback::Source;
-            let source = asset.decoder();
-            ensure!(
-                source.sample_rate().get() == resonance_playback::SOURCE_RATE
-                    && source.channels().get() == 2,
-                "source must be cooked to the native stereo mix rate"
-            );
-            Ok(Box::new(source))
-        })?;
+    for (entity, source, paused) in pending {
+        let handle = control.attach(paused, source)?;
         world.entity_mut(entity).insert(Sink(handle));
     }
     Ok(())
 }
+
 impl Device {
+    fn prime(output: Arc<Output>, rate: u32, silent: bool, label: &str) -> Result<Self> {
+        let (control, mixer) = Mixer::new(output.clock.clone());
+        let converter = resonance_media::output::Resampler::new(rate)?;
+        let worker = Worker::start(mixer, Box::new(converter), output.clone())?;
+        let start = Instant::now();
+        while !output.ready() {
+            output.check()?;
+            (start.elapsed() < Duration::from_secs(10))
+                .require_with(|| format!("{label} priming timed out"))?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let now = Instant::now();
+        Ok(Self {
+            stream: None,
+            clocked_sink: None,
+            worker: Some(worker),
+            suspended: None,
+            pending_device: None,
+            retry: now,
+            silent,
+            control,
+            output,
+            report: now,
+        })
+    }
+
     fn poll(&mut self, world: &mut World) -> Result<()> {
         if self.clocked_sink.is_some() {
             return self.output.check();
         }
         let lost = self.output.diagnostics().device_lost > 0;
-        if lost && !self.recovering {
+        if lost && !world.contains_resource::<Recovery>() {
             warn!(
                 "Audio device lost; freezing playback and preparing to reconnect: {:?}",
                 self.output.diagnostics()
@@ -248,53 +286,46 @@ impl Device {
                     .context("audio worker missing")?
                     .suspend()?,
             );
-            self.resume_game = !world.resource::<Time<Virtual>>().is_paused();
-            world.resource_mut::<Time<Virtual>>().pause();
-            self.recovering = true;
+            Recovery::begin(world);
             self.retry = Instant::now() - Duration::from_secs(1);
         }
-        if self.recovering {
-            if self.suspended.is_some() && self.retry.elapsed() >= Duration::from_secs(1) {
-                self.retry = Instant::now();
-                if let Ok(device) = resonance_audio_device::Device::default_output() {
-                    let converter =
-                        resonance_media::output::Resampler::new(device.description.rate)?;
-                    let (worker, output) = self.suspended.take().unwrap().resume(
-                        device.description.rate,
-                        device.description.requested_frames.unwrap_or(2048) as usize,
-                        Box::new(converter),
-                    )?;
-                    self.worker = Some(worker);
-                    self.output = output;
-                    self.pending_device = Some(device);
-                }
+        if !world.contains_resource::<Recovery>() {
+            return self.output.check();
+        }
+        if self.suspended.is_some() && self.retry.elapsed() >= Duration::from_secs(1) {
+            self.retry = Instant::now();
+            let Ok(device) = Endpoint::default_output() else {
+                return Ok(());
+            };
+            let rate = device.description.rate;
+            let period = device.description.requested_frames.unwrap_or(2048) as usize;
+            let converter = resonance_media::output::Resampler::new(rate)?;
+            let suspended = self.suspended.take().unwrap();
+            let (worker, output) = suspended.resume(rate, period, Box::new(converter))?;
+            self.worker = Some(worker);
+            self.output = output;
+            self.pending_device = Some(device);
+        }
+        if self.pending_device.is_none() {
+            return Ok(());
+        }
+        self.output.check()?;
+        (self.retry.elapsed() < Duration::from_secs(10))
+            .require("replacement audio device priming timed out")?;
+        if !self.output.ready() {
+            return Ok(());
+        }
+        let device = self.pending_device.take().unwrap();
+        match device.start(self.output.clone(), self.silent) {
+            Ok(stream) => {
+                self.stream = Some(stream);
+                Recovery::finish(world);
+                info!("Audio device restored: {:?}", device.description);
             }
-            if self.pending_device.is_some() {
-                self.output.check()?;
-                ensure!(
-                    self.retry.elapsed() < Duration::from_secs(10),
-                    "replacement audio device priming timed out"
-                );
-                if self.output.ready() {
-                    let device = self.pending_device.take().unwrap();
-                    match device.start(self.output.clone(), self.silent) {
-                        Ok(stream) => {
-                            self.stream = Some(stream);
-                            self.recovering = false;
-                            if self.resume_game {
-                                world.resource_mut::<Time<Virtual>>().unpause();
-                            }
-                            info!("Audio device restored: {:?}", device.description);
-                        }
-                        Err(error) => {
-                            warn!("Audio replacement disappeared: {error:#}");
-                            self.suspended = Some(self.worker.take().unwrap().suspend()?);
-                        }
-                    }
-                }
+            Err(error) => {
+                warn!("Audio replacement disappeared: {error:#}");
+                self.suspended = Some(self.worker.take().unwrap().suspend()?);
             }
-        } else {
-            self.output.check()?;
         }
         Ok(())
     }
@@ -321,7 +352,7 @@ fn update(world: &mut World) {
     if let Err(error) = result {
         let error = error.context(format!(
             "recovering={}; pending device={:?}; output={:?}",
-            device.recovering,
+            world.contains_resource::<Recovery>(),
             device
                 .pending_device
                 .as_ref()
@@ -340,20 +371,10 @@ fn update(world: &mut World) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct Constant;
-    impl Iterator for Constant {
-        type Item = f32;
-        fn next(&mut self) -> Option<f32> {
-            Some(0.5)
-        }
-    }
-    impl resonance_playback::Source for Constant {
-        fn channels(&self) -> resonance_playback::ChannelCount {
-            resonance_playback::ChannelCount::new(2).unwrap()
-        }
-        fn sample_rate(&self) -> resonance_playback::SampleRate {
-            resonance_playback::SampleRate::new(resonance_playback::SOURCE_RATE).unwrap()
-        }
+    fn constant() -> Result<Box<dyn resonance_audio::playback::Source>> {
+        Ok(resonance_audio::playback::generated(std::iter::repeat(
+            [0.5; 2],
+        )))
     }
 
     #[test]
@@ -363,10 +384,7 @@ mod tests {
         let device = app.world().non_send::<Device>();
         assert!(device.stream.is_none() && device.pending_device.is_none());
         assert!(device.clocked_sink.is_some());
-        let handle = device
-            .control
-            .play(false, || Ok(Box::new(Constant)))
-            .unwrap();
+        let handle = device.control.play(false, constant).unwrap();
         let started = Instant::now();
         while handle.position() < Duration::from_millis(40) {
             assert!(
@@ -386,10 +404,7 @@ mod tests {
         app.init_resource::<Time<Virtual>>();
         install(&mut app, true).unwrap();
         let mut device = app.world_mut().remove_non_send::<Device>().unwrap();
-        let handle = device
-            .control
-            .play(false, || Ok(Box::new(Constant)))
-            .unwrap();
+        let handle = device.control.play(false, constant).unwrap();
         std::thread::sleep(Duration::from_millis(400));
         device.output.check().unwrap();
         let before = handle.position();
@@ -401,7 +416,7 @@ mod tests {
             device.output.device_error(false, true);
             let began = Instant::now();
             device.poll(app.world_mut()).unwrap();
-            while device.recovering {
+            while app.world().contains_resource::<Recovery>() {
                 assert!(
                     began.elapsed() < Duration::from_secs(10),
                     "device recovery timed out"
@@ -409,15 +424,13 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
                 device.poll(app.world_mut()).unwrap();
             }
-            assert!(device.stream.as_ref().unwrap().silent);
-            assert_eq!(
-                app.world().resource::<Time<Virtual>>().is_paused(),
-                already_paused
+            resonance_content::observe!(
+                device.stream.as_ref().unwrap().silent,
+                app.world().resource::<Time<Virtual>>().is_paused() => already_paused,
             );
             std::thread::sleep(Duration::from_millis(300));
             device.output.check().unwrap();
-            assert_eq!(handle.epoch, 1);
-            assert!(handle.position() > before);
+            resonance_content::observe!(handle.epoch => 1, handle.position() > before);
         }
         eprintln!(
             "Muted device recovery passed: {:?}",

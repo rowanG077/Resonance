@@ -1,6 +1,7 @@
 // Textured 2D quads of the native display-list renderer: final output
 // conversion and premultiplied artwork. Each draw carries its material's
 // constants.
+import resonance_presentation::fullscreen_vertex_shader::FullscreenVertexOutput;
 import resonance_presentation::native_frame::{draws, get_world_from_local, view};
 
 struct Vertex {
@@ -103,20 +104,8 @@ fn composite(in: VertexOutput) -> @location(0) vec4<f32> {
     return mix(scene, vec4<f32>(1.0), params.z) * params.x;
 }
 
-struct BlitOutput {
-    @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-};
-
-// One triangle covering the target, as Bevy's fullscreen vertex stage.
-@vertex
-fn fullscreen(@builtin(vertex_index) index: u32) -> BlitOutput {
-    let uv = vec2<f32>(f32(index >> 1u), f32(index & 1u)) * 2.0;
-    return BlitOutput(vec4<f32>(uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0), uv);
-}
-
 // Copy the scene kept before UI under the overlay pass.
 @fragment
-fn blit(in: BlitOutput) -> @location(0) vec4<f32> {
+fn blit(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     return textureSampleLevel(source, source_sampler, in.uv, 0.0);
 }

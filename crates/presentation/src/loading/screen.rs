@@ -1,11 +1,6 @@
 //! The loading screen must work before any game artwork or fonts arrive.
-use crate::{debug_font::glyph, native::Panel};
-use bevy::{
-    asset::RenderAssetUsages,
-    prelude::*,
-    render::render_resource::{Extent3d, TextureDimension, TextureFormat},
-    window::PrimaryWindow,
-};
+use crate::{debug_font::Bitmap, native::Panel};
+use bevy::{asset::RenderAssetUsages, prelude::*, window::PrimaryWindow};
 
 const LABEL: &str = "LOADING ASSETS";
 const WIDTH: usize = LABEL.len() * 8 - 3;
@@ -58,17 +53,9 @@ fn update(
 }
 
 fn frame(step: usize) -> Image {
-    let mut pixels = vec![[0_u8; 4]; WIDTH * HEIGHT];
+    let mut pixels = Bitmap::<WIDTH, HEIGHT>::new([0; 4]);
     let gold = [242, 222, 174, 255];
-    for (index, c) in LABEL.chars().enumerate() {
-        for (column, bits) in glyph(c).into_iter().enumerate() {
-            for row in 0..7 {
-                if bits & (1 << row) != 0 {
-                    pixels[(HEIGHT - 7 + row) * WIDTH + index * 8 + column] = gold;
-                }
-            }
-        }
-    }
+    pixels.text([0, HEIGHT - 7], LABEL, gold, 1, 8);
     for i in 0..DOTS {
         let angle = std::f32::consts::TAU * i as f32 / DOTS as f32;
         let center =
@@ -82,19 +69,9 @@ fn frame(step: usize) -> Image {
                 let distance = center.distance(Vec2::new(x as f32, y as f32));
                 let coverage = (1.5 + brightness - distance).clamp(0., 1.);
                 let alpha = (255. * brightness * brightness * coverage) as u8;
-                pixels[y * WIDTH + x] = [color[0], color[1], color[2], alpha];
+                pixels.put(x, y, [color[0], color[1], color[2], alpha]);
             }
         }
     }
-    Image::new(
-        Extent3d {
-            width: WIDTH as u32,
-            height: HEIGHT as u32,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        pixels.into_flattened(),
-        TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::RENDER_WORLD,
-    )
+    pixels.image(RenderAssetUsages::RENDER_WORLD)
 }

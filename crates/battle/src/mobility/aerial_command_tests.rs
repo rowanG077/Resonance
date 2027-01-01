@@ -1,260 +1,173 @@
 use super::*;
 use crate::TechniqueId;
-use crate::conditions::{Condition, ConditionSet};
-use crate::tests::step_idle;
-use crate::{RegalArteFamily, TechniqueCapabilities};
+use crate::conditions::Condition;
+use crate::{Ex, RegalArteFamily, TechniqueCapabilities};
 
-const DIVE: crate::ActionKey = crate::ActionKey(7);
-const GROUND: crate::ActionKey = crate::ActionKey(8);
+const DIVE: ActionKey = ActionKey(7);
+const GROUND: ActionKey = ActionKey(8);
 
 fn fixture(mode: Control) -> Battle {
     let mut prepared = prepared();
-    let setup = &mut prepared.resources.actor_setup;
-    setup[0].contact_recovery = true;
-    for _ in [DIVE, GROUND] {
-        prepared
-            .resources
-            .actions
-            .entries
-            .push(Arc::new(ActionDefinition {
-                normal: None,
-                execution: crate::ActionExecution::Attack(crate::tests::attack(90)),
-                tp_cost: 8,
-            }));
-    }
-    setup[0].techniques = [
+    let setup = &mut prepared.resources.actor_setup[PLAYER];
+    setup.contact_recovery = true;
+    setup.techniques.clear();
+    for (key, catalogue, family) in [
         (DIVE, 185, RegalArteFamily::Aerial),
         (GROUND, 176, RegalArteFamily::AntiAir),
-    ]
-    .map(|(action, catalogue, family)| crate::PreparedTechnique {
-        capabilities: TechniqueCapabilities {
+    ] {
+        let attack = ActionDefinition::attack(crate::tests::attack(90), 8);
+        assert_eq!(prepared.resources.actions.insert(attack), key);
+        let mut row = crate::tests::technique(key, catalogue);
+        row.capabilities = TechniqueCapabilities {
             regal_family: Some(family),
             target: crate::TechniqueTarget::Enemy,
             offensive: true,
             uses_weapon_reach: true,
             ..Default::default()
-        },
-        ..crate::tests::technique(action, catalogue)
-    })
-    .to_vec();
+        };
+        setup.techniques.push(row);
+    }
     prepared.actors[0].control = mode;
-    let prepared = prepared
-        .with_technique_learning_members(vec![crate::tests::counted_techniques(
-            ActorId(0),
-            &[176, 185],
-            &[(185, 49)],
-        )])
-        .unwrap();
+    let prepared = prepared.trained(PLAYER, &[176, 185], &[(185, 49)]).unwrap();
     let mut battle = prepared.finish().unwrap();
-    battle.set_task(
-        0,
-        crate::state::ActorTask::Mobility(Mobility::Jump { launched: true }),
-    );
+    battle.set_task(crate::ActorId(0), ActorTask::Mobility(Mobility::Jump));
     let owner = &mut battle.actors[0];
-    owner.position[1] = 200.;
-    owner.movement.vertical = -2.;
+    owner.set_vertical_motion(200., -2.);
     owner.movement.forward = 3.;
     owner.tp = 20;
     battle
 }
 
 fn buttons(attack: bool, technique: bool) -> BattleInput {
-    let button = |pressed| ButtonInput {
-        pressed,
-        held: pressed,
-        ..Default::default()
-    };
+    use crate::tests::button;
     BattleInput::from(ControlInput {
         attack: button(attack),
         technique: button(technique),
         assigned_arte: technique.then_some(TechniqueId(185)),
-        ..ControlInput::neutral(ActorId(0))
+        ..ControlInput::neutral(PLAYER)
     })
 }
 
+const OPPONENT: ActorId = ActorId(1);
+type Command = (Option<ActionKey>, u16, u16);
+const READY: Command = (None, 20, 49);
+const QUEUED: Command = (Some(DIVE), 20, 49);
+const SPENT: Command = (None, 12, 50);
+
 #[track_caller]
-fn assert_command(battle: &Battle, pending: Option<crate::ActionKey>, tp: u16, uses: u16) {
-    let actor = ActorId(0);
-    let target = pending.map(|_| ActorId(1));
-    assert_eq!(battle.pending_technique(actor), pending);
-    assert_eq!(battle.pending_technique_target(actor), target);
-    assert_eq!(
-        battle.pending_technique_issuer(actor),
-        pending.map(|_| crate::ControllerPort::One)
-    );
-    assert_eq!(battle.actors[0].tp, tp);
-    assert_eq!(battle.technique_uses(actor, TechniqueId(185)), Some(uses));
+fn command(b: &Battle) -> Command {
+    let order = b.pending_technique(PLAYER);
+    assert_eq!(b.pending_technique_target(PLAYER), order.map(|_| OPPONENT));
+    let port = order.map(|_| crate::ControllerPort::One);
+    assert_eq!(b.pending_technique_issuer(PLAYER), port);
+    (
+        order,
+        b.actors[PLAYER].tp,
+        b.technique_uses(PLAYER, TechniqueId(185)).unwrap(),
+    )
 }
 
-#[test]
-fn falling_queue_targets_the_live_opponent_and_pays_once() -> Result<()> {
-    for mode in [Control::Manual, Control::SemiAuto, Control::Auto] {
-        let mut battle = fixture(mode);
-        assert!(!battle.queue_technique_target(ActorId(0), DIVE, ActorId(0))?);
-        assert_command(&battle, None, 20, 49);
-        assert!(battle.queue_technique(ActorId(0), DIVE)?);
-        step_idle(&mut battle, 4)?;
-        let action = battle
-            .sequences()
-            .map(|(_, sequence)| sequence)
-            .find(|row| row.action == DIVE)
-            .unwrap();
-        assert_eq!(action.target, ActorId(1));
-        assert_command(&battle, None, 12, 50);
+#[derive(Debug)]
+enum DiveBlock {
+    Height(f32),
+    LowTp,
+    Curse,
+    Forgotten,
+}
+use DiveBlock::*;
+
+commands! {
+    falling_queue_targets_the_live_opponent_and_pays_once(
+        b[PLAYER] = fixture(mode); mode in [Manual, SemiAuto, Auto]
+    ) {
+        {} => [!b.queue_technique_target(PLAYER, DIVE, PLAYER)?, command(b) => READY];
+        {} => [b.queue_technique(PLAYER, DIVE)?];
+        Wait(4) => [
+            b.sequences().find(|s| s.action == DIVE).unwrap().target => OPPONENT,
+            command(b) => SPENT,
+        ];
     }
-    Ok(())
-}
-
-#[test]
-fn rejected_falling_queue_is_consumed_without_spending_tp() -> Result<()> {
-    for reason in 0..5 {
-        let mut battle = fixture(Control::Manual);
-        assert!(battle.queue_technique(ActorId(0), DIVE)?);
-        assert_command(&battle, Some(DIVE), 20, 49);
-        match reason {
-            0 => battle.actors[0].position[1] = 0.,
-            1 => battle.actors[0].tp = 7,
-            2 => {
-                battle.actors[0].conditions =
-                    crate::conditions::Conditions::new(crate::conditions::Layers {
-                        base: ConditionSet::of(&[Condition::Curse]),
-                        ..Default::default()
-                    })
+    rejected_falling_queue_is_consumed_without_spending_tp(b[PLAYER] = fixture(Manual)) {
+        {
+            for reason in [Height(0.), LowTp, Curse, Forgotten, Height(175.)] {
+                let mut dive = fixture(Manual);
+                assert!(dive.queue_technique(PLAYER, DIVE)?);
+                assert_eq!(command(&dive), QUEUED);
+                let owner = &mut dive.actors[PLAYER];
+                match reason {
+                    Height(y) => owner.position[1] = y,
+                    LowTp => owner.tp = 7,
+                    Curse => owner.conditions = crate::tests::base_condition(Condition::Curse),
+                    Forgotten => { dive.runtime[PLAYER].repertoire.training.as_mut().unwrap().forget(TechniqueId(185))?; }
+                }
+                let tp = owner.tp;
+                dive.idle()?;
+                assert_eq!(command(&dive), (None, tp, 49), "{reason:?}");
             }
-            3 => {
-                battle.learning_members[0].member.forget(TechniqueId(185))?;
+        } => [b.queue_technique(PLAYER, GROUND)?];
+        Tick => [b.pending_technique(PLAYER) => Some(GROUND)];
+    }
+    queued_dive_waits_for_descent_and_respects_menu_pause(b[PLAYER] = fixture(Manual)) {
+        {} => [b.queue_technique(PLAYER, DIVE)?];
+        { b.actors[PLAYER].movement.vertical = 5.; }
+        Tick [a] => [b.pending_technique(PLAYER) => Some(DIVE)];
+        { let position = a.position; } Pause [a] => [a.position => position];
+        { b.actors[PLAYER].movement.vertical = -1.; } Wait(3) => [command(b) => SPENT];
+    }
+    fresh_aerial_technique_starts_on_the_next_update_and_keeps_falling(b[PLAYER] = fixture(Manual)) {
+        { b.actors[PLAYER].position[1] = 175.001; }
+        buttons(true, true) -> selected[a] => [a.activity => Approaching, command(b) => READY];
+        Tick -> first[after] => [after.position[1] < a.position[1], command(b) => SPENT];
+        {
+            for frame in [&selected, &first] {
+                assert_cue!(not frame.cues, Cue::TechniqueLinked { .. });
             }
-            4 => battle.actors[0].position[1] = 175.,
-            _ => unreachable!(),
-        }
-        let tp = battle.actors[0].tp;
-        battle.step(BattleInput::default())?;
-        assert_command(&battle, None, tp, 49);
+            let seq = b.actor_sequence(PLAYER).unwrap();
+        } => [(seq.action, seq.age) => (DIVE, 1)];
+        Tick => [command(b) => SPENT];
     }
-    let mut other = fixture(Control::Manual);
-    assert!(other.queue_technique(ActorId(0), GROUND)?);
-    other.step(BattleInput::default())?;
-    assert_eq!(other.pending_technique(ActorId(0)), Some(GROUND));
-    Ok(())
-}
-
-#[test]
-fn queued_dive_waits_for_descent_and_respects_menu_pause() -> Result<()> {
-    let mut battle = fixture(Control::Manual);
-    assert!(battle.queue_technique(ActorId(0), DIVE)?);
-    battle.actors[0].movement.vertical = 5.;
-    battle.step(BattleInput::default())?;
-    assert_eq!(battle.pending_technique(ActorId(0)), Some(DIVE));
-    let position = battle.actors[0].position;
-    pause(&mut battle);
-    assert_eq!(battle.actors[0].position, position);
-    battle.actors[0].movement.vertical = -1.;
-    step_idle(&mut battle, 3)?;
-    assert_command(&battle, None, 12, 50);
-    Ok(())
-}
-
-#[test]
-fn fresh_aerial_technique_starts_on_the_next_update_and_keeps_falling() -> Result<()> {
-    let mut battle = fixture(Control::Manual);
-    battle.actors[0].position[1] = 175.001;
-    let selected = battle.step(buttons(true, true))?;
-    assert_eq!(selected.actors[0].activity, Activity::Approaching);
-    assert_command(&battle, None, 20, 49);
-
-    let first = battle.step(BattleInput::default())?;
-    let (_, sequence) = battle.runtime[0].task().action().unwrap();
-    assert_eq!((sequence.action, sequence.age), (DIVE, 1));
-    assert!(
-        selected
-            .cues
-            .iter()
-            .chain(&first.cues)
-            .all(|cue| !matches!(cue, Cue::TechniqueLinked { .. }))
-    );
-    assert!(first.actors[0].position[1] < selected.actors[0].position[1]);
-    assert_command(&battle, None, 12, 50);
-
-    battle.step(BattleInput::default())?;
-    assert_command(&battle, None, 12, 50);
-    Ok(())
-}
-
-#[test]
-fn ordinary_escape_keeps_eligible_fresh_jump_technique_admission() -> Result<()> {
-    for mode in [Control::Manual, Control::SemiAuto] {
-        let mut combat = fixture(mode);
-        let mut escaping = fixture(mode);
-        escaping.recognize_escape(false)?;
-        assert_eq!(
-            escaping.recognize_result(),
-            Some(crate::BattleResult::Escaped)
-        );
-        for tick in 0..4 {
-            let combat_frame = combat.step(buttons(false, tick == 0))?;
-            let escape_frame = escaping.step(buttons(false, tick == 0))?;
-            assert_eq!(escape_frame.actions, combat_frame.actions);
-            assert_eq!(escaping.activity(ActorId(0)), combat.activity(ActorId(0)));
-            assert_eq!(escaping.actors[0].position, combat.actors[0].position);
-        }
-        assert!(
-            escaping
-                .sequences()
-                .any(|(_, sequence)| sequence.action == DIVE)
-        );
-        assert_command(&escaping, None, 12, 50);
+    ordinary_escape_keeps_eligible_fresh_jump_technique_admission(
+        b[PLAYER] = fixture(mode); mode in [Manual, SemiAuto]
+    ) {
+        { b.recognize_escape(false)?; } => [b.recognize_result() => Some(crate::BattleResult::Escaped)];
+        {
+            let mut combat = fixture(mode);
+            for tick in 0..4 {
+                let input = buttons(false, tick == 0);
+                let normal = combat.step(input.clone())?;
+                let escaping = b.step(input)?;
+                resonance_content::observe!(format_args!("tick {tick}");
+                    escaping.actions => normal.actions;
+                    b.activity(PLAYER) => combat.activity(PLAYER);
+                    b.actors[PLAYER].position => combat.actors[PLAYER].position;
+                );
+            }
+        } => [b.has_sequence(DIVE), command(b) => SPENT];
     }
-    Ok(())
-}
-
-#[test]
-fn held_aerial_technique_does_not_execute_without_a_fresh_edge() -> Result<()> {
-    let mut battle = fixture(Control::Manual);
-    let mut input = buttons(false, false);
-    input.controllers[0].technique.held = true;
-    battle.step(input)?;
-    assert_eq!(battle.activity(ActorId(0)), Activity::Jumping);
-    assert_command(&battle, None, 20, 49);
-    Ok(())
-}
-
-#[test]
-fn rebound_allows_one_queued_aerial_technique_from_breakfall() {
-    for (enabled, tp, uses) in [(false, 20, 49), (true, 12, 50)] {
-        let mut battle = fixture(Control::Manual);
-        battle.actors[0].equipment.control_ex.rebound = enabled;
-        battle.set_task(
-            0,
-            crate::state::ActorTask::Mobility(crate::mobility::Mobility::Breakfall),
-        );
-        assert!(battle.queue_technique(ActorId(0), DIVE).unwrap());
-        let position = battle.actors[0].position;
-        let paused = pause(&mut battle);
-        assert_command(&battle, Some(DIVE), 20, 49);
-        assert_eq!(battle.actors[0].position, position);
-        assert!(
-            !paused
-                .cues
-                .iter()
-                .any(|cue| matches!(cue, Cue::Started { .. }))
-        );
-        let mut started = Vec::new();
-        for _ in 0..12 {
-            let frame = battle.step(BattleInput::default()).unwrap();
-            started.extend(frame.cues.iter().filter_map(|cue| match cue {
-                Cue::Started { action, actor, .. } if *actor == ActorId(0) => Some(*action),
-                _ => None,
-            }));
-        }
-        assert_command(&battle, None, tp, uses);
-        if enabled {
-            assert_eq!(started.len(), 1);
-            let action = battle.sequence(&started[0]).unwrap();
-            assert_eq!(action.action, DIVE);
-            assert_eq!(action.target, ActorId(1));
-        } else {
-            assert!(started.is_empty());
-            assert_eq!(battle.activity(ActorId(0)), Activity::Jumping);
-        }
+    held_aerial_technique_does_not_execute_without_a_fresh_edge(b[PLAYER] = fixture(Manual)) {
+        {
+            let mut input = buttons(false, false);
+            input.controllers[0].technique.held = true;
+        } input => [b.activity(PLAYER) => Jumping, command(b) => READY];
+    }
+    rebound_allows_one_queued_aerial_technique_from_breakfall(
+        b[PLAYER] = fixture(Manual); (enabled, expected) in [(false, READY), (true, SPENT)]
+    ) {
+        {
+            b.actors[PLAYER].equipment.ex.set(Ex::Rebound, enabled);
+            b.set_task(crate::ActorId(0), ActorTask::Mobility(Mobility::Breakfall));
+        } => [b.queue_technique(PLAYER, DIVE)?];
+        { let position = b.actors[PLAYER].position; }
+        Pause [a] -> paused => [command(b) => QUEUED, a.position => position];
+        {
+            assert_cue!(not paused.cues, Cue::Started { .. });
+            let started = b.starts_during(PLAYER, [Wait(12)])?;
+            if enabled {
+                let seq = b.sequence(&started[0].0).unwrap();
+                assert_eq!((seq.action, seq.target), (DIVE, OPPONENT));
+            } else {
+                assert_eq!(b.activity(PLAYER), Jumping);
+            }
+        } => [command(b) => expected, started.len() => usize::from(enabled)];
     }
 }

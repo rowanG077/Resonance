@@ -1,25 +1,13 @@
 //! Explicit source-event preparation, followed by activation in the field's
 //! existing scheduler. Preparing an event never advances gameplay or changes it.
-use anyhow::{Context, Result, ensure};
-use resonance_content::field::document::Interaction;
-use resonance_events::EventRuntime;
-use std::{collections::BTreeMap, sync::Arc};
+use crate::prelude::*;
+use resonance_content::field::document::{EntryTask, Interaction};
+use resonance_events::{FieldScripts, authored::PreparedEvent};
 use symphonia_script::Program;
 use symphonia_script::authored::AssetReference;
-use symphonia_script::authored::{MessagePart, Type, ValueLayout};
-pub use symphonia_script_compiler::{ScriptKind, script_kind};
-use symphonia_script_compiler::{SourceResolver, compile};
-mod field;
-mod scene;
-pub use field::FieldEvent;
-pub(crate) use scene::{check_field_entry, check_landmark_task, check_skit};
-
-pub struct Entry<'a> {
-    pub module: &'a str,
-    /// Unqualified function name in the entry module.
-    pub task: &'a str,
-    pub arguments: &'a [symphonia_script_vm::NativeValue],
-}
+use symphonia_script::authored::{MessagePart, Type};
+pub use symphonia_script::compiler::{ScriptKind, script_kind};
+use symphonia_script::compiler::{SourceResolver, compile};
 
 /// The scene owner resolves every static asset and message before activation.
 /// Message validation must check the scene's available glyphs, including text
@@ -31,53 +19,35 @@ pub trait Resources {
     fn substitution(&mut self, ty: Type) -> Result<()>;
 }
 
-pub struct PreparedEvent {
-    program: Arc<Program>,
-    task: String,
-    arguments: Vec<symphonia_script_vm::NativeValue>,
-}
-
-impl PreparedEvent {
-    /// Compile outside gameplay, then validate all resource requirements. A
-    /// failed edit or unavailable glyph never returns a stale prepared event.
-    pub fn prepare(
-        sources: &impl SourceResolver,
-        entry: Entry<'_>,
-        resources: &mut impl Resources,
-    ) -> Result<Self> {
-        let program = prepare_program(entry.module, sources, resources)?;
-        let task = format!("{}::{}", entry.module, entry.task);
-        check_field_entry(&program, &task, entry.arguments, |kind, path| {
-            resources.asset(kind, path)
-        })?;
-        Ok(Self {
-            program,
-            task,
-            arguments: entry.arguments.to_vec(),
-        })
-    }
-
-    pub fn program(&self) -> &Arc<Program> {
-        &self.program
-    }
-
-    /// Activation performs no source reads, compilation, or asset loading.
-    pub fn start(&self, events: &mut EventRuntime) -> Result<i32> {
-        self.start_with_arguments(events, &self.arguments)
-    }
-    /// Activate a prepared reusable event with checked scene-local handles.
-    pub fn start_with_arguments(
-        &self,
-        events: &mut EventRuntime,
-        arguments: &[symphonia_script_vm::NativeValue],
-    ) -> Result<i32> {
-        events.start_authored(self.program.clone(), &self.task, arguments)
+/// Character and item names must be drawable wherever the VM can substitute
+/// them. The caller selects the font and spacing and owns any media reads.
+pub fn check_substitution(
+    library: &resonance_content::library::Library,
+    ty: Type,
+    mut check: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    use resonance_content::{characters, items, menu::Captioned};
+    use symphonia_script::authored::TextReferenceKind::{Character, Item};
+    match ty {
+        Type::I32 => check("0123456789-"),
+        Type::TextReference {
+            kind: Character, ..
+        } => library
+            .catalogue::<characters::Entry>()?
+            .values()
+            .try_for_each(|row| check(&row.name)),
+        Type::TextReference { kind: Item, .. } => library
+            .catalogue::<items::Entry>()?
+            .values()
+            .filter_map(|row| row.display_name())
+            .try_for_each(check),
+        _ => anyhow::bail!("unsupported message substitution type {ty:?}"),
     }
 }
 
 /// Field events and authored skits share the field language and resource checks.
 /// The scene owner checks the selected entry against its own services.
-pub(crate) fn prepare_program(
+pub fn prepare_program(
     module: &str,
     sources: &impl SourceResolver,
     resources: &mut impl Resources,
@@ -91,35 +61,16 @@ pub(crate) fn prepare_program(
 pub fn prepare_skit(
     path: &str,
     source: &str,
-    scripts: &BTreeMap<String, String>,
+    scripts: &impl SourceResolver,
     resources: &mut impl Resources,
 ) -> Result<Arc<Program>> {
     use std::fmt::Write;
-    struct Sources<'a> {
-        module: &'a str,
-        source: &'a str,
-        scripts: &'a BTreeMap<String, String>,
-    }
-    impl SourceResolver for Sources<'_> {
-        fn source(&self, name: &str) -> Option<&str> {
-            if name == self.module {
-                Some(self.source)
-            } else {
-                self.scripts.source(name)
-            }
-        }
-    }
     // Identifier escaping keeps each skit's persistent namespace distinct.
     let mut module = String::from("scene");
     for byte in path.bytes() {
         write!(module, "_{byte:02x}")?;
     }
-    let sources = Sources {
-        module: &module,
-        source,
-        scripts,
-    };
-    prepare_program(&module, &sources, resources)
+    prepare_program(&module, &(&[(module.as_str(), source)], scripts), resources)
 }
 
 pub(crate) fn compile_field(module: &str, sources: &impl SourceResolver) -> Result<Arc<Program>> {
@@ -128,10 +79,7 @@ pub(crate) fn compile_field(module: &str, sources: &impl SourceResolver) -> Resu
         sources,
         &resonance_events::authored::native_declarations(),
     )?;
-    ensure!(
-        compiled.kind == ScriptKind::Field,
-        "event entry must declare script field"
-    );
+    (compiled.kind == ScriptKind::Field).require("event entry must declare script field")?;
     Ok(Arc::new(compiled.program))
 }
 
@@ -164,94 +112,56 @@ pub fn prepare_resources(program: &Program, resources: &mut impl Resources) -> R
     Ok(())
 }
 
-/// Field tasks prepared together with the scene's cooked resources.
-pub struct FieldServices {
-    pub treasure: Arc<PreparedEvent>,
-    pub memory_tutorial: Arc<PreparedEvent>,
-    pub memory_unlock: Arc<PreparedEvent>,
-    pub station: Arc<PreparedEvent>,
-    pub interactions: Vec<(Interaction, Arc<Program>)>,
-}
-const ACTOR: &str = "game::actors::Actor";
-
-// Host-supplied handles share a scalar representation, but their identities
-// are not interchangeable. Check the signature before any live handle exists.
-fn check_service(program: &Program, task: &str, handle: Option<&'static str>) -> Result<()> {
-    let entry = scene::Scene::Field.task(program, task)?;
-    let parameters = handle
-        .into_iter()
-        .map(|name| ValueLayout::Scalar(Type::Handle(name)))
-        .collect();
-    ensure!(
-        entry.parameter_layout == ValueLayout::Sequence(parameters),
-        "{task} must take {}",
-        handle.unwrap_or("no arguments"),
-    );
-    Ok(())
-}
-
-impl FieldServices {
-    pub fn prepare(
-        sources: &impl SourceResolver,
-        resources: &mut impl Resources,
-        bindings: &[Interaction],
-    ) -> Result<Self> {
-        let mut load = |module: &str| prepare_program(module, sources, resources);
-        let interactions = Self::bind_interactions(bindings, &mut load)?;
-        Self::bind_services(load, interactions)
+/// Only the owning scene retains this cache while preparing its tasks.
+pub(crate) fn task_module(
+    modules: &mut BTreeMap<String, Arc<Program>>,
+    task: &str,
+    load: impl FnOnce(&str) -> Result<Arc<Program>>,
+) -> Result<Arc<Program>> {
+    let name = resonance_content::script_module(task)?;
+    if let Some(program) = modules.get(name) {
+        return Ok(program.clone());
     }
+    let program = load(name)?;
+    modules.insert(name.to_owned(), program.clone());
+    Ok(program)
+}
 
-    pub(crate) fn bind_services(
-        mut load: impl FnMut(&str) -> Result<Arc<Program>>,
-        interactions: Vec<(Interaction, Arc<Program>)>,
-    ) -> Result<Self> {
-        let treasure = load("field::treasure")?;
-        let memory = load("field::memory")?;
-        let station = load("field::station")?;
-        let bind = |program: Arc<Program>, task: &str, handle| -> Result<_> {
-            check_service(&program, task, handle)?;
-            Ok(Arc::new(PreparedEvent {
-                program,
-                task: task.into(),
-                arguments: Vec::new(),
-            }))
-        };
-        Ok(Self {
-            treasure: bind(
-                treasure,
-                "field::treasure::open",
-                Some("game::treasure::Chest"),
-            )?,
-            memory_tutorial: bind(memory.clone(), "field::memory::tutorial", None)?,
-            memory_unlock: bind(
-                memory,
-                "field::memory::unlock",
-                Some("game::memory::Circle"),
-            )?,
-            station: bind(station, "field::station::interact", Some(ACTOR))?,
-            interactions,
+/// A field compiles each selected module once for this snapshot. Only the
+/// bound tasks survive preparation. New captures always examine the sources.
+pub fn prepare_field(
+    sources: &impl SourceResolver,
+    resources: &mut impl Resources,
+    bindings: &[Interaction],
+    entry: Option<&EntryTask>,
+) -> Result<Arc<FieldScripts>> {
+    let mut modules = BTreeMap::new();
+    let scripts = bind_field(bindings, entry, resources, |task, resources| {
+        task_module(&mut modules, task, |name| {
+            prepare_program(name, sources, resources)
         })
-    }
+    })?;
+    Ok(Arc::new(scripts))
+}
 
-    pub(crate) fn bind_interactions(
-        bindings: &[Interaction],
-        mut load: impl FnMut(&str) -> Result<Arc<Program>>,
-    ) -> Result<Vec<(Interaction, Arc<Program>)>> {
-        let mut modules = BTreeMap::new();
-        let mut interactions = Vec::with_capacity(bindings.len());
-        for binding in bindings {
-            use std::collections::btree_map::Entry::{Occupied, Vacant};
-            let (module, _) = binding
-                .task
-                .rsplit_once("::")
-                .context("missing interaction task module")?;
-            let program = match modules.entry(module) {
-                Occupied(entry) => entry.into_mut(),
-                Vacant(entry) => entry.insert(load(module)?),
-            };
-            check_service(program, &binding.task, Some(ACTOR))?;
-            interactions.push((binding.clone(), program.clone()));
-        }
-        Ok(interactions)
+/// Bind the same services, interactions and entry arguments whether preparing
+/// one scene or checking every field against a precompiled set of modules.
+pub(crate) fn bind_field<R: Resources>(
+    bindings: &[Interaction],
+    entry: Option<&EntryTask>,
+    resources: &mut R,
+    mut load: impl FnMut(&str, &mut R) -> Result<Arc<Program>>,
+) -> Result<FieldScripts> {
+    let mut scripts = FieldScripts::bind(bindings, |task| load(task, resources))?;
+    if let Some(binding) = entry {
+        let program = load(&binding.task, resources);
+        scripts.entry = Some(
+            program
+                .and_then(|program| {
+                    PreparedEvent::bind(binding, &program, |kind, path| resources.asset(kind, path))
+                })
+                .with_context(|| format!("prepare field entry {}", binding.task))?,
+        );
     }
+    Ok(scripts)
 }

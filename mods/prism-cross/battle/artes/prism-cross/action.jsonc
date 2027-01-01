@@ -15,10 +15,10 @@
     "chain_at": 36,
     "events": [
       [0, { "pose": { "clip": "cross", "end": 24.0, "rate": 0.5, "blend": 0 } }],
-      [0, { "forward": 0.0 }],
+      [0, { "move": {"forward": 0.0} }],
       [11, { "effect": "battle/effects/prism-cross/flare#main" }],
-      [14, { "trail": { "slot": 0, "duration": 10 } }],
-      [14, { "trail": { "slot": 1, "duration": 10 } }],
+      [14, { "trail": { "slot": 0, "duration": {"set": 10} } }],
+      [14, { "trail": { "slot": 1, "duration": {"set": 10} } }],
       [17, { "sound": { "cue": "audio/sounds/effects/btl/effect-058", "priority": 1 } }],
       [18, {
         "contact": {

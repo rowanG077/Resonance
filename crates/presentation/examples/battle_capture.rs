@@ -1,5 +1,6 @@
 //! Silent battle scene capture through the ordinary scene owner.
-use anyhow::{Context as ContextExt, Result, ensure};
+use anyhow::{Context as ContextExt, Result};
+use resonance_content::Required;
 use resonance_content::library::Library;
 use resonance_events::battle::{DefeatPolicy, Encounter, Setup};
 use std::{fs, path::PathBuf};
@@ -55,27 +56,29 @@ fn main() -> Result<()> {
         Some("game_over") => DefeatPolicy::GameOver,
         Some(_) => anyhow::bail!("DEFEAT must be resume_event or game_over"),
     };
-    ensure!(args.next().is_none(), "unexpected argument");
-    resonance_presentation::record_battle(
-        &root,
-        &save,
-        &output,
-        Setup {
-            encounter: if formations.len() == 1 {
-                Encounter::Formation(formations[0].clone())
-            } else {
-                Encounter::Combined(formations)
-            },
-            arena,
-            defeat,
-            music,
-            route,
+    args.next().is_none().require("unexpected argument")?;
+    let encounter = Setup {
+        encounter: if formations.len() == 1 {
+            Encounter::Formation(formations[0].clone())
+        } else {
+            Encounter::Combined(formations)
         },
-        &serde_json::from_slice(&fs::read(replay)?)?,
-        resonance_presentation::CheckpointRecordingOptions {
-            resolution,
-            paranoid: true,
+        arena,
+        defeat,
+        music,
+        route,
+    };
+    resonance_presentation::CheckpointRecordingOptions {
+        assets: root,
+        output,
+        saves: resonance_presentation::SaveOptions {
+            load: Some(save),
             ..Default::default()
         },
-    )
+        encounter: Some(encounter),
+        resolution,
+        paranoid: true,
+        ..Default::default()
+    }
+    .record(&serde_json::from_slice(&fs::read(replay)?)?)
 }

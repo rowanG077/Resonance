@@ -4,7 +4,6 @@ use crate::audio_output::{self, Sink};
 use anyhow::{Context, Result};
 use bevy::prelude::{App, Resource};
 use resonance_events::AudioCommand;
-use resonance_playback::Decodable;
 
 pub(crate) fn install(app: &mut App, silent: bool) -> Result<()> {
     let mixer = if silent {
@@ -21,7 +20,7 @@ pub(crate) fn install(app: &mut App, silent: bool) -> Result<()> {
 
 #[derive(Resource)]
 pub(crate) struct Player {
-    mixer: Option<resonance_playback::Control>,
+    mixer: Option<resonance_audio::playback::Control>,
     session: Option<(Control, Sink)>,
 }
 
@@ -49,27 +48,24 @@ impl Player {
                 .files
                 .library()
                 .context("missing preview library")?
-                .snapshot();
-            Cache::default().augment(assets, missing, &mut snapshot, &|| false)?;
-            if let Some((control, _)) = &mut self.session {
-                control.enter_scene(assets.clone(), false)?;
-            }
+                .prepare(prepared.files.diagnostics().clone(), &|| false);
+            Cache::default().augment(assets, missing, &mut snapshot)?;
         }
         if self.session.is_none() && !commands.is_empty() {
             let (source, control) = assets.clone().session();
-            let handle = mixer.play(paused, move || Ok(Box::new(source.decoder())))?;
+            let handle = mixer.attach(paused, source)?;
             self.session = Some((control, Sink(handle)));
         }
-        if let Some((control, sink)) = &self.session {
-            control.check()?;
+        if let Some((control, sink)) = &mut self.session {
+            let bank =
+                (!std::sync::Arc::ptr_eq(assets, &control.assets)).then(|| (assets.clone(), false));
+            control.commit(bank, control.settings, commands, false)?;
+            commands.clear();
             control.acknowledge_frames(sink.0.audible_frames());
             if paused {
                 sink.pause();
             } else {
                 sink.play();
-            }
-            for command in commands.drain(..) {
-                control.send(command)?;
             }
         }
         Ok(())

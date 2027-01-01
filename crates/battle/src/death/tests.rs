@@ -1,11 +1,16 @@
 use super::*;
-use crate::Activity;
-use crate::BattleInput;
-use crate::PreparedBattle;
-use crate::conditions::{Condition, ConditionSet};
-use crate::tests::{actor, prepare_actors, step_idle};
+use crate::tests::prelude::*;
+use crate::{
+    BattleInput, OverLimit, RecoilKind,
+    conditions::Buff,
+    tests::{action_request, assign_action, revive},
+};
 
-fn prepared(actors: Vec<Actor>) -> PreparedBattle {
+use Side::{Enemy, Party};
+
+const OWNER: ActorId = ActorId(0);
+
+fn prepared(actors: impl IntoIterator<Item = Actor>) -> PreparedBattle {
     let mut prepared = prepare_actors(actors, 77);
     for setup in &mut prepared.resources.actor_setup {
         setup.overlimit_gain = 11;
@@ -14,17 +19,14 @@ fn prepared(actors: Vec<Actor>) -> PreparedBattle {
 }
 
 #[test]
-fn unavailable_members_settle_without_admitting_commands() {
+fn unavailable_members_settle_without_admitting_commands() -> Result<()> {
     let mut actors = vec![actor(Side::Party); 4];
     actors.extend(vec![actor(Side::Enemy); 3]);
-    actors[4].hp = 0;
-    actors[6].hp = 0;
-    actors[0].hp = 0;
+    for index in [4, 6, 0] {
+        actors[index].hp = 0;
+    }
     actors[1].availability = ActorAvailability::Petrified;
-    actors[1].conditions = crate::conditions::Conditions::new(crate::conditions::Layers {
-        base: Condition::Petrified.into(),
-        ..Default::default()
-    });
+    actors[1].conditions = Conditions::from_base(Condition::Petrified.into());
     actors[2].availability = ActorAvailability::Absent;
     for (slot, actor) in actors.iter_mut().enumerate() {
         actor.position = [slot as f32 * 100., 10., 0.];
@@ -40,257 +42,167 @@ fn unavailable_members_settle_without_admitting_commands() {
     let fading_position = actors[6].position;
     let mut prepared = prepared(actors);
     prepared.resources.actor_setup[6].stationary_defeat = true;
-    prepared.resources.actions.insert(crate::ActionDefinition {
-        tp_cost: 5,
-        ..crate::tests::action(1)
-    });
+    let action = prepared
+        .resources
+        .actions
+        .insert(crate::ActionDefinition::attack(crate::tests::attack(1), 5));
     for index in 0..prepared.actors.len() {
-        crate::tests::assign_action(&mut prepared, index, crate::ActionKey(0));
+        assign_action(&mut prepared, index, action);
     }
-    let mut battle = prepared.finish().unwrap();
+    let mut battle = prepared.finish()?;
 
     let tp = battle.actors[0].tp;
-    let frame = battle
-        .step(BattleInput {
-            actions: (0..3)
-                .map(|index| crate::ActionRequest {
-                    actor: ActorId(index),
-                    target: ActorId(4),
-                    action: crate::ActionKey(0),
-                })
-                .collect(),
-            ..Default::default()
-        })
-        .unwrap();
-    assert_eq!(
-        frame
-            .cues
-            .iter()
-            .filter(|cue| matches!(cue, Cue::Rejected { .. }))
-            .count(),
-        3
-    );
-    step_idle(&mut battle, 20).unwrap();
-    assert_eq!(battle.actors[0].availability, ActorAvailability::Dead);
-    assert!(battle.actors[1].is_petrified());
-    assert_eq!(battle.actors[0].position[1], 0.);
-    // A pre-existing dead hover has no recoil gravity to pull it down.
-    assert_eq!(battle.actors[4].position[1], 10.);
-    assert_eq!(battle.actors[1].position[1], 0.);
-    assert_eq!(battle.actors[2].position, absent_position);
-    assert_eq!(battle.actors[6].position, fading_position);
-    assert!(battle.actors[..3].iter().all(|actor| actor.tp == tp));
-}
-
-#[test]
-fn defeated_airborne_motion_preserves_scripted_and_recoil_gravity() {
-    for gravity in [0., crate::movement::GRAVITY] {
-        let mut owner = actor(Side::Enemy);
-        owner.position = [0., 20., 0.];
-        owner.movement.flying = true;
-        let mut battle = prepared(vec![actor(Side::Party), owner, actor(Side::Enemy)])
-            .finish()
-            .unwrap();
-        let id = ActorId(1);
-        battle.actors[id.index()].movement.vertical = 0.;
-        battle.actors[id.index()].movement.gravity = gravity;
-        let hp = battle.actors[id.index()].hp;
-        assert!(battle.defeat_actor(id, &mut Vec::new()));
-        for visit in 1..=4 {
-            battle.step(BattleInput::default()).unwrap();
-            let actor = &battle.actors[id.index()];
-            assert_eq!(
-                actor.position[1],
-                20. + gravity * ((visit - 1) * visit / 2) as f32
-            );
-            assert_eq!(actor.movement.gravity, gravity);
-            assert_eq!(actor.hp, hp);
-            assert_eq!(actor.availability, ActorAvailability::Dead);
-        }
-    }
-}
-
-#[test]
-fn revival_opens_availability_before_get_up() {
-    let mut dead = actor(Side::Party);
-    dead.hp = 0;
-    let mut battle = prepared(vec![dead, actor(Side::Party), actor(Side::Enemy)])
-        .finish()
-        .unwrap();
-    battle.step(BattleInput::default()).unwrap();
-    battle.actors[0].hp = 1; // a vitals edit alone cannot reactivate an actor
-    battle.actors[0].equipment.recovery.lucky = true;
-    battle.actors[0].equipment.luck = 255;
-    let before_random = battle.random_state();
-    assert!(!battle.actors[0].available());
-    let mut cues = vec![];
-    crate::tests::revive(&mut battle, ActorId(0), 30, &mut cues).unwrap();
-    assert!(battle.actors[0].available());
-    assert_eq!(battle.actors[0].hp, 31);
-    assert_eq!(battle.random_state(), before_random);
-    assert_eq!(battle.activity(ActorId(0)), Activity::GettingUp);
-    assert_eq!(battle.actors[0].reaction.protection.remaining, 120);
-    step_idle(&mut battle, 20).unwrap();
-    assert_eq!(battle.activity(ActorId(0)), Activity::Idle);
-}
-
-#[test]
-fn ally_death_rewards_survivors_and_publishes_defeat_once() {
-    let mut actors = vec![actor(Side::Party); 4];
-    actors.push(actor(Side::Enemy));
-    actors[0].overlimit = crate::OverLimit::new(700).unwrap();
-    actors[1].overlimit = crate::OverLimit::new(950).unwrap();
-    actors[3].hp = 0;
-    actors[3].overlimit = crate::OverLimit::new(400).unwrap();
-    let mut battle = prepared(actors).finish().unwrap();
-    assert_eq!(battle.actors[2].overlimit.charge(), 0);
-    let random = battle.random_state();
-    let mut cues = vec![];
-    battle.actors[0].hp = 0;
-    battle.enter_death(ActorId(0), &mut cues);
-    battle.enter_death(ActorId(0), &mut cues);
-    assert_eq!(
-        battle
-            .actors
-            .iter()
-            .map(|a| a.overlimit.charge())
-            .collect::<Vec<_>>(),
-        [0, 1000, 110, 400, 0]
-    );
-    assert_eq!(
-        cues.iter()
-            .filter(|cue| matches!(cue, Cue::Defeated { actor: ActorId(0) }))
-            .count(),
-        1
-    );
-    battle.actors[2].overlimit = crate::OverLimit::active(600).unwrap();
-    battle.actors[1].hp = 0;
-    battle.enter_death(ActorId(1), &mut vec![]);
-    assert_eq!(
-        battle.actors[2].overlimit,
-        crate::OverLimit::active(600).unwrap()
-    );
-    assert_eq!(battle.random_state(), random);
-}
-
-#[test]
-fn result_overlimit_reset_distinguishes_active_state_from_full_gauge() {
-    let mut actors = vec![actor(Side::Party); 2];
-    actors[0].overlimit = crate::OverLimit::new(1000).unwrap();
-    actors[1].overlimit = crate::OverLimit::active(400).unwrap();
-    let mut battle = prepared(actors).finish().unwrap();
-    battle.end_overlimit(ActorId(0)).unwrap();
-    battle.end_overlimit(ActorId(1)).unwrap();
-    assert_eq!(battle.actors[0].overlimit.charge(), 1000);
-    assert_eq!(battle.actors[1].overlimit.remaining(), 0);
-    assert!(!battle.actors[1].overlimit.is_active());
-}
-
-#[test]
-fn death_clears_mutable_effects_and_enchantment_without_removing_equipment_grants() {
-    use crate::conditions::{Buff, Conditions, Layers};
-    let mut owner = actor(Side::Party);
-    owner.conditions = Conditions::new(Layers {
-        equipment_overlay: ConditionSet::of(&[Condition::CastingSpeed]),
+    let frame = battle.step(BattleInput {
+        actions: (0..3).map(|id| action_request(id, action, 4)).collect(),
         ..Default::default()
-    });
-    for buff in [
-        Buff::PhysicalAilmentGuard,
-        Buff::Quartz(crate::Element::Ice),
-    ] {
-        owner
-            .conditions
-            .prepare_buff(buff, false)
-            .commit(&mut owner);
-    }
-    assert!(!owner.conditions.active_effects().is_empty());
-    let mut battle = prepared(vec![owner, actor(Side::Enemy)]).finish().unwrap();
-    battle.actors[0].hp = 0;
-    battle.enter_death(ActorId(0), &mut Vec::new());
-    assert!(battle.actors[0].conditions.base().is_empty());
-    assert!(battle.actors[0].conditions.active_effects().is_empty());
-    assert!(battle.actors[0].conditions.periodic_effects().is_empty());
-    assert_eq!(
-        battle.actors[0].conditions.effective(),
-        ConditionSet::of(&[Condition::CastingSpeed])
+    })?;
+    assert_eq!(count_cues!(frame.cues, Cue::Rejected { .. }), 3);
+    battle.play(Wait(20))?;
+    let actors = &battle.actors;
+    observe!("settled unavailable members";
+        actors[0].availability => ActorAvailability::Dead;
+        actors[1].is_petrified();
+        actors[0].position[1] => 0.;
+        actors[1].position[1] => 0.;
+        actors[4].position[1] => 10., "hover has no recoil gravity";
+        actors[2].position => absent_position;
+        actors[6].position => fading_position;
+        actors[..3].iter().all(|actor| actor.tp == tp);
     );
-    assert_eq!(battle.actors[0].elements.enchantment, None);
-    let random = battle.random_state();
-    crate::tests::revive(&mut battle, ActorId(0), 30, &mut Vec::new()).unwrap();
-    assert_eq!(battle.actors[0].availability, ActorAvailability::Active);
-    assert!(battle.actors[0].conditions.base().is_empty());
-    assert_eq!(
-        battle.actors[0].conditions.effective(),
-        ConditionSet::of(&[Condition::CastingSpeed])
-    );
-    assert_eq!(battle.actors[0].elements.enchantment, None);
-    assert_eq!(battle.random_state(), random);
+    Ok(())
 }
 
 #[test]
-fn lethal_contact_can_be_revived_without_retaining_its_recoil() {
-    let mut target = actor(Side::Party);
-    target.guard.auto_disabled = true;
-    target.body.collider = Some(crate::Collider::sphere(2.));
-    let mut battle = prepared(vec![target, actor(Side::Enemy)]).finish().unwrap();
-
-    let mut contacts = crate::contact::Contacts::default();
-    contacts
-        .melee(
-            ActorId(1),
-            crate::ActionId(99),
-            &crate::MeleeDefinition {
-                hit: crate::HitRule {
-                    arte: true,
-                    power: crate::Power::Fixed(999),
-                    reaction: crate::ReactionRule {
-                        hitstun: 45,
-                        recoil: crate::RecoilRule {
-                            impulse: [16., 0.],
-                            knock_down: true,
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    },
-                    ..crate::tests::hit()
-                },
-                trail: None,
-                volume: crate::MeleeVolume::Fixed {
-                    offset: [0.; 3],
-                    radius: 20.,
-                    half_height: 20.,
-                },
-            },
-            &[],
-        )
-        .unwrap();
-    let mut cues = vec![];
-    contacts.resolve(&mut battle, &mut cues, &[]).unwrap();
-    assert!(cues.iter().any(|cue| matches!(
-        cue,
-        crate::Cue::Hit {
-            actor: ActorId(0),
-            ..
-        }
-    )));
-    assert_eq!(battle.actors[0].hp, 0);
-    assert_eq!(battle.actors[0].availability, ActorAvailability::Dead);
-    assert_eq!(
-        battle.actors[0].reaction.recoil.kind,
-        crate::RecoilKind::Down
-    );
-    crate::tests::revive(&mut battle, ActorId(0), 30, &mut cues).unwrap();
-    assert_eq!(battle.activity(ActorId(0)), Activity::GettingUp);
-    for _ in 0..35 {
-        battle.step(BattleInput::default()).unwrap();
-        if battle.activity(ActorId(0)) == Activity::Idle {
-            break;
-        }
+fn defeated_airborne_motion_preserves_scripted_and_recoil_gravity() -> Result<()> {
+    for gravity in [0., crate::movement::GRAVITY] {
+        let mut owner = actor(Enemy).at([0., 20., 0.]);
+        owner.movement.flying = true;
+        let mut b = prepared([actor(Party), owner, actor(Enemy)]).finish()?;
+        let victim = ActorId(1);
+        let owner = &mut b.actors[victim];
+        owner.movement.vertical = 0.;
+        owner.movement.gravity = gravity;
+        let hp = owner.hp;
+        assert!(b.defeat_actor(victim));
+        let visits = (1..=4).map(|visit| {
+            let height = 20. + gravity * ((visit - 1) * visit / 2) as f32;
+            (
+                crate::tests::scenario::Step::Tick,
+                (height, gravity, hp, ActorAvailability::Dead),
+            )
+        });
+        b.trace(visits, |b, _| {
+            let owner = &b.actors[victim];
+            (
+                owner.position[1],
+                owner.movement.gravity,
+                owner.hp,
+                owner.availability,
+            )
+        })?;
     }
-    assert!(battle.actors[0].available());
-    assert_eq!(battle.activity(ActorId(0)), Activity::Idle);
-    assert_eq!(
-        battle.actors[0].reaction.recoil.kind,
-        crate::RecoilKind::Normal
-    );
+    Ok(())
+}
+
+fn dead_ally() -> Result<Battle> {
+    let mut dead = actor(Party);
+    dead.hp = 0;
+    prepared([dead, actor(Party), actor(Enemy)]).finish()
+}
+
+scenarios! {
+    revival_opens_availability_before_get_up(b = dead_ally()?) {
+        {
+            b.idle()?;
+            let owner = &mut b.actors[OWNER];
+            owner.hp = 1; // Editing vitals alone cannot reactivate a defeated member.
+            owner.equip_ex([Ex::LuckyRecovery]);
+            owner.equipment.luck = 255;
+            let seed = b.random_state();
+        } => [!b.actors[OWNER].available()];
+        { revive(b, OWNER, 30)?; } => [
+            b.actors[OWNER].available(), b.actors[OWNER].hp => 31, b.random_state() => seed,
+            b.activity(OWNER) => Activity::GettingUp, b.actors[OWNER].reaction.protection.remaining => 120,
+        ];
+        { b.play(Wait(20))?; } => [b.activity(OWNER) => Activity::Idle];
+    }
+    ally_death_rewards_survivors_and_publishes_defeat_once(@owned mut actors = vec![actor(Party); 4]) {
+        {
+            actors.push(actor(Enemy));
+            actors[0].overlimit = OverLimit::new(700)?;
+            actors[1].overlimit = OverLimit::new(950)?;
+            actors[3].hp = 0;
+            actors[3].overlimit = OverLimit::new(400)?;
+            let mut b = prepared(actors).finish()?;
+        } => [b.actors[2].overlimit.charge() => 0];
+        {
+            let random = b.random_state();
+            b.actors[0].hp = 0;
+            for _ in 0..2 {
+                b.enter_death(OWNER);
+            }
+        } => [b.overlimit_charges() => [0, 1000, 110, 400, 0],
+              count_cues!(b.cues, Cue::Defeated { actor: OWNER }) => 1];
+        {
+            let active = OverLimit::active(600)?;
+            b.actors[2].overlimit = active;
+            b.actors[1].hp = 0;
+            b.enter_death(ActorId(1));
+        } => [b.actors[2].overlimit => active, b.random_state() => random];
+    }
+    result_overlimit_reset_distinguishes_active_state_from_full_gauge(
+        @owned mut actors = [actor(Party), actor(Party)]
+    ) {
+        {
+            actors[0].overlimit = OverLimit::new(1000)?;
+            actors[1].overlimit = OverLimit::active(400)?;
+            let mut b = prepared(actors).finish()?;
+            b.end_overlimit(OWNER)?;
+            b.end_overlimit(ActorId(1))?;
+        } => [b.actors[0].overlimit.charge() => 1000, b.actors[1].overlimit.remaining() => 0,
+              !b.actors[1].overlimit.is_active()];
+    }
+    death_clears_mutable_effects_and_enchantment_without_removing_equipment_grants(
+        @owned mut owner = actor(Party)
+    ) {
+        {
+            let overlay = ConditionSet::from(Condition::CastingSpeed);
+            owner.conditions = Conditions::equipped(overlay);
+            owner.grant(Buff::PhysicalAilmentGuard);
+            owner.grant(Buff::Quartz(crate::Element::Ice));
+        } => [!owner.conditions.active_effects().is_empty()];
+        {
+            let mut b = prepared([owner, actor(Enemy)]).finish()?;
+            b.actors[0].hp = 0;
+            b.enter_death(OWNER);
+            let grants = |a: &Actor| (a.conditions.base(), a.conditions.effective(), a.elements.enchantment);
+            let expected = (ConditionSet::EMPTY, overlay, None);
+        } => [grants(&b.actors[0]) => expected, b.actors[0].conditions.active_effects().is_empty(),
+              b.actors[0].conditions.periodic_effects().is_empty()];
+        {
+            let seed = b.random_state();
+            revive(&mut b, OWNER, 30)?;
+        } => [b.actors[0].availability => ActorAvailability::Active,
+              grants(&b.actors[0]) => expected, b.random_state() => seed];
+    }
+    lethal_contact_can_be_revived_without_retaining_its_recoil(
+        @owned mut target = actor_with_collider(Party, 2.)
+    ) {
+        {
+            target.guard.auto_disabled = true;
+            let mut b = prepared([target, actor(Enemy)]).finish()?;
+            let mut hit = crate::tests::fixed_hit(999);
+            hit.arte = true;
+            hit.hitstun = 45;
+            hit.recoil.impulse = [16., 0.];
+            hit.knock_down = true;
+            let cues = b.resolve_test_melee(ActorId(1), crate::ActionId(99), hit, 20.)?;
+            assert_cue!(cues, Cue::Hit { actor: OWNER, .. });
+        } => [b.actors[0].hp => 0, b.actors[0].availability => ActorAvailability::Dead,
+              b.actors[0].reaction.recoil.kind => RecoilKind::Down];
+        { revive(&mut b, OWNER, 30)?; } => [b.activity(OWNER) => Activity::GettingUp];
+        { b.until_activity(OWNER, Activity::Idle, 35)?; }
+            => [b.actors[0].available(), b.activity(OWNER) => Activity::Idle,
+                b.actors[0].reaction.recoil.kind => RecoilKind::Normal];
+    }
 }

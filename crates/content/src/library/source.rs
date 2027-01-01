@@ -1,39 +1,62 @@
 //! Storage only: every backend enters the same library index and snapshot.
 use super::*;
+use crate::Required;
 
 /// Read independent paths concurrently. Keep results and errors in input
 /// order so that scheduling cannot affect the assembled library.
-pub(super) fn read_paths<P: Send + Default, T: Send>(
+pub(super) fn read_paths<P: Send, T: Send>(
     paths: impl Iterator<Item = P>,
     read: impl Fn(P) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
-    let mut jobs: Vec<_> = paths.map(|path| (path, None)).collect();
-    if jobs.len() < 128 {
-        return jobs.into_iter().map(|(path, _)| read(path)).collect();
+    ordered(paths, (128, 8, 32), "content reader panicked", read)
+}
+
+/// Each worker takes a batch and fills its slots. Keep both error precedence
+/// and publication order independent of the order in which the jobs complete.
+pub fn ordered<P: Send, T: Send>(
+    paths: impl Iterator<Item = P>,
+    (threshold, max_workers, batch_size): (usize, usize, usize),
+    panic: &'static str,
+    read: impl Fn(P) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    (batch_size != 0).require("empty work batch")?;
+    // Most scene loads and small layer scans can run straight through
+    // the iterator. A parallel slot consumes its input exactly once.
+    if paths.size_hint().1.is_some_and(|count| count < threshold) {
+        return paths.map(read).collect();
     }
+    let mut jobs: Vec<_> = paths.map(|path| (Some(path), None)).collect();
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
-        .min(8)
-        .min(jobs.len().div_ceil(32));
-    // Work back from the larger catalogues before the many small audio files.
-    let batches = Mutex::new(jobs.rchunks_mut(32));
+        .min(max_workers)
+        .min(jobs.len().div_ceil(batch_size));
+    if jobs.len() < threshold || workers < 2 {
+        return jobs
+            .into_iter()
+            .map(|(path, _)| read(path.unwrap()))
+            .collect();
+    }
+    // Claim a prefix in input order. On failure, finish earlier batches
+    // so the first reported error is deterministic and abandon the tail.
+    let pending = Mutex::new(Some(jobs.chunks_mut(batch_size)));
     let worker = || loop {
-        let Some(batch) = batches.lock().unwrap().next() else {
+        let Some(batch) = pending.lock().unwrap().as_mut().and_then(Iterator::next) else {
             break;
         };
         for (path, result) in batch {
-            *result = Some(read(std::mem::take(path)));
+            if result.insert(read(path.take().unwrap())).is_err() {
+                pending.lock().unwrap().take();
+                return;
+            }
         }
     };
-    std::thread::scope(|scope| {
-        for _ in 1..workers {
-            scope.spawn(worker);
-        }
-        worker();
-    });
-    jobs.into_iter()
-        .map(|(_, result)| result.unwrap())
-        .collect()
+    std::thread::scope(|scope| -> Result<()> {
+        let handles: Vec<_> = (0..workers).map(|_| scope.spawn(worker)).collect();
+        // Always join every worker before returning or mutating any target.
+        let failures = handles.into_iter().filter_map(|h| h.join().err()).count();
+        (failures == 0).require_with(|| format!("{panic}"))
+    })?;
+    jobs.into_iter().filter_map(|(_, result)| result).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -69,7 +92,7 @@ fn directory_root(path: &Path) -> Result<PathBuf> {
     let path = std::path::absolute(path)?;
     reject_links(&path)?;
     let path = fs::canonicalize(path)?;
-    ensure!(path.is_dir(), "content source is not a directory");
+    path.is_dir().require("content source is not a directory")?;
     Ok(path)
 }
 
@@ -82,10 +105,8 @@ impl Source {
 
     pub fn memory(name: impl Into<String>, files: BTreeMap<String, Arc<[u8]>>) -> Result<Self> {
         let name = name.into();
-        ensure!(
-            !name.trim().is_empty() && !name.chars().any(char::is_control),
-            "invalid in-memory source name"
-        );
+        (!name.trim().is_empty() && !name.chars().any(char::is_control))
+            .require("invalid in-memory source name")?;
         for path in files.keys() {
             validate_path(path)?;
         }
@@ -99,7 +120,7 @@ impl Source {
         }
     }
 
-    pub(super) fn visit_entries(
+    pub(crate) fn visit_entries(
         &self,
         mut visit: impl FnMut(&str, bool) -> Result<()>,
     ) -> Result<()> {
@@ -146,7 +167,7 @@ impl Source {
     }
 
     /// Inspect a private file in an unpublished mod, with the same checks as gameplay.
-    #[cfg(feature = "media-export")]
+    #[cfg(any(test, feature = "media-export"))]
     pub(crate) fn read_media(&self, path: &str) -> Result<Arc<[u8]>> {
         self.open(path)?
             .with_context(|| format!("missing media file {path}"))?
@@ -163,24 +184,34 @@ impl Source {
     }
 }
 
-/// Check every existing component, including the ancestors of a new export.
-pub fn reject_links(path: &Path) -> Result<()> {
+/// Resolve an absolute path, rejecting links along the way. Check the prefix
+/// before each parent traversal. Missing output directories may be followed
+/// by `..` and further existing components that must also be checked.
+pub fn reject_links(path: &Path) -> Result<PathBuf> {
+    use std::path::Component;
     let mut current = PathBuf::new();
     for part in std::path::absolute(path)?.components() {
-        current.push(part);
+        match part {
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                current.pop();
+            }
+            _ => current.push(part),
+        }
         // A Windows drive prefix such as \\?\C: names a device until the root separator.
-        if matches!(part, std::path::Component::Prefix(_)) {
+        if matches!(part, Component::Prefix(_)) {
             continue;
         }
         match fs::symlink_metadata(&current) {
-            Ok(metadata) => ensure!(
-                !metadata.file_type().is_symlink(),
-                "symbolic links are not supported in content: {}",
-                current.display()
-            ),
-            Err(error) if error.kind() == ErrorKind::NotFound => break,
+            Ok(metadata) => (!metadata.file_type().is_symlink()).require_with(|| {
+                format!(
+                    "symbolic links are not supported in content: {}",
+                    current.display()
+                )
+            })?,
+            Err(error) if error.kind() == ErrorKind::NotFound => (),
             Err(error) => return Err(error.into()),
         }
     }
-    Ok(())
+    Ok(current)
 }

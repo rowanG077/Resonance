@@ -1,10 +1,9 @@
-use anyhow::{Context as _, Result};
+use crate::prelude::*;
 use resonance_content::{
     overworld::Terrain,
     skit::document::{Condition, Value},
 };
-use resonance_events::{EventRuntime, party::Party};
-use symphonia_constants::EquipmentSlot;
+use symphonia_constants::{EquipmentSlot, GlobalId};
 
 pub(super) struct Context<'a> {
     pub events: &'a EventRuntime,
@@ -20,6 +19,16 @@ impl Context<'_> {
         Ok(match condition {
             None => true,
             Never => false,
+            Overworld => self.overworld.is_some(),
+            AnyField => self.field.is_some(),
+            Sylvarant | TetheAlla => {
+                self.overworld.is_some()
+                    && self.value(&Value::WorldSide)?
+                        == Some(i64::from(matches!(condition, TetheAlla)))
+            }
+            Party(required) => required
+                .iter()
+                .all(|member| self.party.formation.contains(member)),
             Fields(fields) => self.field.is_some_and(|field| fields.contains(field)),
             All(conditions) | Any(conditions) => {
                 let all = matches!(condition, All(_));
@@ -58,19 +67,12 @@ impl Context<'_> {
     fn value(&self, value: &Value) -> Result<Option<i64>> {
         use Value::*;
         let member = |key| self.party.member(key);
+        let global =
+            |index| resonance_events::script_global(self.events.memory(), index).map(i64::from);
         Ok(match value {
-            StoryProgress => Some(i64::from(resonance_events::script_global(
-                self.events.memory(),
-                0,
-            )?)),
-            WorldSide => Some(i64::from(resonance_events::script_global(
-                self.events.memory(),
-                4,
-            )?)),
-            Global(index) => Some(i64::from(resonance_events::script_global(
-                self.events.memory(),
-                i32::from(*index),
-            )?)),
+            StoryProgress => Some(global(GlobalId::Story.into())?),
+            WorldSide => Some(global(GlobalId::WorldMusicBank.into())?),
+            Global(index) => Some(global(i32::from(*index))?),
             Gald => Some(i64::from(self.party.gald)),
             AffinityRank { character, among } => {
                 let candidate_order = among
@@ -102,10 +104,10 @@ impl Context<'_> {
                 };
                 self.events
                     .resources()
-                    .menu_data
-                    .as_ref()?
+                    .rules()?
                     .items
                     .get(item)
+                    .ok()
                     .map(|item| i64::from(item.category.raw()))
             }),
             RingMode => {

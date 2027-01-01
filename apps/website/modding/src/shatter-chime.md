@@ -25,8 +25,8 @@ glass.parts[0].materials[0].blend = true;
 library.preview_models = std::map::insert(library.preview_models, "models/previews/martel-chamber/hollow-bell", glass);
 ```
 
-In the imported model, `shared.textures` supplies the default list. Giving
-the body its own list overrides that default. The first material still
+Replacing the body's texture list leaves the other parts alone.
+The first material still
 samples texture zero. Here the glass is an illustration painted for those
 texture coordinates. Highlights and shaded facets are baked into the
 picture. Alpha blending lets a little of the background show through.

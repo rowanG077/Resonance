@@ -120,7 +120,7 @@ def f32(word):
 def movement_only(definition, events):
     if capabilities := definition.get("capabilities"):
         return not capabilities["offensive"] and not capabilities["spell"] and capabilities["target"] == "enemy"
-    kinds = {kind for _, event in events for kind in event}
+    kinds = {kind for _, event in events for kind in event.get("move", event)}
     displacement = {"forward", "set_position", "position_from_target", "offset_position"}
     return bool(kinds & displacement) and kinds <= displacement | {
         "effect", "pose", "vertical", "acceleration", "gravity", "braking", "turn_motion", "sound", "voice"}
@@ -148,7 +148,7 @@ def presentation_requirements(events, body, null_motions, motion_slots):
         elif "effect" in event:
             effects.append(event["effect"])
         elif event in ({"offset_position": {"height": 0, "retreat": 0}},
-                       {"vertical": 0.0}, {"gravity": 0.0}):
+                       {"move": {"vertical": 0.0}}, {"gravity": 0.0}):
             pass
         elif "contact" in event:
             contact = event["contact"]
@@ -236,8 +236,8 @@ def resolve_cases(assets, descriptors, packages=None):
                 spell = definition["execution"]["spell"]
                 if content.techniques()["definitions"][spell]["capabilities"]["healing"]:
                     resolved["healing"] = True
-            elif physical := execution.get("physical"):
-                resolved["native"] = action_selector(physical["callbacks"]["arte"])
+            elif physical := execution.get("attack", {}).get("physical"):
+                resolved["native"] = action_selector(physical["arte"])
             events = enemy_events(execution)
             releases = set()
             for _, event in events:
@@ -269,7 +269,7 @@ def resolve_cases(assets, descriptors, packages=None):
             if "enemy" in resolved:
                 inputs = content.enemy_inputs(enemy)
                 body = inputs["body"]
-                body = dict(body, rig=body["body"])
+                body = dict(body, rig=body["attachment_nodes"])
                 resolved["presentation"] = presentation_requirements(
                     events, body, enemy_definition["null_motions"], inputs["motion_slots"])
             elif resolved["arte"] == 222:  # Sacred Light only presents its stored scene.
@@ -1623,7 +1623,6 @@ def declaration_matches(bank, copied, parent_root, *, model_binding=None, initia
         if offset is not None and heading is not None and initialized and age == 1 and raw[0] != 3:
             birth = motion_birth or {}
             overridden = any(birth.get(key) for key in ("offset", "velocity", "polar_offset", "polar_velocity"))
-            overridden |= any(value["field"]["kind"] in ("offset", "velocity") for value in birth.get("sums", []))
             if (not overridden and owner_bone is None
                     and all(template.get(key) is None for key in ("owner_bone", "follow_bone"))
                     and not any(template.get(key) for key in
@@ -1739,12 +1738,6 @@ def declaration_matches(bank, copied, parent_root, *, model_binding=None, initia
         member, birth = op["particle"], op.get("birth", {})
         animations = ([birth["animation"]] if "animation" in birth else []) + birth_motions.get(spawn_index, [])
         rectangle = first_sprite_uv(member)
-        uv_sums = [value for value in birth.get("sums", [])
-                   if value["field"]["kind"] == "uv" and rectangle is None]
-        size_overrides = list(birth.get("size", [None] * 3))
-        for value in birth.get("sums", []):
-            if value["field"]["kind"] == "size":
-                size_overrides[value["field"]["axis"]] = value
         expected = bytearray(bank["declarations"][member][:24])
         if op.get("blend") is not None:
             mode = {"alpha":0, "additive":1}.get(op["blend"])
@@ -1770,10 +1763,17 @@ def declaration_matches(bank, copied, parent_root, *, model_binding=None, initia
             changes.append((19,1,birth["phase"]))
         if birth.get("palette") is not None:
             changes.append((3,1,birth["palette"]))
-        choices = {}
+        choices, sums = {}, []
         for byte_offset, width, value in changes:
+            live = copied[byte_offset:byte_offset + width]
+            number = int.from_bytes(live, "big")
+            if isinstance(value, list):
+                # Defer correlated choices until the independent fields
+                # have constrained their shared draws.
+                sums.append((number, value))
+                expected[byte_offset:byte_offset + width] = live
+                continue
             value = bounds(value)
-            number = int.from_bytes(copied[byte_offset:byte_offset + width], "big")
             if not matches_integer(value, number, width):
                 break
             if "draw" in value and value["min"] != value["max"]:
@@ -1783,19 +1783,13 @@ def declaration_matches(bank, copied, parent_root, *, model_binding=None, initia
                     break
             expected[byte_offset:byte_offset + width] = number.to_bytes(width,"big")
         else:
-            sums = []
-            for value in uv_sums:
-                byte_offset = 8 + value["field"]["axis"] * 2
-                number = int.from_bytes(copied[byte_offset:byte_offset + 2], "big")
-                expected[byte_offset:byte_offset + 2] = copied[byte_offset:byte_offset + 2]
-                sums.append((number, value["terms"]))
             if not matches_integer_sums(sums, choices):
                 continue
-            if matches_member(member, expected, uv_override=bool(birth.get("uv") or uv_sums),
+            if matches_member(member, expected, uv_override=bool(birth.get("uv")),
                               model_override=birth.get("model"),
                               animation_override=animations[-1] if animations else None,
                               animation_starts=sum(animation.get("rate") != 0 for animation in animations),
-                              size_override=size_overrides, angles_override=birth.get("angles", ()),
+                              size_override=birth.get("size", ()), angles_override=birth.get("angles", ()),
                               angular_velocity_override=birth.get("angular_velocity", ()),
                               yaw_heading=birth.get("yaw_heading", 0),
                               attachment_bone=birth.get("attachment_bone"),
@@ -4576,8 +4570,7 @@ def preparation_context(snapshot, entry):
     return dict(story=entry.read(globals_address + 0x40, "i"),
         colette_state=entry.read(globals_address + 0x4c, "i"),
         battle_rank=snapshot.read(session + 0x19f, "B"),
-        event_flags=event_flags, devils_arms_unlocked=0x3fa in event_flags,
-        victory_story_flags=[flag in event_flags for flag in (27, 28)],
+        event_flags=event_flags,
         map=snapshot.read(session + 0x10d0), world_music=entry.read(globals_address + 0x50, "i"),
         overlimit_boost=bool(snapshot.read(session + 0x1e3c, "H") & 4))
 

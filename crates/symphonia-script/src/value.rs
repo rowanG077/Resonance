@@ -1,13 +1,14 @@
 //! Managed metadata values share the VM's ordinary locals and call frames.
-use crate::{managed::PathStep, schema::Graph};
 use serde_json::{Number, Value as Json};
 use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 const LIST_LIMIT: usize = 1_000_000;
 const TEXT_LIMIT: usize = 64 * 1024 * 1024;
+// Keep the wire limits even if a consumer enables arbitrary-precision JSON.
+const INTEGERS: std::ops::RangeInclusive<i128> = i64::MIN as i128..=u64::MAX as i128;
 
 /// Cloning a container retains its children. A write copies only its edited path.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(untagged)]
 pub enum Value {
     Null,
@@ -117,24 +118,9 @@ impl Value {
         right: Self,
     ) -> Result<Self, String> {
         use crate::authored::BinaryOp::*;
-        let compare = |order: std::cmp::Ordering| {
-            Self::Bool(match operation {
-                Eq | EqF32 => order.is_eq(),
-                Ne | NeF32 => !order.is_eq(),
-                LtI32 | LtF32 => order.is_lt(),
-                LeI32 | LeF32 => !order.is_gt(),
-                GtI32 | GtF32 => order.is_gt(),
-                GeI32 | GeF32 => !order.is_lt(),
-                _ => unreachable!(),
-            })
-        };
-        let comparison = matches!(
-            operation,
-            Eq | Ne | LtI32 | LeI32 | GtI32 | GeI32 | EqF32 | NeF32 | LtF32 | LeF32 | GtF32 | GeF32
-        );
         if let (Self::String(a), Self::String(b)) = (&left, &right) {
-            if comparison {
-                return Ok(compare(a.cmp(b)));
+            if let Some(value) = operation.compare(a, b) {
+                return Ok(Self::Bool(value));
             }
             if operation == AddI32 {
                 if a.len()
@@ -146,65 +132,34 @@ impl Value {
                 return Self::string(format!("{a}{b}"));
             }
         }
-        let floating = matches!(
-            operation,
-            AddF32
-                | SubF32
-                | MulF32
-                | DivF32
-                | RemF32
-                | EqF32
-                | NeF32
-                | LtF32
-                | LeF32
-                | GtF32
-                | GeF32
-        );
-        if !floating && let (Some(a), Some(b)) = (left.integer(), right.integer()) {
-            if comparison {
-                return Ok(compare(a.cmp(&b)));
+        if !operation.floating()
+            && let (Some(a), Some(b)) = (left.integer(), right.integer())
+        {
+            if let Some(value) = operation.compare(a, b) {
+                return Ok(Self::Bool(value));
             }
-            let value = match operation {
-                AddI32 | AddF32 => a.checked_add(b),
-                SubI32 | SubF32 => a.checked_sub(b),
-                MulI32 | MulF32 => a.checked_mul(b),
-                DivI32 | DivF32 => a.checked_div(b),
-                RemI32 | RemF32 => a.checked_rem(b),
-                Shl | Shr => {
-                    let shift = u32::try_from(b)
-                        .ok()
-                        .filter(|value| *value < 64)
-                        .ok_or("shift count must be between 0 and 63")?;
-                    Some(if operation == Shl {
-                        a << shift
-                    } else {
-                        a >> shift
-                    })
-                }
-                BitAnd => Some(a & b),
-                BitOr => Some(a | b),
-                BitXor => Some(a ^ b),
-                _ => return Err("invalid integer operation".into()),
+            if matches!(operation, Shl | Shr) && !(0..64).contains(&b) {
+                return Err("shift count must be between 0 and 63".into());
             }
-            .ok_or("integer overflow or division by zero")?;
+            if matches!(operation, EqText | NeText) {
+                return Err("invalid integer operation".into());
+            }
+            let value = operation
+                .checked_integer(a, b)
+                .ok_or("integer overflow or division by zero")?;
             return Self::from_integer(value);
         }
         if matches!((&left, &right), (Self::Number(_), Self::Number(_))) {
             let (a, b) = (left.exact_float()?, right.exact_float()?);
-            if comparison {
-                return Ok(compare(a.partial_cmp(&b).ok_or("nonfinite comparison")?));
+            if let Some(value) = operation.compare(a, b) {
+                return Ok(Self::Bool(value));
             }
-            let value = match operation {
-                AddI32 | AddF32 => a + b,
-                SubI32 | SubF32 => a - b,
-                MulI32 | MulF32 => a * b,
-                DivI32 | DivF32 | RemI32 | RemF32 if b == 0.0 => {
-                    return Err("division by zero".into());
-                }
-                DivI32 | DivF32 => a / b,
-                RemI32 | RemF32 => a % b,
-                _ => return Err("invalid floating-point operation".into()),
-            };
+            if matches!(operation, DivI32 | DivF32 | RemI32 | RemF32) && b == 0.0 {
+                return Err("division by zero".into());
+            }
+            let value = operation
+                .double(a, b)
+                .ok_or("invalid floating-point operation")?;
             return Self::float(value);
         }
         match operation {
@@ -230,21 +185,20 @@ impl Value {
                 Self::String(value) => value.chars().count(),
                 _ => return Err("len requires list, map or string".into()),
             } as i128),
-            Keys => match value {
-                Self::Map(values) if values.len() <= LIST_LIMIT => Self::list(
-                    values
-                        .keys()
+            Keys | Values => {
+                let method = if operation == Keys { "keys" } else { "values" };
+                let map = match value {
+                    Self::Map(map) if map.len() <= LIST_LIMIT => map,
+                    _ => return Err(format!("{method} requires a map below one million entries")),
+                };
+                Self::list(if operation == Keys {
+                    map.keys()
                         .map(|key| Self::String(key.as_str().into()))
-                        .collect(),
-                ),
-                _ => Err("keys requires a map below one million entries".into()),
-            },
-            Values => match value {
-                Self::Map(values) if values.len() <= LIST_LIMIT => {
-                    Self::list(values.values().cloned().collect())
-                }
-                _ => Err("values requires a map below one million entries".into()),
-            },
+                        .collect()
+                } else {
+                    map.values().cloned().collect()
+                })
+            }
             Contains => Ok(Self::Bool(match value {
                 Self::List(values) => values.contains(&args[0]),
                 Self::Map(values) => values.contains_key(args[0].key()?.as_ref()),
@@ -291,10 +245,8 @@ impl Value {
                 let (text, pattern, replacement) =
                     (value.text()?, args[0].text()?, args[1].text()?);
                 let count = text.matches(pattern).count();
-                let len = count
-                    .checked_mul(replacement.len())
-                    .and_then(|added| (text.len() - count * pattern.len()).checked_add(added));
-                if len.is_none_or(|len| len > TEXT_LIMIT) {
+                let base = text.len() - count * pattern.len();
+                if base.saturating_add(count.saturating_mul(replacement.len())) > TEXT_LIMIT {
                     return Err("replacement exceeds 64 MiB".into());
                 }
                 Self::string(text.replace(pattern, replacement))
@@ -316,16 +268,13 @@ impl Value {
                     .iter()
                     .map(Self::text)
                     .collect::<Result<Vec<_>, _>>()?;
-                let len = parts
+                let separators = separator
+                    .len()
+                    .saturating_mul(parts.len().saturating_sub(1));
+                let total = parts
                     .iter()
-                    .try_fold(0usize, |len, part| len.checked_add(part.len()))
-                    .and_then(|len| {
-                        separator
-                            .len()
-                            .checked_mul(parts.len().saturating_sub(1))
-                            .and_then(|extra| len.checked_add(extra))
-                    });
-                if len.is_none_or(|len| len > TEXT_LIMIT) {
+                    .fold(separators, |len, part| len.saturating_add(part.len()));
+                if total > TEXT_LIMIT {
                     return Err("joined string exceeds 64 MiB".into());
                 }
                 Self::string(parts.join(separator))
@@ -344,10 +293,7 @@ impl Value {
         let Self::Number(value) = self else {
             return None;
         };
-        value
-            .as_i64()
-            .map(i128::from)
-            .or_else(|| value.as_u64().map(i128::from))
+        value.as_i128().filter(|n| INTEGERS.contains(n))
     }
     pub fn number(&self) -> Option<f64> {
         match self {
@@ -356,11 +302,10 @@ impl Value {
         }
     }
     pub fn from_integer(value: i128) -> Result<Self, String> {
-        i64::try_from(value)
-            .map(Number::from)
-            .or_else(|_| u64::try_from(value).map(Number::from))
+        Number::from_i128(value)
+            .filter(|_| INTEGERS.contains(&value))
             .map(Self::Number)
-            .map_err(|_| "integer exceeds its 64-bit domain".into())
+            .ok_or_else(|| "integer exceeds its 64-bit domain".into())
     }
     pub fn text(&self) -> Result<&str, String> {
         match self {
@@ -372,7 +317,7 @@ impl Value {
         Ok(match self {
             Self::String(value) => Cow::Borrowed(value),
             Self::Bool(value) => Cow::Borrowed(if *value { "true" } else { "false" }),
-            value if value.integer().is_some() => value.integer().unwrap().to_string().into(),
+            value if let Some(number) = value.integer() => number.to_string().into(),
             _ => return Err("map key requires a string, integer or bool".into()),
         })
     }
@@ -386,57 +331,13 @@ impl Value {
             Self::List(values) => values
                 .get(key.index()?)
                 .ok_or_else(|| "list index out of bounds".into()),
-            Self::Map(values) => values
-                .get(key.key()?.as_ref())
-                .ok_or_else(|| format!("missing key {:?}", key.key().unwrap())),
-            _ => Err("indexing requires a list or map".into()),
-        }
-    }
-    pub fn get_path(&self, path: &[PathStep<Self>], graph: &Graph) -> Result<Self, String> {
-        path.iter()
-            .try_fold(self.clone(), |value, step| match step {
-                PathStep::Project(ty) => Ok(Self::from(graph.project(*ty, &value.into())?)),
-                PathStep::Member(key) => value.get(key).cloned(),
-            })
-    }
-    pub fn set_path(
-        &mut self,
-        path: &[PathStep<Self>],
-        value: Self,
-        graph: &Graph,
-    ) -> Result<(), String> {
-        let Some((step, tail)) = path.split_first() else {
-            *self = value;
-            return Ok(());
-        };
-        let key = match step {
-            PathStep::Project(ty) => {
-                let mut payload = Self::from(graph.project(*ty, &self.clone().into())?);
-                payload.set_path(tail, value, graph)?;
-                *self = Self::from(graph.construct(*ty, payload.into())?);
-                return Ok(());
-            }
-            PathStep::Member(key) => key,
-        };
-        match self {
-            Self::List(values) => Arc::make_mut(values)
-                .get_mut(key.index()?)
-                .ok_or_else(|| "list index out of bounds".to_owned())?
-                .set_path(tail, value, graph),
             Self::Map(values) => {
-                let key = key.key()?.into_owned();
-                let values = Arc::make_mut(values);
-                if tail.is_empty() {
-                    values.insert(key, value);
-                    Ok(())
-                } else {
-                    values
-                        .get_mut(&key)
-                        .ok_or_else(|| format!("missing key {key:?}"))?
-                        .set_path(tail, value, graph)
-                }
+                let key = key.key()?;
+                values
+                    .get(key.as_ref())
+                    .ok_or_else(|| format!("missing key {key:?}"))
             }
-            _ => Err("assignment requires a list or map".into()),
+            _ => Err("indexing requires a list or map".into()),
         }
     }
 }

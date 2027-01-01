@@ -1,7 +1,62 @@
-//! File output shared by capture tools; scheduling and completion stay with callers.
+//! Image output, delivery and completion signals shared by the capture tools.
+use crate::prelude::*;
 use anyhow::Result;
-use bevy::prelude::Image;
-use std::{fs, path::Path};
+use bevy::{prelude::*, render::view::screenshot::ScreenshotCaptured};
+use std::{
+    fs,
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+};
+
+/// Writes may arrive after a timeout. Track failures and the total successful
+/// count independently of the token for a particular held frame.
+#[derive(Default)]
+pub(super) struct Writes {
+    pub failed: AtomicBool,
+    pub written: AtomicU32,
+}
+pub(super) enum Delivery {
+    Required(&'static str),
+    Probe,
+    Window(Arc<Writes>),
+    Held(Arc<Writes>, Arc<AtomicBool>, serde_json::Value),
+}
+impl Delivery {
+    pub fn to(self, path: PathBuf) -> impl Fn(On<ScreenshotCaptured>, MessageWriter<AppExit>) {
+        move |event, mut exit| {
+            let metadata = match &self {
+                Self::Held(_, _, metadata) => Some(metadata),
+                _ => None,
+            };
+            let result = write(&event.image, &path, metadata);
+            match &self {
+                Self::Required(context) => result.expect(context),
+                Self::Held(writes, completed, _) => match result {
+                    Ok(()) => {
+                        writes.written.fetch_add(1, Ordering::Release);
+                        completed.store(true, Ordering::Release);
+                    }
+                    Err(error) => {
+                        error!("New Game screenshot failed: {error:#}");
+                        writes.failed.store(true, Ordering::Release);
+                    }
+                },
+                Self::Window(writes) if result.is_ok() => {
+                    writes.written.fetch_add(1, Ordering::Release);
+                }
+                Self::Window(_) | Self::Probe => {
+                    if let Err(error) = result {
+                        if matches!(self, Self::Probe) {
+                            error!("Fixed-resolution probe screenshot failed: {error:#}");
+                        } else {
+                            error!("Window replay screenshot: {error:#}");
+                        }
+                        exit.write(AppExit::error());
+                    }
+                }
+            }
+        }
+    }
+}
 
 pub(super) fn write(
     image: &Image,

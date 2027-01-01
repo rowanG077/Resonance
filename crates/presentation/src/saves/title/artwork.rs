@@ -1,6 +1,7 @@
 //! Bind the title's retained texture slots to one read-only paint pass.
 use super::*;
-use crate::{Art, HEIGHT, MeshMaterial2d, TitleImage, TitleQuad, TitleText, WIDTH};
+use crate::{Art, HEIGHT, MeshMaterial2d, TitleQuad, TitleText, WIDTH};
+use resonance_content::Required;
 use resonance_game::menu::script::paint::art::Texture;
 use resonance_game::menu::script::paint::query;
 use resonance_game::menu::script::{
@@ -26,17 +27,9 @@ pub(crate) struct Artwork<'w, 's> {
     diagnostics: Res<'w, crate::diagnostics::Diagnostics>,
 }
 
-struct Slot<'a> {
-    quad: &'a TitleQuad,
-    material: &'a MeshMaterial2d<TitleText>,
-    transform: Mut<'a, Transform>,
-    sprite: Option<(&'a TitleImage, [f32; 4])>,
-    tint: Vec4,
-}
-
 struct Pass<'a> {
-    slots: Vec<Slot<'a>>,
-    images: &'a [TitleImage],
+    art: &'a Art,
+    sprites: Vec<Option<(&'a Handle<Image>, [f32; 4], Vec4)>>,
     next: Option<(&'a Frame, f32)>,
 }
 
@@ -46,49 +39,36 @@ impl Artwork<'_, '_> {
         let Some(selector) = self.selector.as_deref() else {
             return Ok(());
         };
-        let current = selector.frame();
         let mut pass = Pass {
-            slots: self
-                .quads
-                .iter_mut()
-                .map(|(quad, material, transform)| Slot {
-                    quad,
-                    material,
-                    transform,
-                    sprite: None,
-                    tint: Vec4::X,
-                })
-                .collect(),
-            images: &self.art.images,
+            art: &self.art,
+            sprites: vec![None; self.art.slots.len()],
             next,
         };
-        if let Some(frame) = current.filter(|frame| frame.themed()) {
-            // ECS iteration order can change when reloading a language.
-            pass.slots.sort_unstable_by_key(|s| s.quad.index);
+        if let Some(frame) = selector.frame().filter(|frame| frame.themed()) {
             frame.run_paint(&mut pass)?;
         }
         // Only publish the new frame if the entire paint program succeeded.
-        for mut slot in pass.slots {
-            let Some(mut material) = self.materials.get_mut(&slot.material.0) else {
+        for (quad, handle, mut transform) in &mut self.quads {
+            let Some(mut material) = self.materials.get_mut(&handle.0) else {
                 self.diagnostics
                     .0
                     .report("title layout", anyhow::anyhow!("missing title material"))?;
                 continue;
             };
-            let Some((image, [cx, cy, width, height])) = slot.sprite else {
+            let Some((image, [cx, cy, width, height], tint)) = pass.sprites[quad.0] else {
                 material.opacity_pulse = Vec4::ZERO;
                 continue;
             };
-            if !self.images.contains(&image.handle) {
+            if !self.images.contains(image) {
                 continue;
             }
-            if material.source != image.handle || material.opacity_pulse != slot.tint {
-                material.source = image.handle.clone();
-                material.opacity_pulse = slot.tint;
+            if material.source != *image || material.opacity_pulse != tint {
+                material.source = image.clone();
+                material.opacity_pulse = tint;
             }
-            slot.transform.translation.x = cx - WIDTH as f32 / 2.;
-            slot.transform.translation.y = HEIGHT as f32 / 2. - cy;
-            slot.transform.scale = Vec3::new(width, height, 1.);
+            transform.translation.x = cx - WIDTH as f32 / 2.;
+            transform.translation.y = HEIGHT as f32 / 2. - cy;
+            transform.scale = Vec3::new(width, height, 1.);
         }
         Ok(())
     }
@@ -97,20 +77,16 @@ impl Artwork<'_, '_> {
 impl query::View for Pass<'_> {
     fn title_slot(&mut self, i: i32) -> Result<query::TitleSlot> {
         // Slot zero also supplies the count for an empty artwork list.
-        if i == 0 && self.slots.is_empty() {
+        if i == 0 && self.art.slots.is_empty() {
             return Ok(Default::default());
         }
-        let Slot { quad, .. } = self.slots.get(i as usize).context("invalid title slot")?;
-        let images = [quad.index, quad.selected_index.unwrap_or(quad.index)];
-        let [normal, selected] =
-            images.map(|id| self.images.get(id).context("invalid title image"));
-        Ok(query::TitleSlot {
-            count: self.slots.len() as i32,
-            row: quad.row.map_or(-1, |row| row as i32),
-            top: quad.top,
-            images: images.map(|id| id as i32),
-            sizes: [normal?, selected?].map(|image| image.size.map(|n| n as f32)),
-        })
+        let slot = *self
+            .art
+            .slots
+            .get(i as usize)
+            .context("invalid title slot")?;
+        ((slot.images[1] as usize) < self.art.images.len()).require("invalid title image")?;
+        Ok(slot)
     }
 }
 impl Canvas for Pass<'_> {
@@ -135,17 +111,17 @@ impl Canvas for Pass<'_> {
         else {
             anyhow::bail!("invalid title texture")
         };
-        ensure!(rect[2] > 0. && rect[3] > 0., "invalid title geometry");
-        let slot = self
-            .slots
+        (rect[2] > 0. && rect[3] > 0.).require("invalid title geometry")?;
+        let sprite = self
+            .sprites
             .get_mut(slot as usize)
             .context("invalid title slot")?;
         let image = self
+            .art
             .images
             .get(image as usize)
             .context("invalid title image")?;
-        slot.tint = Vec4::new(opacity, glow, 0., 0.);
-        slot.sprite = Some((image, rect));
+        *sprite = Some((image, rect, Vec4::new(opacity, glow, 0., 0.)));
         Ok(())
     }
 }

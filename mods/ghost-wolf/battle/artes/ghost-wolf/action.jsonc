@@ -44,7 +44,7 @@
       [
         0,
         {
-          "forward": 0.0
+          "move": {"forward": 0.0}
         }
       ],
       [
@@ -58,14 +58,14 @@
         {
           "trail": {
             "slot": 0,
-            "duration": 14
+            "duration": {"set": 14}
           }
         }
       ],
       [
         16,
         {
-          "pass_through": true
+          "pass_through": {"enabled": true, "duration": 0}
         }
       ],
       [
@@ -126,7 +126,7 @@
       [
         26,
         {
-          "pass_through": false
+          "pass_through": {"enabled": false, "duration": 0}
         }
       ],
       [
@@ -152,7 +152,7 @@
         {
           "trail": {
             "slot": 1,
-            "duration": 10
+            "duration": {"set": 10}
           }
         }
       ],

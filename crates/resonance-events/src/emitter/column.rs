@@ -1,73 +1,52 @@
 //! Stacked discs release upward one at a time, or expand together.
-use super::{inherit, particle};
-use crate::{
-    Actor,
-    effect::{BillboardController, Fade, SpriteOrientation},
-};
+use super::inherit;
+use crate::effect::{BillboardController, Fade, SpriteOrientation};
+use crate::prelude::*;
 
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) enum Phase {
-    #[default]
-    Stacked,
-    Releasing(u32),
-    Done,
-}
+const STACKED: u8 = 0;
+const RELEASING: u8 = 1;
+pub(super) const DONE: u8 = 2;
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Column {
-    pub palette: u16,
-    pub size: f32,
-    pub layers: i32,
-    pub alpha: i32,
-    pub spacing: f32,
-    pub lifetime: u32,
-    pub growth: f32,
-    pub expands: bool,
-    pub single_tick_stack: bool,
-    pub phase: Phase,
-}
-
-impl Column {
-    pub fn emit(
-        &mut self,
-        center: [f32; 3],
-        actor: &Actor,
-        born: u32,
-        random: &mut u32,
-        out: &mut super::Births,
-    ) {
+impl super::Emitter {
+    pub(super) fn column(&mut self, visit: super::Visit<'_, '_>, actor: &Actor) {
+        let expands = self.recipe == super::EmitterRecipe::ExpandingColumn;
+        let [palette, _, layers, alpha, ..] = self.args;
+        let [_, size, _, _, _, spacing, _, growth, ..] = self.floats();
+        let super::Visit { src, rng: _, out } = visit;
         const ACCELERATION: f32 = 1.15;
-        crate::world::random(random);
-        let released = match self.phase {
-            Phase::Stacked => None,
-            Phase::Releasing(age) => Some(age),
-            Phase::Done => return,
-        };
-        let remaining = if self.expands {
-            self.layers
+
+        if self.phase == DONE {
+            return;
+        }
+        let releasing = self.phase == RELEASING;
+        let remaining = if expands || self.phase == STACKED {
+            layers
         } else {
-            self.layers.saturating_sub(released.unwrap_or(0) as i32)
+            layers.saturating_sub(src.age as i32)
         };
-        let count = remaining + i32::from(released.is_some() && !self.expands);
+        let count = remaining + i32::from(releasing && !expands);
         for layer in 0..count.max(0) {
-            let releasing = released.is_some() && (self.expands || layer == remaining);
+            let releasing = releasing && (expands || layer == remaining);
             let lifetime = if releasing {
-                if self.expands { self.lifetime + 1 } else { 301 }
-            } else if self.single_tick_stack {
+                if expands {
+                    self.args[6] as u32 + 1
+                } else {
+                    301
+                }
+            } else if self.assets.single_tick_column_stacks {
                 1
             } else {
                 2
             };
-            let mut p = particle(center, born, self.palette, lifetime.max(1));
+            let mut p = src.particle(palette as u16, lifetime.max(1));
             p.recipe = crate::effect::WORLD_GLOW_SPRITE;
             p.orientation = SpriteOrientation::World;
-            p.position[2] += layer as f32 * self.spacing;
-            p.size = [self.size; 2];
-            p.rgba[3] =
-                (self.alpha * if releasing && !self.expands { 3 } else { 1 }).clamp(0, 255) as u8;
+            p.position[2] += layer as f32 * spacing;
+            p.size = [size; 2];
+            p.rgba[3] = (alpha * if releasing && !expands { 3 } else { 1 }).clamp(0, 255) as u8;
             if releasing {
-                if self.expands {
-                    p.size_delta = self.growth;
+                if expands {
+                    p.size_delta = growth;
                 } else {
                     p.position[2] += ACCELERATION;
                     p.velocity[2] = ACCELERATION;
@@ -82,12 +61,8 @@ impl Column {
             inherit(&mut p, actor);
             out.push(p);
         }
-        if let Some(age) = released {
-            self.phase = if self.expands || remaining <= 0 {
-                Phase::Done
-            } else {
-                Phase::Releasing(age.saturating_add(1))
-            };
+        if releasing && (expands || remaining <= 0) {
+            self.phase = DONE;
         }
     }
 }

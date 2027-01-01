@@ -30,26 +30,17 @@ pub(super) fn snapshot_with(
     paranoid: bool,
     edit: impl FnOnce(&std::path::Path) -> Result<()>,
 ) -> Result<(Files, battle_profile::Table)> {
-    use resonance_content::{battle_rules, resources::Key};
+    use resonance_content::{battle_normal::document::Role, battle_rules, resources::Key};
+    use serde_json::json;
+    use std::collections::BTreeMap;
     let (_root, library) = source::library_with(|root| {
         for id in [
             1, 2, 46, 50, 51, 54, 55, 56, 58, 59, 509, 510, 531, 532, 571, 572, 618,
         ] {
             let definition = if matches!(id, 1 | 2 | 50 | 51) {
-                resonance_content::sound::Definition::Voice {
-                    source: resonance_content::field_audio::speech::Source::Silence {
-                        silence: resonance_content::field_audio::speech::Clock {
-                            frames: 1,
-                            sample_rate: 22050,
-                            channels: 1,
-                        },
-                    },
-                    sample_rate: None,
-                }
+                json!({"kind":"voice","source":{"silence":{"frames":1,"sample_rate":22050,"channels":1}}})
             } else {
-                resonance_content::sound::Definition::Effect {
-                    file: format!("{}/recipe.jsonc", sound(id)),
-                }
+                json!({"kind":"effect","file":format!("{}/effect.flac",sound(id))})
             };
             source::write(root, &sound(id).entry_path(), &definition)?;
         }
@@ -81,9 +72,16 @@ pub(super) fn snapshot_with(
                 .into(),
         };
         source::write(root, battle_rules::PARTY, &common)?;
+        let normals: BTreeMap<_, _> = Role::ALL
+            .into_iter()
+            .map(|role| (role, json!({"action":"battle/artes/test","reach":[0,0]})))
+            .collect();
         for id in 1..=9 {
             let mut profile = profile::profile();
-            let mut casting_voices = battle_profile::VoicePolicy::default();
+            let mut casting_voices: battle_profile::VoicePolicy<
+                resonance_content::sound::Key,
+                arte::Key,
+            > = Default::default();
             if id == 1 {
                 profile.voices = Some(battle_voice::Voices {
                     critical: Some(sound(1)),
@@ -107,48 +105,21 @@ pub(super) fn snapshot_with(
             }
             let key =
                 Key::<battle_rules::Character>::new(format!("battle/profiles/voice-test-{id}"))?;
-            source::write(
-                root,
-                &key.entry_path(),
-                &battle_rules::Character {
-                    profile,
-                    combat: Default::default(),
-                    body_collider: battle_profile::StandingCollider {
-                        radius: 30.,
-                        height: 150.,
-                    },
-                    default_strategy: serde_json::from_value(
-                        serde_json::json!({"target":"nearest", "techniques":"at-once", "position":"frontlines"}),
-                    )?,
-                    companion_tactics: Default::default(),
-                    normal_attacks: resonance_content::battle_normal::document::Role::ALL
-                        .into_iter()
-                        .map(|role| {
-                            (
-                                role,
-                                battle_rules::Normal {
-                                    action: Key::new("battle/artes/test").unwrap(),
-                                    continuation: Default::default(),
-                                    buffer_aerial_input: false,
-                                    reach: [0; 2],
-                                    chain_retry_at: None,
-                                },
-                            )
-                        })
-                        .collect(),
-                    special_guard: None,
-                    chant_sequence: vec![],
-                    finishers: vec![],
-                    casting_voices,
-                    contact_sound: sound(if matches!(id, 1 | 2 | 6 | 7 | 9) {
-                        46
-                    } else {
-                        54
-                    }),
-                    overlimit_voice: None,
-                    item_use_offset: [0.; 3],
-                },
-            )?;
+            let contact = if matches!(id, 1 | 2 | 6 | 7 | 9) {
+                46
+            } else {
+                54
+            };
+            let definition = json!({
+                "profile":profile,
+                "body_collider":{"radius":30,"height":150},
+                "default_strategy":{"target":"nearest", "techniques":"at-once", "position":"frontlines"},
+                "normal_attacks":normals,
+                "casting_voices":casting_voices,
+                "contact_sound":sound(contact),
+                "item_use_offset":[0,0,0]
+            });
+            source::write(root, &key.entry_path(), &definition)?;
             let path = character(id).entry_path();
             let mut owner: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(root.join(&path))?)?;
@@ -157,13 +128,9 @@ pub(super) fn snapshot_with(
         }
         edit(root)
     })?;
-    let files = Files::from_snapshot(
-        library.metadata_snapshot()?,
-        || false,
-        Diagnostics::new(paranoid),
-    )?;
-    let table = resonance_content::battle_rules::party(&files)?;
-    Ok((files, table))
+    let mut snapshot = library.prepare(Diagnostics::new(paranoid), &|| false);
+    let table = resonance_content::battle_rules::party(&mut snapshot)?;
+    Ok((Files::from_snapshot(snapshot)?, table))
 }
 
 #[test]
@@ -234,17 +201,10 @@ fn selected_voice_failures_follow_diagnostics_and_leave_other_lines_available() 
     for paranoid in [false, true] {
         for fault in ["spell", "sound"] {
             let (files, mut profiles) = snapshot(paranoid)?;
-            profiles.members.get_mut(&character(2)).unwrap().profile =
-                profiles.member(&character(1))?.profile.clone();
-            profiles
-                .members
-                .get_mut(&character(2))
-                .unwrap()
-                .profile
-                .voices
-                .as_mut()
-                .unwrap()
-                .critical = Some(sound(2));
+            let mut second = profiles.member(&character(1))?.profile.clone();
+            second.voices.as_mut().unwrap().critical = Some(sound(2));
+            std::sync::Arc::make_mut(profiles.members.get_mut(&character(2)).unwrap()).profile =
+                second;
             if fault == "spell" {
                 profiles.members.remove(&character(2));
             }
@@ -291,15 +251,9 @@ fn selected_voice_failures_follow_diagnostics_and_leave_other_lines_available() 
 #[test]
 fn contact_inventory_prepares_without_audio_packages() -> Result<()> {
     let (files, mut profiles) = snapshot(true)?;
-    profiles
-        .members
-        .get_mut(&character(1))
-        .unwrap()
-        .profile
-        .voices
-        .as_mut()
-        .unwrap()
-        .defeat = Some(sound(618));
+    let lloyd =
+        &mut std::sync::Arc::make_mut(profiles.members.get_mut(&character(1)).unwrap()).profile;
+    lloyd.voices.as_mut().unwrap().defeat = Some(sound(618));
     let enemy = profile::profile();
     for (state, line, voiced) in [
         (0_u32, false, false),
@@ -308,7 +262,8 @@ fn contact_inventory_prepares_without_audio_packages() -> Result<()> {
         (1000, true, false),
         (1001, true, true),
     ] {
-        let colette = &mut profiles.members.get_mut(&character(2)).unwrap().profile;
+        let colette =
+            &mut std::sync::Arc::make_mut(profiles.members.get_mut(&character(2)).unwrap()).profile;
         colette.voices = line.then(|| battle_voice::Voices {
             stunned: Some(sound(2)),
             ..Default::default()
@@ -316,25 +271,29 @@ fn contact_inventory_prepares_without_audio_packages() -> Result<()> {
         let resolver =
             Resolver::new(&files, &profiles, [(36, &enemy)])?.with_colette_state(state.into());
         let mut requested = Vec::new();
-        let audio = battle::contact_audio::prepare(
-            &resolver,
-            &[
-                ModelSource::Party(character(1)),
-                ModelSource::Party(character(2)),
-                ModelSource::Enemy(36),
-            ],
-            |sound| {
-                requested.push(sound);
-                resolve(sound)
-            },
-        )?;
-        assert_eq!(audio.actors[0].neutral, Some(selected(&files, 46)?));
-        assert_eq!(audio.actors[0].voices.defeat, Some(selected(&files, 618)?));
-        assert_eq!(audio.actors[1].voices.hurt, [None; 2]);
+        let actors = [
+            ModelSource::Party(character(1)),
+            ModelSource::Party(character(2)),
+            ModelSource::Enemy(36),
+        ];
+        let mut capture = |sound| {
+            requested.push(sound);
+            resolve(sound)
+        };
+        let audio = battle::contact_audio::prepare(&resolver, &actors, &mut capture)?;
+        let voices = actors
+            .iter()
+            .map(|actor| {
+                battle::feedback::ActorFeedback::from_voices(&resolver, actor, &mut capture)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(audio.neutral[0], Some(selected(&files, 46)?));
+        assert_eq!(voices[0].defeat, Some(selected(&files, 618)?));
+        assert_eq!(voices[1].hurt, [None; 2]);
         let stunned = selected(&files, 2)?;
-        assert_eq!(audio.actors[1].voices.stunned, voiced.then_some(stunned));
+        assert_eq!(voices[1].stunned, voiced.then_some(stunned));
         assert_eq!(requested.contains(&stunned), voiced);
-        assert_eq!(audio.actors[2].voices.hurt, [None; 2]);
+        assert_eq!(voices[2].hurt, [None; 2]);
         for cue in [46, 54, 55, 56, 58, 59, 618] {
             assert!(requested.contains(&selected(&files, cue)?));
         }

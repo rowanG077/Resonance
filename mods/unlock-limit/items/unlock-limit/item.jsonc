@@ -1,5 +1,6 @@
 {
   "category": "battle_item",
+  "icon": "items/energy-tablets",
   "price": 1500,
   "text": {
     "name": "Unlock Limit",

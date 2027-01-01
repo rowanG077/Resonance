@@ -1,12 +1,8 @@
 //! Martial projectiles share the authored timeline and elapsed launch track.
 use crate::battle::encounter::resources::Resources;
-use anyhow::{Context, Result};
-use resonance_battle::{AttackEvent, AttackOrigin, HitShape, ProjectileScatter, ProjectileShot};
-use resonance_content::{
-    action::TechniqueTrack as Attack,
-    battle_martial::{BurstProjectile, ContactBurst, Launch, Shockwave, Shots},
-};
-use std::sync::Arc;
+use crate::prelude::*;
+use resonance_battle::{AttackEvent, HitShape, ProjectileScatter, ProjectileShot, ShotHeading};
+use resonance_content::battle_martial::{BurstProjectile, Callbacks, Fire, Salvo, Shockwave};
 
 impl Resources<'_> {
     pub(in crate::battle) fn shockwaves(
@@ -31,107 +27,85 @@ impl Resources<'_> {
 
     pub(super) fn shot_events(
         &mut self,
-        source: &Attack,
-        shots: Shots,
+        salvo: &Salvo,
         events: &mut Vec<(u16, AttackEvent)>,
     ) -> Result<()> {
-        let mut projectile = |member: u16, rule: u8, burst| {
-            let mut row = self.projectiles.member(member)?.clone();
-            let hit = source
-                .callback_hits
-                .get(&rule)
-                .context("missing martial projectile hit")?;
-            if let Some(effect) = burst {
-                row.contact.bypass_guard = false;
-                row.bindings.birth_effect.member = effect;
+        let mut scatter = None;
+        let mut projectile = match salvo.fire {
+            Fire::Burst { effect } => {
+                self.burst(salvo.projectile.member, effect, &salvo.projectile.hit)?
             }
-            self.martial_projectile(&row, hit, None, None)
+            _ => self.callback_projectile(salvo.projectile)?,
         };
-        let shot = |definition, launch: &Launch, scatter| {
-            (
-                launch.at,
-                AttackEvent::ProjectileShot(Arc::new(ProjectileShot {
-                    definition,
-                    offset: launch.offset,
-                    heading_offset: launch.heading,
-                    scatter,
-                })),
-            )
-        };
-        match shots {
-            Shots::Volley { member, burst } => {
-                let mut primary = projectile(member, 0, None)?;
-                let mut secondary = None;
-                if let Some(burst) = burst {
-                    let child = projectile(burst.member, 1, Some(burst.effect))?;
-                    if burst.rebound {
-                        Arc::make_mut(&mut primary).effects.rebound_projectile = Some(child);
-                    } else {
-                        secondary = Some(child);
-                    }
-                }
-                for launch in &source.launches {
-                    let definition = if launch.secondary {
-                        secondary.as_ref().context("missing secondary projectile")?
-                    } else {
-                        &primary
-                    };
-                    events.push(shot(Arc::clone(definition), launch, None));
-                }
+        let row = Arc::make_mut(&mut projectile);
+        match salvo.fire {
+            Fire::Rebound(child) => {
+                row.effects.rebound_projectile = Some(self.burst(
+                    child.projectile.member,
+                    child.effect,
+                    &child.projectile.hit,
+                )?)
             }
-            Shots::Sweep {
-                member,
-                forward,
-                ground,
-            } => {
-                let mut definition = projectile(member, 0, None)?;
-                Arc::make_mut(&mut definition).offset[2] += forward;
-                events.extend(source.launches.iter().map(|launch| {
-                    (
-                        launch.at,
-                        AttackEvent::ProjectileAt {
-                            definition: Arc::clone(&definition),
-                            origin: AttackOrigin::ActorRoot,
-                            heading: None,
-                            height: ground.then_some(0.),
-                        },
-                    )
-                }));
-            }
-            Shots::Rain {
-                opening,
-                opening_lifetime,
-                member,
+            Fire::Scatter {
                 position_range,
                 position_step,
             } => {
-                let mut opening = projectile(opening, 0, None)?;
-                Arc::make_mut(&mut opening).lifetime = Some(opening_lifetime);
-                let mut rain = projectile(member, 1, None)?;
-                let definition = Arc::make_mut(&mut rain);
-                // Grid placement replaces the local offset. The scatter draw
-                // also consumes the template's lateral jitter in tenths.
-                let scatter = ProjectileScatter {
+                // The grid replaces the template offset and consumes its lateral jitter in tenths.
+                scatter = Some(ProjectileScatter {
                     position_range,
                     position_step,
-                    lateral_range: (definition.motion.velocity_jitter[0] * 10.) as u16,
+                    lateral_range: ((row.motion.velocity_jitter[0] * 10.) as u16)
+                        .try_into()
+                        .context("missing projectile scatter jitter")?,
                     lateral_step: 0.1,
-                };
-                definition.offset = [0.; 3];
-                definition.motion.velocity_jitter = [0.; 3];
-                for launch in &source.launches {
-                    events.push(if launch.secondary {
-                        shot(Arc::clone(&rain), launch, Some(scatter))
-                    } else {
-                        (launch.at, AttackEvent::projectile(Arc::clone(&opening)))
-                    });
-                }
+                });
+                row.offset = [0.; 3];
+                row.motion.velocity_jitter = [0.; 3];
             }
+            Fire::Sweep { forward, .. } => row.offset[2] += forward,
+            Fire::Opening { lifetime } => row.lifetime = Some(lifetime),
+            Fire::Volley | Fire::Burst { .. } => {}
+        }
+        let ground = matches!(salvo.fire, Fire::Sweep { ground: true, .. });
+        for launch in &salvo.launches {
+            let definition = Arc::clone(&projectile);
+            let event = if matches!(salvo.fire, Fire::Opening { .. }) {
+                AttackEvent::projectile(definition)
+            } else {
+                let shot = ProjectileShot {
+                    origin: launch.origin.bind(false)?,
+                    offset: launch.offset,
+                    heading: ShotHeading::Turn(launch.heading),
+                    scatter,
+                    height: ground.then_some(0.),
+                };
+                AttackEvent::Projectile { definition, shot }
+            };
+            events.push((launch.at, event));
         }
         Ok(())
     }
 
-    pub(in crate::battle) fn contact_burst(&mut self, burst: &ContactBurst) -> Result<AttackEvent> {
+    fn burst(
+        &mut self,
+        member: u16,
+        birth: u8,
+        hit: &resonance_content::battle_action::ActionHit,
+    ) -> Result<Arc<resonance_battle::ProjectileDefinition>> {
+        let mut row = self.rules.projectiles.member(member)?.clone();
+        row.contact.bypass_guard = false;
+        row.bindings.birth_effect.member = birth;
+        self.martial_projectile(&row, hit, None, None)
+    }
+
+    pub(in crate::battle) fn contact_burst(
+        &mut self,
+        source: &Callbacks,
+        events: &mut Vec<(u16, AttackEvent)>,
+    ) -> Result<()> {
+        let Some(burst) = &source.contact_burst else {
+            return Ok(());
+        };
         let definition = match burst.projectile {
             BurstProjectile::Cylinder {
                 lifetime,
@@ -144,19 +118,18 @@ impl Resources<'_> {
                 HitShape::Cylinder,
                 [radius, height],
             )?),
-            BurstProjectile::Resident { member, birth } => {
-                let mut row = self.projectiles.member(member)?.clone();
-                row.contact.bypass_guard = false;
-                row.bindings.birth_effect.member = birth;
-                self.martial_projectile(&row, &burst.hit, None, None)?
-            }
+            BurstProjectile::Resident { member, birth } => self.burst(member, birth, &burst.hit)?,
         };
-        Ok(AttackEvent::ContactBurst {
-            definition,
-            appearance: burst
-                .effect
-                .map(|effect| self.prepared.effect_member(&self.techniques, effect))
-                .transpose()?,
-        })
+        events.push((
+            burst.at,
+            AttackEvent::ContactBurst {
+                definition,
+                appearance: burst
+                    .effect
+                    .map(|effect| self.prepared.effect_member(self.techniques, effect))
+                    .transpose()?,
+            },
+        ));
+        Ok(())
     }
 }

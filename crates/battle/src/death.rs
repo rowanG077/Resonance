@@ -1,6 +1,6 @@
 //! Death and revival change availability independently of their visual feedback.
-use crate::{Actor, ActorId, Battle, Cue, Side};
-use anyhow::{Result, ensure};
+use crate::attack::PlayPose;
+use crate::prelude::*;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ActorAvailability {
@@ -43,28 +43,19 @@ impl Actor {
 impl Battle {
     /// Result performance requires active Over Limit; a merely full gauge is insufficient.
     pub fn end_overlimit(&mut self, id: ActorId) -> Result<()> {
-        ensure!(!self.ended, "Over Limit change after battle completion");
+        (!self.ended).require("Over Limit change after battle completion")?;
         self.actor(id)?;
-        let actor = &mut self.actors[id.index()];
+        let actor = &mut self.actors[id];
         if actor.overlimit.is_active() {
             actor.overlimit = crate::OverLimit::default();
         }
         Ok(())
     }
 
-    fn react_to_ally_death(&mut self, victim: ActorId) {
-        for index in 0..self.actors.len() {
-            let actor = &self.actors[index];
-            if index != victim.index() && actor.side == Side::Party && actor.available() {
-                self.gain_overlimit(ActorId(index as u8), 10);
-            }
-        }
-    }
-
-    pub(crate) fn advance_dead(&mut self, index: usize) {
-        let actor = &mut self.actors[index];
+    pub(crate) fn advance_dead(&mut self, id: ActorId) {
+        let actor = &mut self.actors[id];
         actor.reaction.defeat_pose = DefeatPose::at_visit(actor);
-        if !self.prepared.actor_setup[index].stationary_defeat {
+        if !self.prepared.actor_setup[id].stationary_defeat {
             // Defeat retains the motion established by the last action or recoil.
             // In particular, scripted airborne defeat can keep zero gravity.
             actor
@@ -76,74 +67,93 @@ impl Battle {
             .brake(actor.position[1], crate::Activity::Defeated);
     }
 
-    pub(crate) fn enter_death(&mut self, id: ActorId, cues: &mut Vec<Cue>) -> bool {
-        if !self.defeat_actor(id, cues) {
+    pub(crate) fn enter_death(&mut self, id: ActorId) -> bool {
+        if !self.defeat_actor(id) {
             return false;
         }
-        if let Some(layers) = self.prepared.actor_setup[id.index()].knockout_expression {
+        if let Some(layers) = self.prepared.actor_setup[id].knockout_expression {
             self.model_requests
                 .push(crate::ModelRequest::KnockoutExpression { actor: id, layers });
         }
-        cues.push(Cue::Defeated { actor: id });
+        self.cues.push(Cue::Defeated { actor: id });
         true
     }
 
-    pub(crate) fn enter_contact_death(&mut self, id: ActorId, cues: &mut Vec<Cue>) {
-        if self.enter_death(id, cues) {
+    pub(crate) fn enter_contact_death(&mut self, id: ActorId) {
+        if self.enter_death(id) {
             // Interrupt an outgoing guard or stun hold, then respect later pose requests.
             self.model_requests.push(crate::ModelRequest::Hurt {
                 actor: id,
                 alternate: false,
             });
-            self.actors[id.index()].reaction.defeat_pose = DefeatPose::Preserve;
+            self.actors[id].reaction.defeat_pose = DefeatPose::Preserve;
         }
     }
 
     /// Scripted deaths supply their own feedback through the action timeline.
-    pub(crate) fn defeat_actor(&mut self, id: ActorId, cues: &mut Vec<Cue>) -> bool {
-        if self.actors[id.index()].availability == ActorAvailability::Dead {
+    pub(crate) fn defeat_actor(&mut self, id: ActorId) -> bool {
+        if self.actors[id].availability == ActorAvailability::Dead {
             return false;
         }
-        self.release_capture_links(id);
-        self.cancel_pending_item(id);
-        self.clear_technique_command(id);
-        self.interrupt_actor(id, cues);
-        if self.actors[id.index()].side == Side::Party {
-            let first = self.actors[id.index()].control_slot == crate::ControllerPort::One;
+        self.disable_actor(id, ActorAvailability::Dead);
+        if self.actors[id].side == Side::Party {
+            let first = self.actors[id].control_slot == crate::ControllerPort::One;
             self.ledger.death(id, first);
-            self.react_to_ally_death(id);
+            for ally in self.actor_ids() {
+                let actor = &self.actors[ally];
+                if actor.side == Side::Party && actor.available() {
+                    self.gain_overlimit(ally, 10);
+                }
+            }
         }
-        let actor = &mut self.actors[id.index()];
-        if actor.conditions.clear_base() {
-            actor.elements.enchantment = None;
-        }
+        let actor = &mut self.actors[id];
         actor.sample_gauge_trails();
-        actor.availability = ActorAvailability::Dead;
         actor.reaction.defeat_pose = DefeatPose::Hit;
         actor.time_stop = 0;
-        actor.guard.active = false;
         actor.reaction.protection = Default::default();
         actor.overlimit = crate::OverLimit::default();
-        self.ledger.record_combo_damage(actor.reaction.combo_damage);
-        actor.reaction.combo_hits = 0;
-        actor.reaction.combo_damage = 0;
         true
     }
 
-    pub(crate) fn enter_revival(&mut self, id: ActorId, cues: &mut Vec<Cue>) {
-        self.interrupt_actor(id, cues);
-        let actor = &mut self.actors[id.index()];
+    /// Inactive actors cannot own captures, queued commands, or a live action.
+    pub(crate) fn cancel_actor_tasks(&mut self, id: ActorId) {
+        self.release_capture_links(id);
+        self.cancel_pending_item(id);
+        self.clear_technique_command(id);
+        self.interrupt_actor(id);
+    }
+
+    pub(crate) fn disable_actor(&mut self, id: ActorId, status: ActorAvailability) {
+        self.cancel_actor_tasks(id);
+        let actor = &mut self.actors[id];
+        let stone = status == ActorAvailability::Petrified;
+        if actor.conditions.clear_base(stone) {
+            actor.elements.enchantment = None;
+        }
+        actor.availability = status;
+        actor.guard.active = false;
+        if stone {
+            actor.guard.recovery = 0;
+        } else {
+            self.ledger.record_combo_damage(actor.reaction.combo_damage);
+        }
+        actor.reaction.combo_hits = 0;
+        actor.reaction.combo_damage = 0;
+    }
+
+    pub(crate) fn enter_revival(&mut self, id: ActorId) {
+        self.interrupt_actor(id);
+        let actor = &mut self.actors[id];
         actor.reaction.protection.recover();
         actor.reaction.recoil = Default::default();
         actor.reaction.defeat_pose = DefeatPose::Hit;
         actor.availability = ActorAvailability::Active;
-        if let Some((pose, ticks)) = self.prepared.actor_setup[id.index()].revival {
-            pose.play(self, id.index());
+        if let Some((pose, ticks)) = self.prepared.actor_setup[id].revival {
+            pose.play(self, id);
             self.set_task(
-                id.index(),
+                id,
                 crate::state::ActorTask::Recovering {
                     remaining: ticks.max(crate::knockdown::GET_UP_DURATION) - 1,
-                    after_hit: false,
                     idle_pose: None,
                 },
             );

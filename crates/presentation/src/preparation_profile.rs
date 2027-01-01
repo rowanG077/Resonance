@@ -1,9 +1,6 @@
 //! Opt-in diagnostic scopes; inclusive synchronous wall time, with worker overlap.
-use std::{
-    collections::BTreeMap,
-    sync::{Mutex, OnceLock},
-    time::Instant,
-};
+use crate::test_support::prelude::*;
+use std::sync::{Mutex, OnceLock};
 
 pub(crate) fn enabled() -> bool {
     *OnceLock::get_or_init(&ENABLED, || {

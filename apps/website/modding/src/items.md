@@ -8,7 +8,7 @@ in a later [quest](story.md). [Start a new mod](first-mod.md#start-a-mod).
 ./resonance mod init workshop/orchard
 ```
 
-Add the item and an overlay alongside the two generated files.
+Add the item and a shop patch alongside the two generated files.
 
 ```text
 workshop/orchard/
@@ -18,7 +18,9 @@ workshop/orchard/
 │   └── orchard/
 │       └── pear-gel/
 │           └── item.jsonc
-└── overlay.sym
+└── shops/
+    └── marble-s/
+        └── shop.patch.jsonc
 ```
 
 The outer `orchard` names your installation folder. The inner `orchard`
@@ -33,6 +35,7 @@ Save this as `workshop/orchard/items/orchard/pear-gel/item.jsonc`.
 {
   "category": "gel",
   "price": 85,
+  "icon": "items/pear",
   "text": {
     "name": "Pear Gel",
     "description": "A gel made with ripe pears.\n",
@@ -63,39 +66,20 @@ also accept [menu text](interface.md) such as
 follows the player's configuration. For a larger stack, set `stack_limit`.
 The default is one for key items and twenty for other items.
 
-At this point the item exists, but nobody sells it. Loading a save grants
-nothing. Next, borrow the Pear icon and make the new item available.
+The `icon` field uses the Pear item's icon. If another mod changes the Pear
+icon, Pear Gel follows it. Use a key that leads to an item with an image.
+A missing image or a loop of references fails the check.
 
 ## Connect it to Marble's
 
-Save the following complete program as `workshop/orchard/overlay.sym`.
+Nobody sells the new gel yet. Save this as
+`workshop/orchard/shops/marble-s/shop.patch.jsonc`.
 
-```text
-script assets;
-use assets::Library;
-use std;
-
-pub fn patch(original: Library) -> Library {
-    let mut library = original;
-    let mut gel = library.items["items/orchard/pear-gel"];
-    gel.icon = library.items["items/pear"].icon;
-    library.items["items/orchard/pear-gel"] = gel;
-
-    let mut shop = library.shops["shops/marble-s"];
-    shop.stock = std::map::insert(shop.stock, "items/orchard/pear-gel", 5000);
-    library.shops["shops/marble-s"] = shop;
-    return library;
-}
+```json
+{ "stock": { "items/orchard/pear-gel": 5000 } }
 ```
 
-The overlay sees your new document because it runs after the full files in
-its layer. The first block copies an existing icon reference, including its
-rectangle and coordinate size. The second adds a new offer to the inherited
-shop. No image bytes need to travel with the mod.
-
-**Follow the assignments.** `std::map::insert` returns a map. Assign it
-to `shop.stock`, put the edited shop back, then return the edited library.
-Changing a local copy alone has no effect on the library you return.
+The patch adds a single offer. All the other offers stay in the shop.
 
 ## Check both ends
 
@@ -116,11 +100,86 @@ character. Check both the field and battle menus. Use a character missing
 at least 40% of maximum HP so that the HP cap doesn't hide the difference
 from Apple Gel.
 
+## Equipment and field actions
+
+To give the Wooden Blade 85 slash and a penalty of 3 accuracy, create
+`items/wooden-blade/item.patch.jsonc` in your mod.
+
+```json
+{
+  "stats": { "slash": 85, "accuracy": -3 }
+}
+```
+
+The original 60 thrust stays in place. These are signed bonuses in stat
+points. In a new item, omitted bonuses are zero. In a patch, omitted
+bonuses keep their earlier values. Set a bonus to zero to cancel it.
+
+Use `slash`, `thrust`, `defense`, `intelligence`, `accuracy`, `evasion` and
+`luck`. You can list the available names even before importing the game.
+
+```sh
+./resonance assets describe items/wooden-blade/item.jsonc stats
+```
+
+For a relative change, use `item.patch.sym` in place of the JSONC patch.
+This adds 15 slash to the current value, including any earlier mod's changes.
+
+```text
+script assets;
+use assets::Item;
+
+pub fn patch(original: Item) -> Item {
+    let mut item = original;
+    item.stats.slash = original.stats.slash + 15;
+    return item;
+}
+```
+
+When two items have the same sort key, the game uses the first matching
+item binding. Unbound items follow in catalogue order. Set `native_order`
+to supply a tie breaker.
+
+Equipment uses the same condition names as battle profiles. Inside
+`properties`, list passive benefits in `intrinsic`, forced effects in
+`ailments`, and blocked effects in `immunities`. For example,
+`"intrinsic": ["casting_speed", "kill_tp_recovery"]` grants two benefits.
+Use `"immunities": ["poison_mild", "poison_severe"]` to block both
+strengths of poison. Equipping the item leaves existing poison in place.
+
+An herb's `field_use.amount` is measured in stat points, or a percentage
+when `percent` is true. A flat 1.5 strength bonus adds fifteen tenths.
+HP and TP use whole points. Set `field_usable` to true to enable the
+action in the field. The independent `battle_usable` flag controls battle use.
+
 ## Try a different battle action
+
+To grant a temporary boost, set `battle_use` to
+`{"kind":"grant","buff":"flare"}`. For an elemental weapon boost, use
+`{"kind":"grant","buff":{"quartz":"ice"}}`. To remove conditions, use
+`{"kind":"cure","scope":"physical"}` for a Panacea Bottle effect,
+`anti_magic` for a Remedy Bottle, or `all` for a Miracle Bottle.
+
+In a patch, changing `kind` keeps the other fields. Remove fields that
+only belonged to the old action. For example, this
+`items/apple-gel/item.patch.jsonc` switches from healing to Flare while
+keeping the gel-use counter.
+
+```json
+{
+  "battle_use": {
+    "kind": "grant", "buff": "flare",
+    "hp": null, "tp": null, "party": null
+  }
+}
+```
+
+Use `null` only for fields present in the earlier document. Check the
+resolved item first if other mods also change this action.
 
 The [repository examples](https://github.com/rowanG077/Resonance/tree/main/mods)
 use this pattern with other supported actions. Open each project's
-`items/<name>/item.jsonc` and `overlay.sym` to follow it from the definition
+`items/<name>/item.jsonc` and `shops/<shop>/shop.patch.jsonc` to follow it from the definition
 to the shop.
 
 | What to buy | How to test `battle_use.kind` |

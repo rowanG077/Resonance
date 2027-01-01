@@ -1,0 +1,12 @@
+stage_bounds	result = (globals[story::GlobalId::Story] <= s32(12802999));	Story] <= bound_before(story::StoryStage::RaineSearchWithMithosAgreed)
+stage_bounds	result = (12802999 >= globals[story::GlobalId::Story]);	bound_before(story::StoryStage::RaineSearchWithMithosAgreed) >= globals[story::GlobalId::Story]
+stage_bounds	result = (globals[story::GlobalId::Story] < 12802999);	Story] < 12802999
+stage_bounds	result = (globals[story::GlobalId::Story] == 12802999);	Story] == 12802999
+stage_bounds	result = (globals[story::GlobalId::Story] = 12802999);	Story] = 12802999
+stage_bounds	result = (memory::i32[0x0810] = globals[story::GlobalId::Story]);	memory::i32[0x0810] = globals[story::GlobalId::Story]
+stage_bounds	goto check;	goto L_
+stage_bounds	check: result = (memory::i32[0x0810] <= 12802999);	memory::i32[0x0810] <= bound_before(story::StoryStage::RaineSearchWithMithosAgreed)
+stage_bounds	result = (memory::i32[0x0810] <= (12802000 + 999));	encoded(bound_before(story::StoryStage::RaineSearchWithMithosAgreed), 12802000 + 999)
+stage_bounds	result = (memory::i32[0x0814] <= 12802999);	memory::i32[0x0814] <= 12802999
+stage_bounds	result = (globals[story::GlobalId::ColetteAngelProgress] <= 12802999);	ColetteAngelProgress] <= 12802999
+stage_bounds	result = (globals[story::GlobalId::ColetteAngelProgress] <= 300);	ColetteAngelProgress] <= story::ColetteAngelStage::VoicelessEligibilityLowerBound

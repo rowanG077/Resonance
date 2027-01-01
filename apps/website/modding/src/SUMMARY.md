@@ -46,6 +46,8 @@
 # Reference
 
 - [SymphoniaScript reference](language-reference.md)
+- [Story progress and flags](story-reference.md)
+- [Field and world flags](field-flags.md)
 
 # Release
 

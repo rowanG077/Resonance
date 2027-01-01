@@ -17,35 +17,27 @@ macro_rules! integers {
 }
 integers!(u8, u16, u32, i8, i32);
 
-pub(in super::super) struct Number<T>(T);
-impl<'de, T: Integer> Deserialize<'de> for Number<T> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        i128::deserialize(deserializer).map(|value| Number(T::clamp(value)))
-    }
-}
-
 pub(in super::super) fn number<'de, D: Deserializer<'de>, T: Integer>(
     deserializer: D,
 ) -> Result<T, D::Error> {
-    Number::deserialize(deserializer).map(|value| value.0)
+    i128::deserialize(deserializer).map(T::clamp)
 }
 
 pub(in super::super) fn array<'de, D: Deserializer<'de>, T: Integer, const N: usize>(
     deserializer: D,
 ) -> Result<[T; N], D::Error>
 where
-    [Number<T>; N]: Deserialize<'de>,
+    [i128; N]: Deserialize<'de>,
 {
-    <[Number<T>; N]>::deserialize(deserializer).map(|values| values.map(|value| value.0))
+    <[i128; N]>::deserialize(deserializer).map(|values| values.map(T::clamp))
 }
 
 pub(in super::super) fn counts<'de, D: Deserializer<'de>, T: Integer, K: Ord + Deserialize<'de>>(
     deserializer: D,
 ) -> Result<BTreeMap<K, T>, D::Error> {
-    BTreeMap::<K, Number<T>>::deserialize(deserializer).map(|values| {
-        values
-            .into_iter()
-            .map(|(id, value)| (id, value.0))
-            .collect()
-    })
+    let values = BTreeMap::<K, i128>::deserialize(deserializer)?;
+    Ok(values
+        .into_iter()
+        .map(|(key, n)| (key, T::clamp(n)))
+        .collect())
 }

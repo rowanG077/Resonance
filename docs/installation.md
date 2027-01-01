@@ -51,16 +51,29 @@ Run the first command once and the second whenever you want to play.
 ./resonance
 ```
 
-A full import builds a new `local/steam-assets` library before replacing the
-old one. Allow space for both copies. Keep imported game files private and
-put your edits in separate mods under `local/mods`.
+A full import builds and checks a new `local/steam-assets` library before
+replacing the old one. If you include `--gamecube`, the importer prepares
+both the library and the enhancement mod before installing either. Allow
+space for both the old and new copies. Keep imported game files private
+and put your edits in separate mods under `local/mods`.
 
-The [smaller asset layout](https://github.com/rowanG077/Resonance/blob/main/docs/asset-catalogues.md)
-requires a fresh import.
+## Upgrade an existing installation
+
+**This release loads save format 33 only.** If your saves predate format
+33, keep a backup and start a new game. Older slots such as
+`slot-a-001.json` stay on disk but do not appear in Continue. Renaming a
+file cannot convert it. To keep installations separate, use a different
+[`--save-directory`](#play) for each one.
+
+If you imported an earlier asset format, run a full Steam import for
+format 165. A focused import leaves old definitions in place.
 The importer preserves an existing `local/mods/000100-ghost-wolf` folder.
 Move it outside `local/mods` before importing to get the current example
-and keep any edits. If you use the optional GameCube enhancements, regenerate
-that mod too.
+and keep any edits. If you use the optional GameCube enhancements, include
+[`--gamecube`](#optional-gamecube-augmentation) in the full import to refresh
+that mod too. Without that option, the importer checks the existing GameCube
+mod against the updated library and rejects an incompatible update. Check
+any other mods against the new definitions before playing.
 
 ## Install a mod
 
@@ -114,7 +127,12 @@ the mod replaces its contents and leaves the Steam library and saves intact.
 
 In **Customize**, set **Text Language** for dialogue, menus and artwork
 (English, French, Spanish, German or Italian). Set **Audio Language** for
-voices and movies (English or Japanese). Close Customize to save your choices.
+voices and movies (English or Japanese). Close Customize to apply and save
+your choices. No restart is required.
+
+If voices are missing, check **Battle Voiceover** for combat and **Event
+Voiceover** for story scenes. Each switch can mute its channel even at full
+volume. Changing the audio language preserves both switches.
 
 ## Play
 

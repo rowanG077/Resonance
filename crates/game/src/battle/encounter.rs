@@ -5,32 +5,30 @@ mod common;
 #[path = "../../../resonance-events/tests/common/formation.rs"]
 pub mod fixtures;
 mod form;
-pub use common::{
-    Body as CommonBody, Common, Equipment as CommonEquipment, ModelKind as CommonModelKind,
-};
-pub(crate) mod event_assets;
-pub use assets::{Assets, EncounterScene};
+pub(in crate::battle) use assets::PartyInput;
+pub use assets::{Assets, Capture, EncounterScene, EnemyInput};
+pub use common::{Common, ModelKind as CommonModelKind, PartyAsset, PreparedAsset};
+mod outfit;
 mod placement;
 mod preparation;
 pub mod preview;
 mod render;
 pub(crate) mod resources;
-use anyhow::{Context, Result, ensure};
-pub use preparation::{PrepareOptions, PreparedEnemyMember, PreparedPartyMember, preview_effect};
+use crate::prelude::*;
+pub use preparation::{PrepareOptions, preview_effect};
+pub(super) use render::effects as render_effects;
 pub use render::{
-    AccessoryStyle, ModelAccessory, RenderEffect, RenderInstances, RenderModel, RenderTrail,
-    TargetAnchor, effects as render_effects,
+    AccessoryStyle, EffectVariants, ModelAccessory, RenderEffect, RenderInstances, RenderModel,
+    RenderTrail, TargetAnchor,
 };
 use resonance_content::{
     battle_formation::Settings,
-    battle_rules::{Formation, FormationKey},
-    monster::{Monster, MonsterBook},
-    prepared::Files,
+    battle_rules::FormationKey,
+    monster::{Monster, Records},
 };
-use std::sync::Arc;
 
-/// A complete, inactive candidate. Presentation prepares these descriptors before
-/// constructing the live battle; every ID belongs only to this candidate.
+/// An inactive candidate. Every model and effect ID belongs to this encounter.
+/// Use [`super::Entry`] to bind the matching files and recordings for play.
 pub struct Prepared {
     pub core: resonance_battle::Battle,
     pub lifecycle: super::lifecycle::Lifecycle,
@@ -42,26 +40,63 @@ pub struct Prepared {
     pub models: Vec<RenderModel>,
     pub accessories: Vec<ModelAccessory>,
     pub effects: Vec<RenderEffect>,
-    pub effect_banks: Vec<resonance_battle::EffectBank>,
     pub feedback: super::feedback::Feedback,
-    pub poison_effect: resonance_battle::EffectAppearance,
-    pub holy_song_effect: resonance_battle::EffectAppearance,
-    pub stun_particle: Option<(
-        resonance_battle::ResourceId,
-        Arc<resonance_battle::ParticleDefinition>,
-    )>,
-    pub head_anchors: Vec<resonance_battle::HeadAnchor>,
-    pub ambient_effect: Option<resonance_battle::AmbientEffect>,
-    pub passive_effects: Vec<resonance_battle::PassiveEffect>,
+    pub programs: EffectPrograms,
     pub trails: Vec<RenderTrail>,
     pub characters: Vec<resonance_content::characters::Key>,
     pub music: resonance_content::music::Key,
     pub results: super::results::Setup,
 }
 
-pub struct Enemies {
+/// One prepared set feeds the live scene and deterministic replays.
+pub struct EffectPrograms {
+    pub banks: Vec<resonance_battle::EffectBank>,
+    pub stun_particle: Option<(
+        resonance_battle::ResourceId,
+        Arc<resonance_battle::ParticleDefinition>,
+    )>,
+    pub head_anchors: Vec<resonance_battle::HeadAnchor>,
+    pub ambient: Option<resonance_battle::AmbientEffect>,
+    pub passive: Vec<resonance_battle::PassiveEffect>,
+}
+
+impl EffectPrograms {
+    pub fn start(
+        self,
+        feedback: &super::feedback::Feedback,
+        seed: u64,
+        diagnostics: resonance_content::diagnostics::Diagnostics,
+    ) -> Result<resonance_battle::Effects> {
+        use symphonia_constants::CommonEffect::*;
+        let common = feedback
+            .common
+            .context("missing common battle effect bank")?;
+        let anchors = feedback
+            .actors
+            .iter()
+            .map(|actor| actor.overlimit.as_ref().map(|fx| (fx.bone, fx.scale)))
+            .collect();
+        resonance_battle::Effects::new(
+            self.banks,
+            Some(common.effect(Poison.raw())),
+            seed,
+            diagnostics,
+        )?
+        .with_stun_particle(self.stun_particle)?
+        .with_head_anchors(self.head_anchors)
+        .with_holy_song(common.effect(HolySong.raw()))?
+        .with_overlimit_aura(common.effect(OverLimitAura.raw()), anchors)?
+        .with_ambient(self.ambient)?
+        .with_passive(self.passive)
+    }
+}
+
+/// Formation lookup can stop at the Monster Book. Live capture binds each
+/// distinct resource once, preserving the spawn indices and reserve order.
+#[derive(symphonia_script::TryMap)]
+pub struct Enemies<R = EnemyResource> {
     /// Keep every declared resource, including reserves with no initial actor.
-    pub resources: Vec<EnemyResource>,
+    pub resources: Vec<R>,
     pub spawns: Vec<Spawn>,
     pub formation_drops: Vec<resonance_content::monster::BonusDrops>,
     pub settings: Settings,
@@ -84,38 +119,26 @@ pub struct Spawn {
     pub unsupported_reason: Option<String>,
 }
 
-/// The catalogue is the session's already loaded Monster Book. Both consumers
-/// use its shared statistics and model publications. This resolves requirements;
-/// it does not certify that models, behavior or battle presentation are ready.
-pub fn enemies(
-    files: &Files,
-    catalogue: &MonsterBook,
-    formations: &[FormationKey],
-) -> Result<Enemies> {
-    ensure!(!formations.is_empty(), "empty encounter");
-    enemies_from_formations(
-        |key| files.resource(key),
-        files.catalogue()?,
-        catalogue,
-        formations,
-    )
+/// Resolve the enemy requirements of a formation in its own admitted namespace.
+/// Models, behavior and presentation are prepared by the encounter loader.
+pub fn enemies(files: &Files, formations: &[FormationKey]) -> Result<Enemies> {
+    let library = files.namespace()?;
+    enemies_from_formations(library, library.catalogue()?, formations)
 }
 
-fn enemies_from_formations<'a>(
-    mut definition: impl FnMut(&FormationKey) -> Result<&'a Formation>,
-    definitions: &resonance_content::resources::Catalogue<
-        resonance_content::battle_enemy::document::Entry,
-    >,
-    catalogue: &MonsterBook,
+fn enemies_from_formations(
+    library: &resonance_content::library::Library,
+    catalogue: &Records,
     formations: &[FormationKey],
 ) -> Result<Enemies> {
-    ensure!(!formations.is_empty(), "empty encounter");
+    (!formations.is_empty()).require("empty encounter")?;
     let mut resources: Vec<EnemyResource> = Vec::new();
     let mut spawns = Vec::new();
     let mut formation_drops = Vec::new();
     let mut settings = None;
     for formation in formations {
-        let row = definition(formation)
+        let row = library
+            .entry(formation)
             .with_context(|| format!("unknown battle formation {formation}"))?;
         if !row.bonus_drops.is_empty() {
             formation_drops.push(row.bonus_drops.clone());
@@ -129,8 +152,8 @@ fn enemies_from_formations<'a>(
             {
                 Ok(index)
             } else {
-                let entry = definitions.get(key)?;
-                let monster = catalogue.records.get(&entry.monster).with_context(|| {
+                let entry = library.entry(key)?;
+                let monster = catalogue.shared(&entry.monster).with_context(|| {
                     format!(
                         "formation {formation} requires missing monster {}",
                         entry.monster
@@ -139,7 +162,7 @@ fn enemies_from_formations<'a>(
                 resources.push(EnemyResource {
                     key: key.clone(),
                     monster_key: entry.monster.clone(),
-                    monster: Arc::new(monster.clone()),
+                    monster,
                     hidden_name,
                 });
                 Ok(resources.len() - 1)
@@ -147,11 +170,12 @@ fn enemies_from_formations<'a>(
         })?;
         for (resource, actor) in actors {
             let variant = usize::from(actor.variant);
-            ensure!(
-                variant < resources[resource].monster.statistics.len(),
-                "formation {formation} requires missing enemy {} variant {variant}",
-                resources[resource].key
-            );
+            (variant < resources[resource].monster.statistics.len()).require_with(|| {
+                format!(
+                    "formation {formation} requires missing enemy {} variant {variant}",
+                    resources[resource].key
+                )
+            })?;
             spawns.push(Spawn {
                 resource,
                 variant,
@@ -179,15 +203,17 @@ mod tests {
     use super::*;
     use crate::menu_fixture as source;
     use resonance_content::{
-        battle_enemy::document as enemy, battle_rules::FormationKey, library::Library,
-        monster::MonsterStats, resources::Key,
+        battle_enemy::document as enemy,
+        battle_rules::Formation,
+        library::Library,
+        monster::{ItemDrop, MonsterStats},
+        resources::Key,
     };
     use serde_json::json;
 
     struct Inputs {
         root: tempfile::TempDir,
         library: Library,
-        catalogue: MonsterBook,
     }
     fn formation(name: &str) -> FormationKey {
         Key::new(format!("battle/formations/{name}")).unwrap()
@@ -202,17 +228,17 @@ mod tests {
         fn select(&self, names: &[&str]) -> Result<Enemies> {
             enemies(
                 source::files(&self.library)?.as_ref(),
-                &self.catalogue,
                 &names.iter().map(|name| formation(name)).collect::<Vec<_>>(),
             )
         }
-        fn edit(&mut self, change: impl FnOnce(&mut resonance_content::battle_rules::Formation)) {
-            let path = self.root.path().join(formation("encounter").entry_path());
-            let mut row = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        fn edit(&mut self, destination: &str, change: impl FnOnce(&mut Formation)) -> Result<()> {
+            let mut row = self
+                .library
+                .catalogue()?
+                .get(&formation("encounter"))?
+                .clone();
             change(&mut row);
-            source::write(self.root.path(), &formation("encounter").entry_path(), &row).unwrap();
-        }
-        fn reopen(&mut self) -> Result<()> {
+            source::write(self.root.path(), &formation(destination).entry_path(), &row).unwrap();
             self.library = Library::open(self.root.path(), &[])?;
             Ok(())
         }
@@ -241,8 +267,7 @@ mod tests {
                 source::write(root,&monster(name).entry_path(),&json!({
                     "number":1,"name":name,"location":"field","category":"beast",
                     "unseen_count_group":0,"statistics":[statistics,MonsterStats{hp:700,..statistics.clone()}],
-                    "drops":[null,null],"drop_chances":[0,0],"grade":0,"steal":null,
-                    "steal_chance":0,"attack_element":null,"preview":"models/previews/enemy"}))?;
+                    "grade":0,"attack_element":null,"preview":"models/previews/enemy"}))?;
                 source::write(root,&enemy(name).entry_path(),&json!({
                     "monster":monster(name),"rules":{"body_collider":{"radius":35,"height":160},
                     "entry_row":"random","actions":{"rows":[]},"profile":{
@@ -251,8 +276,8 @@ mod tests {
                         "guard_reduction":0,"guard_pressure_limit":1,"armor":0,"center_offset":[0.0,0.0,0.0],
                         "target_anchor":"center","head_anchor":{"bone":"root"},"shadow":null,
                         "size":"small","death_motion":"idle","overlimit_bone":"root",
-                        "casting":{"base_ticks":1,"opening_clip":"walk","opening_rate":1.0,"opening_blend":0,
-                        "release_clip":"walk","release_rate":1.0,"release_blend":0,"release_start":0.0}}}}))?;
+                        "casting":{"base_ticks":1,"opening":{"clip":"walk","rate":1.0,"blend":0},
+                        "release":{"clip":"walk","rate":1.0,"blend":0,"start":0.0}}}}}))?;
             }
             source::write(root,&formation("encounter").entry_path(),&json!({
                 "escape_restricted":true,"actors":[
@@ -262,68 +287,43 @@ mod tests {
                 "reserves":[{"enemy":enemy("reserve"),"hidden_name":true}]}))?;
             Ok(())
         }).unwrap();
-        let catalogue = MonsterBook {
-            records: library
-                .catalogue::<Monster>()
-                .unwrap()
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect(),
-            labels: Default::default(),
-        };
-        Inputs {
-            root,
-            library,
-            catalogue,
-        }
+        Inputs { root, library }
     }
 
     #[test]
     fn selects_variants_and_retains_resource_names_reserves_and_spawn_support() {
         let inputs = inputs();
         let selected = inputs.select(&["encounter"]).unwrap();
-        assert_eq!(selected.resources.len(), 2);
-        assert_eq!(selected.spawns.len(), 2);
-        assert!(selected.settings.escape_restricted);
-        assert!(
-            selected
-                .resources
-                .iter()
-                .all(|resource| resource.hidden_name)
+        observe!("hidden reserves";
+            selected.resources.len() => 2;
+            selected.spawns.len() => 2;
+            selected.settings.escape_restricted;
+            selected.resources.iter().all(|resource| resource.hidden_name);
         );
         let first = &selected.spawns[0];
         let second = &selected.spawns[1];
-        assert_eq!(first.resource, second.resource);
-        assert_eq!(
-            selected.resources[first.resource].monster.statistics[first.variant].hp,
-            700
+        observe!("spawn variants";
+            first.resource => second.resource;
+            selected.resources[first.resource].monster.statistics[first.variant].hp => 700;
+            selected.resources[second.resource].monster.statistics[second.variant].hp => 320;
+            first.unsupported_reason.is_some();
+            second.unsupported_reason.is_none();
+            first.position => Some([-50, 30]);
+            selected.resources[1].monster_key => monster("reserve");
         );
-        assert_eq!(
-            selected.resources[second.resource].monster.statistics[second.variant].hp,
-            320
-        );
-        assert!(first.unsupported_reason.is_some());
-        assert!(second.unsupported_reason.is_none());
-        assert_eq!(first.position, Some([-50, 30]));
-        assert_eq!(selected.resources[1].monster_key, monster("reserve"));
     }
 
     #[test]
     fn combined_formations_retain_every_spawn_and_share_resources() {
         let inputs = inputs();
         let combined = inputs.select(&["encounter"; 6]).unwrap();
-        assert_eq!(combined.spawns.len(), 12);
-        assert_eq!(combined.resources.len(), 2);
-        assert!(combined.spawns.iter().all(|s| s.position.is_none()));
-        assert_eq!(
-            combined
-                .spawns
-                .iter()
-                .map(|s| s.variant)
-                .collect::<Vec<_>>(),
-            [1, 0].repeat(6)
+        observe!("repeated formations";
+            combined.spawns.len() => 12;
+            combined.resources.len() => 2;
+            combined.spawns.iter().all(|s| s.position.is_none());
+            combined.spawns.iter().map(|s| s.variant).collect::<Vec<_>>() => [1, 0].repeat(6);
+            combined.settings.escape_restricted;
         );
-        assert!(combined.settings.escape_restricted);
     }
 
     #[test]
@@ -333,9 +333,8 @@ mod tests {
         use source::item;
 
         let inputs = inputs();
-        let mut original = inputs.catalogue.records[&monster("enemy")].clone();
-        original.drops = [Some(item(1)), Some(item(2))];
-        original.drop_chances = [100; 2];
+        let mut original = inputs.library.entry(&monster("enemy"))?.clone();
+        original.drops = [item(1), item(2)].map(|item| Some(ItemDrop { item, chance: 100 }));
         source::write(
             inputs.root.path(),
             &monster("enemy").entry_path(),
@@ -357,6 +356,7 @@ mod tests {
                 pub fn patch(original: Library) -> Library {{
                     let mut library = original;
                     let mut enemy = library.monsters["monsters/enemy"];
+                    enemy.affinities.fire = Monster::Affinity::Weak;
                     enemy.bonus_drops = std::map::insert(enemy.bonus_drops, "{key}",
                         Monster::BonusDrop {{ chance: 50, count: {count}, modifiers: true }});
                     library.monsters["monsters/enemy"] = enemy;
@@ -372,8 +372,11 @@ mod tests {
         }
         let files = source::files(&Library::open_paths(inputs.root.path(), &layers)?)?;
         let session = resonance_content::session::SessionData::load(&files)?;
-        let menus = session.rules.as_ref().unwrap();
-        let selected = enemies(&files, menus.monsters()?, &[formation("encounter")])?;
+        let selected = enemies(&files, &[formation("encounter")])?;
+        assert_eq!(
+            selected.resources[0].monster.affinities.fire,
+            resonance_battle::Affinity::Weak
+        );
         let roster = selected
             .spawns
             .iter()
@@ -386,16 +389,10 @@ mod tests {
         let award = rewards::award(
             Party::new(&session, Default::default())?,
             &session,
-            &resonance_content::arte::Catalogue::load(&files)?,
-            &menus.titles,
             RewardInput {
-                enemies: &roster,
                 formation_drops: &selected.formation_drops,
-                formation_count: 1,
-                maximum_combo: 0,
                 technical_smash_bonus: 100,
-                level_difference: 0,
-                modifiers: Default::default(),
+                ..RewardInput::new(&roster)
             },
             random,
         )?;
@@ -403,127 +400,87 @@ mod tests {
         assert_eq!(award.party.items[&item(4)], 4);
         assert_eq!(award.party.items[&item(3)], 20);
         let overflow = &award.rewards.items[2];
-        assert_eq!(
-            (&overflow.item, overflow.count, overflow.overflow),
-            (&item(3), 200, true)
+        observe!("bonus item overflow";
+            (&overflow.item, overflow.count, overflow.overflow) => (&item(3), 200, true);
+            award.random => random;
         );
-        assert_eq!(award.random, random);
         Ok(())
     }
 
-    #[test]
-    fn automatic_placement_does_not_use_stored_coordinates() {
-        let mut inputs = inputs();
-        inputs.edit(|row| {
-            row.escape_restricted = false;
-            for actor in &mut row.actors {
-                actor.position = None;
-            }
-        });
-        inputs.reopen().unwrap();
-        let selected = inputs.select(&["encounter"]).unwrap();
-        assert!(!selected.settings.escape_restricted);
-        assert!(selected.spawns.iter().all(|spawn| spawn.position.is_none()));
+    resonance_content::scenarios! {
+        setup { let mut inputs = inputs(); }
+        automatic_placement_does_not_use_stored_coordinates {
+            inputs.edit("encounter", |row| {
+                row.escape_restricted = false;
+                for actor in &mut row.actors {
+                    actor.position = None;
+                }
+            })?;
+            let selected = inputs.select(&["encounter"])?;
+            assert!(!selected.settings.escape_restricted);
+            assert!(selected.spawns.iter().all(|spawn| spawn.position.is_none()));
+        }
+
+        runtime_validates_only_the_selected_formation {
+            inputs.edit("broken", |row| row.actors[0].variant = u8::MAX)?;
+            assert_eq!(inputs.select(&["encounter"])?.spawns.len(), 2);
+            assert!(inputs.select(&["broken"]).is_err());
+        }
     }
 
     #[test]
-    fn runtime_validates_only_the_selected_formation() -> Result<()> {
-        let mut inputs = inputs();
-        let mut broken = inputs
-            .library
-            .catalogue::<resonance_content::battle_rules::Formation>()?
-            .get(&formation("encounter"))?
-            .clone();
-        broken.actors[0].variant = u8::MAX;
-        source::write(
-            inputs.root.path(),
-            &formation("broken").entry_path(),
-            &broken,
-        )?;
-        inputs.reopen()?;
-        assert_eq!(inputs.select(&["encounter"])?.spawns.len(), 2);
-        assert!(inputs.select(&["broken"]).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn missing_inputs_resources_variants_and_invalid_slots_fail_before_activation() {
+    fn missing_inputs_resources_variants_and_invalid_slots_fail_before_activation() -> Result<()> {
         let inputs = inputs();
-        assert!(
-            enemies(
-                &Files::default(),
-                &inputs.catalogue,
-                &[formation("encounter")]
-            )
-            .is_err()
+        observe!("missing battle resources";
+            enemies(&Files::default(), &[formation("encounter")]).is_err();
+            inputs.select(&["missing"]).is_err();
         );
-        assert!(inputs.select(&["missing"]).is_err());
         for change in [
-            |row: &mut resonance_content::battle_rules::Formation| {
-                row.reserves[0].enemy = enemy("missing")
-            },
-            |row: &mut resonance_content::battle_rules::Formation| row.actors[0].variant = 2,
-            |row: &mut resonance_content::battle_rules::Formation| row.actors[0].count = 0,
+            |row: &mut Formation| row.reserves[0].enemy = enemy("missing"),
+            |row: &mut Formation| row.actors[0].variant = 2,
+            |row: &mut Formation| row.actors[0].count = 0,
         ] {
             let mut changed = self::inputs();
-            changed.edit(change);
+            let admitted = changed.edit("encounter", change);
             assert!(
-                changed
-                    .reopen()
+                admitted
                     .and_then(|_| changed.select(&["encounter"]))
                     .is_err()
             );
         }
         assert_eq!(
-            inputs.catalogue.records[&monster("enemy")].statistics[0].hp,
+            inputs.library.entry(&monster("enemy"))?.statistics[0].hp,
             320
         );
-        // Drop/steal references are now validated by the actual namespace, not a native ordinal bound.
-        for name in ["enemy", "reserve"] {
-            let inputs = self::inputs();
-            let mut value = serde_json::to_value(
-                inputs
-                    .library
-                    .catalogue::<Monster>()
-                    .unwrap()
-                    .get(&monster(name))
-                    .unwrap(),
-            )
-            .unwrap();
-            let property = if name == "enemy" { "drops" } else { "steal" };
-            let item = source::item(7);
-            value[property] = if name == "enemy" {
-                json!([item, null])
-            } else {
-                json!(item)
-            };
-            source::write(inputs.root.path(), &monster(name).entry_path(), &value).unwrap();
-            let valid = Library::open(inputs.root.path(), &[]).unwrap();
-            let admitted = valid
-                .catalogue::<Monster>()
-                .unwrap()
-                .get(&monster(name))
-                .unwrap();
-            assert_eq!(
-                if name == "enemy" {
-                    &admitted.drops[0]
-                } else {
-                    &admitted.steal
-                },
-                &Some(item),
-            );
-            value[property] = if name == "enemy" {
-                json!(["items/missing", null])
-            } else {
-                json!("items/missing")
-            };
-            source::write(inputs.root.path(), &monster(name).entry_path(), &value).unwrap();
+        // A drop or steal slot accepts any published item and rejects missing keys.
+        type Assign = fn(&mut Monster, resonance_content::items::Key);
+        let slots: [(&str, &str, Assign); 2] = [
+            ("enemy", "drops", |row, item| {
+                row.drops[0] = Some(ItemDrop { item, chance: 100 })
+            }),
+            ("reserve", "steal", |row, item| row.steal.item = Some(item)),
+        ];
+        for (name, property, assign) in slots {
+            let fixture = self::inputs();
+            let key = monster(name);
+            let path = key.entry_path();
+            let mut row = fixture.library.entry(&key)?.clone();
+            assign(&mut row, source::item(7));
+            source::write(fixture.root.path(), &path, &row)?;
+            let valid = Library::open(fixture.root.path(), &[])?;
+            let admitted = valid.entry(&key)?;
+            assert_eq!(admitted.drops, row.drops);
+            assert_eq!(admitted.steal, row.steal);
+
+            assign(&mut row, Key::new("items/missing")?);
+            source::write(fixture.root.path(), &path, &row)?;
             let error =
-                Library::open(inputs.root.path(), &[]).expect_err("missing item was admitted");
+                Library::open(fixture.root.path(), &[]).expect_err("missing item was admitted");
             let message = format!("{error:#}");
-            assert!(message.contains(&monster(name).entry_path()), "{message}");
-            assert!(message.contains(property), "{message}");
-            assert!(message.contains("items/missing"), "{message}");
+            for detail in [&*path, property, "items/missing"] {
+                assert!(message.contains(detail), "missing {detail}: {message}");
+            }
         }
+        Ok(())
     }
 }

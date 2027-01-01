@@ -3,16 +3,15 @@
 use super::*;
 pub(super) use crate::field::service::Request;
 use crate::{
-    casino::{Casino, Game},
-    field::{crafting, shop},
+    casino::Game,
+    field::{Activity, Controller},
 };
 use resonance_events::{input::Button, party::Party};
 
 #[derive(Clone, Copy)]
-pub enum ServiceView<'a> {
-    Shop(&'a shop::Shop, &'a Party),
-    Crafting(&'a crafting::Crafting, &'a Party),
-    Casino(&'a Casino),
+pub(super) struct Vendor<'a> {
+    pub(super) activity: &'a Activity,
+    pub(super) party: &'a Party,
 }
 
 const KIND: Type = variants! {
@@ -20,64 +19,57 @@ const KIND: Type = variants! {
     Shop = 0, Crafting = 1, Blackjack = 2, Slots = 3,
 };
 
-const SUMMARY: Type = record!("game::service::Summary", kind: KIND, count, name: TEXT);
-
-const DIRECTIONS: Type = record! {
-    "game::service::Directions",
-    left: Bool, right: Bool, up: Bool, down: Bool, page_up: Bool, page_down: Bool,
-    skit: Bool,
-};
-
-pub(super) fn number(value: impl TryInto<i32>) -> Result<i32, String> {
+pub(super) fn number(value: impl TryInto<i32>) -> Reply<i32> {
     value
         .try_into()
         .map_err(|_| "service value exceeds i32".into())
 }
 
 impl<'a> Host<'a> {
-    pub(super) fn service_view(&self) -> Result<ServiceView<'a>, String> {
+    pub(super) fn vendor(&self) -> Reply<Vendor<'a>> {
         self.service.ok_or_else(|| "no active field service".into())
     }
 }
 
 menu_reads! {
-    service::summary() -> SUMMARY => |h, _, t| {
-        let (kind, count, name) = match h.service_view()? {
-            ServiceView::Shop(s, _) => {
-                let name = s.resources.data.shop_text(&s.id).map_err(|e| e.to_string())?;
+    service::summary() => |service = vendor(), t| {
+        let data = &service.activity.resources.session.rules;
+        let (kind, count, name) = match &service.activity.controller {
+            Controller::Shop(s) => {
+                let name = data.shop_text(&s.id).script()?;
                 (0, s.rows.len(), t.insert(name)?)
             }
-            ServiceView::Crafting(c, _) => {
-                let vendor = c.resources.data.crafting.vendors.get(&c.vendor)
-                    .ok_or("crafting vendor is not prepared")?;
+            Controller::Crafting(c) => {
+                let vendor = data.crafting.vendors.get(&c.vendor).script()?;
                 (1, c.recipes().len(), t.insert(&vendor.name)?)
             }
-            ServiceView::Casino(c) => match c.game {
+            Controller::Casino(c) => match c.game {
                 Game::Blackjack(_) => (2, 0, -1),
                 Game::Slots(_) => (3, 0, -1),
             },
         };
-        Ok(NativeResult::Values(vec![kind, number(count)?, name]))
+    } -> Summary {
+        kind: KIND, count = number(count)?, name: TEXT,
     };
 }
 
 menu_api! {
-    service::directions() -> DIRECTIONS => |h, _| {
-        let service = h.service_view()?;
-        let directions = match service {
-            ServiceView::Shop(s, _) => s.directions(h.input),
-            ServiceView::Crafting(c, _) => c.directions(h.input),
-            ServiceView::Casino(c) => c.directions(h.input),
-        };
+    service::directions() => |h| {
+        let service = h.vendor()?;
+        let directions = service.activity.directions(h.input);
         // A vendor consumes its repeat sample when the task yields,
         // even if there is no trade to commit. Tables have their own orders.
-        if h.pass != Pass::Layout && !matches!(service, ServiceView::Casino(_))
-            && matches!(h.menu.scripts.field_request, Request::Idle)
+        if h.pass != Pass::Layout && service.activity.casino().is_none()
+            && matches!(h.effects.order, Request::Idle)
         {
-            h.menu.scripts.field_request = Request::Sampled;
+            h.effects.order = Request::Sampled;
         }
-        let mut keys = directions.map(i32::from).to_vec();
-        keys.push(h.input.pressed(Button::Skit).into());
-        Ok(NativeResult::Values(keys))
+    } -> Directions {
+        left: Bool = directions[0],
+        right: Bool = directions[1],
+        up: Bool = directions[2], down: Bool = directions[3],
+        page_up: Bool = directions[4],
+        page_down: Bool = directions[5],
+        skit: Bool = h.input.pressed(Button::Skit),
     };
 }

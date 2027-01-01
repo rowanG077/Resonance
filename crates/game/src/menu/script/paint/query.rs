@@ -1,7 +1,13 @@
 //! Each query declares both sides of the binding. Record fields are named on
 //! the Rust side too, so script field order never depends on a hand-written
 //! list of registers in the renderer.
-use super::{NativeBindings, NativeResult, Painter, Type};
+use super::super::{WriteSlots, write_field};
+use super::{MenuScene, NativeBindings, Painter, ScriptResult, TextStore, Type};
+use crate::prelude::*;
+use resonance_content::{
+    menu_data::{MenuSpan, MenuText},
+    menu_screen::Access as Service,
+};
 
 const SOURCE: Type = variants!(
     "game::view::RichSource",
@@ -10,43 +16,156 @@ const SOURCE: Type = variants!(
     Synopsis(Type::I32, Type::I32) = 2
 );
 
-// Nested records and fixed arrays have the same declaration order as scalar fields.
-trait Write: Sized {
-    fn result(self, slots: usize) -> NativeResult {
-        let mut words = Vec::with_capacity(slots);
-        self.write(&mut words);
-        NativeResult::Values(words)
-    }
+/// The script names the source. The scene resolves it against the same
+/// learned topics and journal rows as the controller.
+pub enum RichText {
+    GroupPrompt,
+    Manual(usize, usize, usize),
+    Synopsis(usize, usize),
+}
 
-    fn write(self, words: &mut Vec<i32>);
-}
-impl Write for i32 {
-    fn result(self, _: usize) -> NativeResult {
-        NativeResult::Continue(Some(self))
-    }
-
-    fn write(self, words: &mut Vec<i32>) {
-        words.push(self);
-    }
-}
-impl Write for bool {
-    fn write(self, words: &mut Vec<i32>) {
-        words.push(self.into());
-    }
-}
-impl Write for f32 {
-    fn write(self, words: &mut Vec<i32>) {
-        words.push(self.to_bits() as i32);
-    }
-}
-impl<T: Write, const N: usize> Write for [T; N] {
-    fn write(self, words: &mut Vec<i32>) {
-        for element in self {
-            element.write(words);
+impl RichText {
+    fn resolve(self, scene: MenuScene<'_>) -> Result<&MenuText> {
+        match self {
+            Self::GroupPrompt => scene.data()?.item_group_prompt(),
+            Self::Manual(chapter, topic, paragraph) => {
+                let (_, mut topics) = scene
+                    .menu()?
+                    .learned_chapters()
+                    .nth(chapter)
+                    .context("unknown manual chapter")?;
+                topics
+                    .nth(topic)
+                    .context("unknown manual topic")?
+                    .paragraphs
+                    .get(paragraph)
+                    .context("unknown manual paragraph")
+            }
+            Self::Synopsis(row, line) => {
+                let (entry, record) = scene.menu()?.synopsis_entry_at(row)?;
+                Ok(entry
+                    .lines(record.value)
+                    .get(line)
+                    .context("unknown synopsis line")?
+                    .text())
+            }
         }
     }
 }
 
+/// The two handle spaces share the VM text budget. Rich runs borrow the
+/// original spans from the scene for this paint pass, including controller icons.
+pub struct Text<'b> {
+    pub owner: MenuScene<'b>,
+    pub strings: TextStore,
+    pub rich: Vec<&'b MenuText>,
+}
+
+impl<'b> Text<'b> {
+    pub fn new(owner: MenuScene<'b>) -> Self {
+        Self {
+            owner,
+            strings: TextStore::default(),
+            rich: Vec::new(),
+        }
+    }
+
+    pub fn text(&self, index: i32) -> Result<&str> {
+        self.strings.text(index).runtime()
+    }
+    pub fn string(&mut self, text: impl Into<String>) -> Result<i32> {
+        self.strings.insert(text).runtime()
+    }
+    pub fn rich(&mut self, text: &'b MenuText) -> Result<i32> {
+        let bytes: usize = text
+            .lines
+            .iter()
+            .flatten()
+            .map(|span| match span {
+                MenuSpan::Text { text, .. } => text.len().max(1),
+                MenuSpan::Button { .. } => 1,
+            })
+            .sum();
+        self.strings.account(bytes + text.lines.len()).runtime()?;
+        let handle = !(self.rich.len() as i32);
+        self.rich.push(text);
+        Ok(handle)
+    }
+    pub fn fragment(&mut self, label: i32, index: i32, tags: i32) -> Result<Fragment> {
+        // The initial run has no tag. The script supplies the vocabulary
+        // for subsequent {tag} runs in the order it wants to index them.
+        let mut parts = self.text(label)?.split('{');
+        let mut runs = std::iter::once(("", parts.next().unwrap_or_default()))
+            .chain(parts.filter_map(|part| part.split_once('}')));
+        let (tag, text) = runs
+            .nth(index.try_into()?)
+            .context("missing text fragment")?;
+        let token = self
+            .text(tags)?
+            .split_whitespace()
+            .position(|name| name == tag);
+        Ok(Fragment {
+            count: index + 1 + runs.count() as i32,
+            token: token.map_or(-1, |n| n as i32),
+            text: self.string(text.to_owned())?,
+        })
+    }
+    pub fn item_text(&mut self, id: i32) -> Result<ItemText> {
+        let data = self.owner.data()?;
+        let id = id.try_into()?;
+        let item = data.item_ui(id).context("unknown item UI handle")?;
+        let text = data.item_ui_text(id)?;
+        let caption = data
+            .items_text()?
+            .item_categories
+            .get(item.category.index())
+            .context("unknown item category caption")?;
+        Ok(ItemText {
+            caption: self.string(caption)?,
+            description: self.rich(&text.description)?,
+            details: self.rich(&text.details)?,
+            trailing_blank: text.description.lines.last().is_some_and(|line| {
+                line.iter().all(
+                    |span| matches!(span, MenuSpan::Text { text, .. } if text.trim().is_empty()),
+                )
+            }),
+        })
+    }
+    pub fn ex_description(&mut self, skill: i32) -> Result<ExDescription> {
+        use resonance_content::menu_data::ExTendency;
+        let menu = self.owner.menu()?;
+        menu.supports_service(Service::ExSkills, None)
+            .require("EX Skills unavailable")?;
+        let data = self.owner.data()?;
+        let id = menu
+            .ex_skill_key(skill)
+            .context("invalid EX skill handle")?;
+        let captions = data.ex_skill_text()?;
+        let skill = data.ex_skills.skills.get(id).context("invalid EX skill")?;
+        let text = skill
+            .text
+            .as_ref()
+            .context("EX skill caption was not prepared")?;
+        text.description.validate()?;
+        let activation = captions
+            .activation_labels
+            .get(&skill.activation)
+            .context("EX activation label was not prepared")?;
+        Ok(ExDescription {
+            name: self.string(&text.name)?,
+            activation: self.string(activation)?,
+            tendency: match skill.tendency {
+                None => 0,
+                Some(ExTendency::Technical) => 1,
+                Some(ExTendency::Strike) => 2,
+            },
+            description: self.rich(&text.description)?,
+        })
+    }
+    pub fn rich_text(&mut self, source: RichText) -> Result<i32> {
+        self.rich(source.resolve(self.owner)?)
+    }
+}
 macro_rules! queries {
     (@param $arg:ident) => { Type::I32 };
     (@param $arg:ident : $ty:ident) => { queries!(@ty $ty) };
@@ -77,8 +196,11 @@ macro_rules! queries {
                     const TYPE: Type = record!(concat!("game::view::", stringify!($ty)),
                         $($field: queries!(@ty $kind)),+);
                 }
-                impl Write for $ty {
-                    fn write(self, words: &mut Vec<i32>) { $(self.$field.write(words);)+ }
+                impl WriteSlots for $ty {
+                    const WIDTH: usize = Self::TYPE.slots();
+                    fn write(self, dest: &mut &mut [impl From<i32>]) {
+                        $(write_field::<{ queries!(@ty $kind).slots() }, _>(self.$field, dest);)+
+                    }
                 }
         )?)*
 
@@ -88,31 +210,35 @@ macro_rules! queries {
                 let _ = ($($arg,)*);
                 anyhow::bail!("{} is unavailable on this canvas", stringify!($name))
             })*
-            fn group_prompt(&mut self) -> anyhow::Result<i32> { anyhow::bail!("no inventory") }
-            fn manual_paragraph(&mut self, _: i32, _: i32, _: i32) -> anyhow::Result<i32> { anyhow::bail!("no manual") }
-            fn synopsis_text(&mut self, _: i32, _: i32) -> anyhow::Result<i32> { anyhow::bail!("no synopsis") }
+            fn rich_text(&mut self, source: RichText) -> anyhow::Result<i32> {
+                anyhow::bail!(match source {
+                    RichText::GroupPrompt => "no inventory",
+                    RichText::Manual(..) => "no manual",
+                    RichText::Synopsis(..) => "no synopsis",
+                })
+            }
         }
 
         pub(super) const fn bindings<'a>(
             api: NativeBindings<Painter<'a>>,
         ) -> NativeBindings<Painter<'a>> {
-            menu_api! { @register api;
-                $(view::$name($($arg: queries!(@param $arg $(: $param)?)),*) -> queries!(@ty $ty) => |h, args| {
+            menu_calls! { update api;
+                $(view::$name($($arg: (queries!(@param $arg $(: $param)?))),*) -> queries!(@ty $ty) => |h| {
                     h.charge()?;
-                    let &[$($arg),*] = args else { return Err("invalid view arguments".into()) };
                     h.canvas.$name($($arg),*)
-                        .map(|v| v.result(queries!(@ty $ty).slots()))
+                        .map(WriteSlots::result)
                         .map_err(|error| format!("{}: {error:#}", stringify!($name)))
                 };)*
-                view::rich_text(source: SOURCE) -> super::RICH_TEXT => |h, args| {
+                view::rich_text(source: [SOURCE]) -> super::RICH_TEXT => |h| {
                     h.charge()?;
-                    let text = match *args {
-                        [0, ..] => h.canvas.group_prompt(),
-                        [1, chapter, topic, paragraph] => h.canvas.manual_paragraph(chapter, topic, paragraph),
-                        [2, row, line, _] => h.canvas.synopsis_text(row, line),
+                    let source = match *source {
+                        [0, ..] => RichText::GroupPrompt,
+                        [1, chapter, topic, paragraph] =>
+                            RichText::Manual(chapter as usize, topic as usize, paragraph as usize),
+                        [2, row, line, _] => RichText::Synopsis(row as usize, line as usize),
                         _ => return Err("invalid rich text source".into()),
                     };
-                    super::super::scalar(text.map_err(|error| error.to_string())?)
+                    super::super::scalar(h.canvas.rich_text(source).script()?)
                 };
             }
         }

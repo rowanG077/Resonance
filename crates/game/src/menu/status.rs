@@ -20,10 +20,8 @@ impl Menu {
     fn default_costume(&self, member: &Member) -> Option<&resonance_content::costumes::Key> {
         let resources = self.resources.as_ref()?;
         let owner = &member.character;
-        let default = &resources.session.characters.get(owner)?.costume;
-        let Some(namespace) = &resources.session.namespace else {
-            return Some(default);
-        };
+        let default = &resources.session.characters.get(owner)?.initial.costume;
+        let namespace = &resources.session.namespace;
         let role = namespace
             .catalogue::<resonance_content::characters::Entry>()
             .ok()?
@@ -39,7 +37,7 @@ impl Menu {
         else {
             return Some(default);
         };
-        let progress = self.checkpoint.as_ref()?.progress();
+        let progress = self.progress()?;
         let selector = appearance::story_costume(
             u32::from(u8::from(role)),
             progress.script_globals[usize::from(appearance::ANGEL_PROGRESS / 4)],
@@ -59,7 +57,7 @@ impl Menu {
         member: &Member,
         costumes: bool,
     ) -> (Vec<Choice>, Option<Choice>) {
-        let titles = self.resources.as_ref().map(|r| &r.data.titles);
+        let titles = self.resources.as_ref().map(|r| &r.session.rules.titles);
         let ordered = match titles {
             Some(data) => member.ordered_titles(data),
             None => member.titles.iter().collect(),
@@ -77,7 +75,10 @@ impl Menu {
         let mut equipped = None;
         let mut seen = std::collections::BTreeSet::new();
         for key in ordered {
-            if let Some(costume) = titles.get(key).and_then(|title| title.costume.as_ref())
+            if let Some(costume) = titles
+                .get(key)
+                .ok()
+                .and_then(|title| title.costume.as_ref())
                 && seen.insert(costume)
             {
                 let choice = Choice::Title(key.clone());
@@ -103,14 +104,10 @@ impl Menu {
         if costumes {
             let costume = match choice {
                 Choice::Default => self.default_costume(self.member())?.clone(),
-                Choice::Title(key) => self
-                    .resources
-                    .as_ref()?
-                    .data
-                    .titles
-                    .get(key)?
-                    .costume
-                    .clone()?,
+                Choice::Title(key) => {
+                    let titles = &self.resources.as_ref()?.session.rules.titles;
+                    titles.get(key).ok()?.costume.clone()?
+                }
             };
             self.checkpoint.as_mut()?.progress_mut().party.members[index].costume = costume;
         } else if let Choice::Title(key) = choice {

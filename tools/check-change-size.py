@@ -19,7 +19,7 @@ ROOT = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], tex
 CONSTANTS = "crates/symphonia-constants/"
 IMPORTER_LIMITS = {
     "crates/importer/src/": {"files": 130, "raw_lf": 37_991, "bytes": 1_401_243},
-    "apps/resonance-import/src/": {"files": 1, "raw_lf": 290, "bytes": 9_901},
+    "crates/importer/src/bin/resonance-import.rs": {"files": 1, "raw_lf": 290, "bytes": 9_901},
 }
 
 

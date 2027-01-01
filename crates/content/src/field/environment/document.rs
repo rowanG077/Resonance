@@ -3,8 +3,7 @@
 //! An empty effect record still opts in. Admission requires a complete, valid effective recipe.
 use super::*;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Default)]
 pub struct EnvironmentDefaults {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) drifting: Option<DriftingOverrides>,
@@ -48,10 +47,8 @@ impl EnvironmentDefaults {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse, strict, Default)]
 pub struct EnvironmentDocument {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     particles: Vec<ParticleDocument>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wind: Option<WindOverrides>,

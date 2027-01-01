@@ -1,5 +1,6 @@
 //! Actor-owned birds use the ordinary particle renderer and the stun controller's clock.
 use super::*;
+use resonance_content::Required;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum StunPhase {
@@ -19,10 +20,8 @@ impl Effects {
     ) -> Result<Self> {
         if let Some((_, definition)) = &definition {
             definition.validate()?;
-            ensure!(
-                definition.model.is_none() && definition.data.lifetime.is_none(),
-                "stun birds require a controller-owned sprite particle"
-            );
+            (definition.model.is_none() && definition.template().lifetime.is_none())
+                .require("stun birds require a controller-owned sprite particle")?;
         }
         self.stun_particle = definition;
         Ok(self)
@@ -39,14 +38,14 @@ impl Effects {
                 .cues
                 .iter()
                 .any(|cue| matches!(cue, Cue::ClearEffects | Cue::CombatRetired));
+        let stunned = |actor: &crate::ActorFrame| {
+            actor.available()
+                && actor.hp > 0
+                && actor.activity == crate::Activity::Stunned
+                && actor.stun_remaining > 0
+        };
         self.stunned.retain(|actor, particle| {
-            let live = !clearing
-                && frame.actors.get(actor.index()).is_some_and(|owner| {
-                    owner.available()
-                        && owner.hp > 0
-                        && owner.activity == crate::Activity::Stunned
-                        && owner.stun_remaining > 0
-                });
+            let live = !clearing && frame.actors.get(actor.index()).is_some_and(stunned);
             if !live {
                 self.particles.remove(particle);
             }
@@ -56,11 +55,7 @@ impl Effects {
             return Ok(());
         };
         for (index, actor) in frame.actors.iter().enumerate() {
-            if !actor.available()
-                || actor.hp <= 0
-                || actor.activity != crate::Activity::Stunned
-                || actor.stun_remaining == 0
-            {
+            if !stunned(actor) {
                 continue;
             }
             let owner = ActorId::from_index(index)?;
@@ -85,18 +80,16 @@ impl Effects {
                 if paused || phase == StunPhase::Existing && contact {
                     continue;
                 }
-                let id = self.spawn_particle(
+                let appearance = EffectAppearance {
                     resource,
-                    definition.clone(),
-                    owner,
-                    owner,
-                    origin,
-                    actor.heading,
-                )?;
-                crate::particle::apply_scale(
-                    &mut self.particles.get_mut(&id).unwrap().frame.state,
-                    actor.effect_scale,
-                )?;
+                    member: definition.member,
+                };
+                let request = appearance.at(owner, owner, origin, actor.heading);
+                let mut particle = self
+                    .prepare_particle((*definition).clone(), &request, true)?
+                    .context("missing stun particle")?;
+                crate::particle::apply_scale(&mut particle.frame.state, actor.effect_scale)?;
+                let id = particle.publish(self);
                 self.stunned.insert(owner, id);
             }
             let particle = self.particles.get_mut(&self.stunned[&owner]).unwrap();
@@ -104,7 +97,7 @@ impl Effects {
             particle.frame.heading = actor.heading;
             let spin = if actor.stun_struggling { 3. } else { 1. };
             particle.frame.state.angular_velocity = definition
-                .data
+                .template()
                 .state
                 .angular_velocity
                 .map(|speed| speed * spin);

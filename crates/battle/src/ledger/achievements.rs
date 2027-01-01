@@ -1,4 +1,4 @@
-//! Per-encounter facts used by title awards. Counts belong to actor slots.
+//! Per-encounter facts for settlement and title awards, ordered by actor slot.
 use crate::{ActorId, Battle, TechniqueId};
 
 /// The only achievements that can compete while combat is still running.
@@ -28,6 +28,17 @@ impl TitleMilestone {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActorAchievements {
+    /// Settlement credits these counts to the character occupying this slot.
+    pub kills: u16,
+    pub deaths: u8,
+    /// Inventory items consumed by this actor. Potions count the recipient separately.
+    pub items: u8,
+    pub(super) reward_excluded: bool,
+    /// New discoveries in this encounter, independent of prior knowledge and AI defaults.
+    pub scanned: bool,
+    pub discovered_location: bool,
+    pub discovered_weakness: bool,
+    pub discovered_resistance: bool,
     /// Element mask of actual spell releases.
     pub released_elements: u8,
     pub nullified_contacts: u8,
@@ -92,14 +103,14 @@ impl ActorAchievements {
 impl Battle {
     /// Called only after the equipment transaction is accepted.
     pub fn record_weapon_change(&mut self, actor: ActorId) {
-        let count = &mut self.ledger.achievements[actor.index()].weapon_changes;
+        let count = &mut self.ledger.achievements[actor].weapon_changes;
         *count = count.saturating_add(1);
     }
     /// A quick order counts after its notice completes, not while browsing Strategy.
     pub fn record_strategy_order(&mut self, preset: bool) {
         // The preferred leader can differ from the issuer when the notice ends.
         if let Some(leader) = self.preferred_party_leader() {
-            let count = &mut self.ledger.achievements[leader.index()].orders_as_leader;
+            let count = &mut self.ledger.achievements[leader].orders_as_leader;
             *count = count.saturating_add(1);
         }
         // Returning to personal instructions counts above. Only a preset
@@ -127,17 +138,11 @@ mod tests {
 
     #[test]
     fn orders_credit_the_leader_and_only_presets_credit_a_sole_survivor() {
-        use crate::{ActorAvailability, PreparedBattle, Side};
-        let mut battle = PreparedBattle::new(
-            [Side::Party, Side::Party, Side::Party, Side::Enemy]
-                .map(|side| (crate::tests::actor(side), Default::default()))
-                .into(),
-            Default::default(),
-            1,
-        )
-        .unwrap()
-        .finish()
-        .unwrap();
+        use crate::{ActorAvailability, Side};
+        let mut battle =
+            crate::tests::prepare_actors([Side::Party, Side::Party, Side::Party, Side::Enemy], 1)
+                .finish()
+                .unwrap();
         battle.actors[1].availability = ActorAvailability::Dead;
         battle.record_strategy_order(true);
         assert!(battle.ledger.achievements[0].title_milestones.is_empty());
@@ -153,12 +158,11 @@ mod tests {
         battle.ledger.combo_contact(&battle.actors, Side::Enemy, 10);
         battle.record_strategy_order(true);
         let facts = &battle.ledger.achievements;
-        assert_eq!(
-            facts[2].title_milestones,
-            [(TitleMilestone::SoleCommand, 10, true)]
+        resonance_content::observe!(
+            facts[2].title_milestones => [(TitleMilestone::SoleCommand, 10, true)],
+            facts[0].title_milestones.is_empty(),
+            facts[0].title_combo => 0,
         );
-        assert!(facts[0].title_milestones.is_empty());
-        assert_eq!(facts[0].title_combo, 0);
     }
 
     #[test]

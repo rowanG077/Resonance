@@ -1,5 +1,6 @@
 {
   "category": "battle_item",
+  "icon": "items/rune-bottle",
   "price": 600,
   "text": {
     "name": "Unison Force",

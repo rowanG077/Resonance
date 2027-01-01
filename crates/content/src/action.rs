@@ -1,55 +1,52 @@
 //! Editable actions. Model-slot tracks and local-motion timelines share one namespace.
+use crate::battle_action::Command as Op;
+use crate::prelude::*;
 use crate::{
+    arte::document::Key as ArteKey,
     battle_action::{ActionPose, EnemyEvent, EnemyExecution, valid_animation_rate},
     battle_martial::{LandingKind, PoseStep},
     battle_normal::Event as AttackEvent,
     battle_rules::ProfileKey,
-    resources::{Key as ResourceKey, Resource},
+    battle_scene::document::Key as SceneKey,
+    battle_voice::Sound,
+    resources::Key as ResourceKey,
     sound,
 };
-use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use anyhow::bail;
 
 #[cfg(test)]
 mod tests;
 
 pub type Key = ResourceKey<Definition>;
 pub type EffectKey = ResourceKey<Effect>;
-pub type ProjectileKey = ResourceKey<Projectile>;
 /// Technique timelines name their audio directly while retaining model slots and native hit feedback.
 pub type TechniqueEvent = crate::battle_martial::TrackEvent<sound::Key, sound::Key>;
 pub type TechniqueTrack = crate::battle_martial::Attack<TechniqueEvent, sound::Key>;
-pub type Hit = crate::battle_action::ActionHit<EffectRef, sound::Key>;
+pub type Hit = crate::battle_action::ActionHit<Option<EffectRef>, Option<sound::Key>>;
 pub type Event =
     AttackEvent<Hit, EffectRef, sound::Key, sound::Key, ProjectileKey, Feedback, String>;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Definition {
     #[serde(default)]
     pub motions: BTreeMap<String, Motion>,
     pub execution: Execution,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Motion {
     #[asset_schema(as = "crate::media::links::Motion")]
     pub file: String,
     #[serde(default)]
     pub joints: crate::JointMap,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<MotionReference>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct MotionReference {
     #[asset_schema(as = "crate::media::links::Motion")]
     pub file: String,
     pub frame: f32,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(sparse(variants), kind, strict, omit_none)]
 pub enum Execution {
     Cast {
         release: Box<Release>,
@@ -57,7 +54,6 @@ pub enum Execution {
     /// A complete model-slot track, with an optional replacement per battle profile.
     Technique {
         track: Box<TechniqueTrack>,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         variants: BTreeMap<crate::battle_rules::ProfileKey, TechniqueTrack>,
         #[asset_schema(as = "BTreeMap<u8, TechniqueTrack>")]
         #[serde(
@@ -66,7 +62,6 @@ pub enum Execution {
             deserialize_with = "crate::battle_martial::read_slots"
         )]
         alternates: BTreeMap<u8, TechniqueTrack>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         weapon_model: Option<WeaponModel>,
     },
     Normal {
@@ -79,39 +74,14 @@ pub enum Execution {
     Unavailable,
     /// Enemy attacks use the acting model's motion slots and effect bank.
     Enemy {
-        track: Box<crate::battle_action::EnemyExecution>,
+        track: Box<EnemyExecution>,
     },
     Martial(Martial),
 }
 
-enum TrackSlot<'a> {
-    Default,
-    Variant(&'a ProfileKey),
-    Alternate(u8),
-}
-
-/// Document checks cover all tracks, including branches unused by current fighters.
-fn all_tracks<'a>(
-    track: &'a TechniqueTrack,
-    variants: &'a BTreeMap<ProfileKey, TechniqueTrack>,
-    alternates: &'a BTreeMap<u8, TechniqueTrack>,
-) -> impl Iterator<Item = (TrackSlot<'a>, &'a TechniqueTrack)> {
-    let main = std::iter::once((TrackSlot::Default, track));
-    let variants = variants
-        .iter()
-        .map(|(key, row)| (TrackSlot::Variant(key), row));
-    let alternates = alternates
-        .iter()
-        .map(|(&slot, row)| (TrackSlot::Alternate(slot), row));
-    main.chain(variants).chain(alternates)
-}
-
 impl Definition {
     /// Artwork, model slots and playback must use the same owner's reachable tracks.
-    pub fn technique_tracks(
-        &self,
-        profile: Option<&ProfileKey>,
-    ) -> Option<(&TechniqueTrack, Option<&TechniqueTrack>)> {
+    pub fn technique_tracks(&self, profile: Option<&ProfileKey>) -> Option<Technique<'_>> {
         let Execution::Technique {
             track,
             variants,
@@ -122,26 +92,75 @@ impl Definition {
             return None;
         };
         let track = profile.and_then(|key| variants.get(key)).unwrap_or(track);
-        let alternate = match track.landing.map(|landing| landing.kind) {
+        let alternate = match track.callbacks.landing.map(|landing| landing.kind) {
             Some(LandingKind::Dive { airborne, .. }) => Some(airborne),
             _ => track.lucky_alternate.map(|choice| choice.alternate),
         };
-        Some((track, alternate.and_then(|id| alternates.get(&id))))
+        Some(Technique {
+            track,
+            alternate: alternate.and_then(|id| alternates.get(&id)),
+        })
+    }
+}
+
+/// Only these tracks can execute on this fighter. Admission, artwork and
+/// animation binding all query this selection, including its steal branches.
+#[derive(Clone, Copy)]
+pub struct Technique<'a> {
+    pub track: &'a TechniqueTrack,
+    pub alternate: Option<&'a TechniqueTrack>,
+}
+
+impl<'a> Technique<'a> {
+    fn tracks(self) -> impl Iterator<Item = &'a TechniqueTrack> {
+        std::iter::once(self.track).chain(self.alternate)
+    }
+
+    fn presentation(self) -> impl Iterator<Item = &'a crate::battle_martial::Presentation> {
+        self.tracks()
+            .flat_map(|row| row.presentation.iter().flatten().map(|(_, event)| event))
+    }
+
+    pub fn equips_skill_weapon(self) -> bool {
+        self.presentation()
+            .any(|e| matches!(e, crate::battle_martial::Presentation::EquipSkillWeapon))
+    }
+
+    pub fn needs_skill_effects(self) -> bool {
+        self.tracks().any(|row| {
+            row.callbacks.skill_effects
+                || row
+                    .all_events()
+                    .any(TechniqueEvent::uses_skill_projectile_effect)
+        }) || self
+            .presentation()
+            .any(|e| matches!(e, crate::battle_martial::Presentation::SkillEffect { .. }))
+    }
+
+    pub fn slots(self) -> BTreeSet<u16> {
+        let mut slots = BTreeSet::new();
+        for row in self.tracks() {
+            slots.extend(row.pose_sequence.iter().map(|step| step.pose.clip));
+            slots.extend(row.finish_pose.map(|pose| pose.clip));
+            slots.extend(row.callbacks.landing.map(|landing| landing.pose.clip));
+            for event in row.all_events() {
+                if let TechniqueEvent::Pose(pose) = event {
+                    slots.insert(pose.clip);
+                }
+            }
+        }
+        slots
     }
 }
 
 /// Model slot that displays the equipped weapon in an effect bank.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
 pub enum WeaponModel {
     Techniques(u8),
     Skill(u8),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict)]
 pub enum Release {
     /// An independent timeline supplies its own cast timing, poses and named resources.
     Timeline(Spell),
@@ -156,30 +175,28 @@ pub enum Release {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Martial {
+#[symphonia_script::asset(sparse(rearm_on_blend), strict, symphonia_script::TryMap)]
+#[serde(bound(deserialize = "P: serde::Deserialize<'de>, E: serde::Deserialize<'de>"))]
+pub struct Martial<E = Event, P = PoseStep<String>> {
     pub duration: u16,
     pub recovery: u16,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub rearm_on_blend: bool,
     #[serde(default)]
     pub chain_at: Option<u16>,
+    pub events: Vec<(u16, E)>,
     #[serde(default)]
-    pub pose_sequence: Vec<PoseStep<String>>,
-    pub events: Vec<(u16, Event)>,
+    pub pose_sequence: Vec<P>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Feedback {
     pub effect: EffectRef,
     #[serde(default)]
+    #[asset_schema(as = "Option<sound::EffectKey>")]
     pub sound: Option<sound::Key>,
     #[serde(default)]
     pub on_guard: bool,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Spell {
     pub cast_ticks: u16,
     pub recovery_ticks: u16,
@@ -198,20 +215,19 @@ pub struct Spell {
     #[serde(default)]
     pub benefits: Vec<(u16, crate::battle_scene::RecoveryBenefit)>,
     #[serde(default)]
+    #[asset_schema(as = "Vec<(u16, sound::EffectKey)>")]
     pub sounds: Vec<(u16, sound::Key)>,
     #[serde(default)]
     pub voice: Option<sound::Key>,
 }
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict, Copy)]
 pub enum Origin {
     Caster,
     CasterRoot,
     Target { toward_caster: f32 },
     Fixed { position: [f32; 3] },
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Shot {
     pub at: u16,
     pub projectile: ProjectileKey,
@@ -222,7 +238,7 @@ pub struct Shot {
 pub use crate::battle_effect::document::{Effect, EffectRef};
 pub type Projectile = crate::battle_projectile::Projectile<ProjectileBindings>;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct ProjectileBindings {
     #[serde(default)]
     pub offset: [f32; 3],
@@ -248,21 +264,6 @@ impl<H, E, S, V, P, F, M> AttackEvent<H, E, S, V, P, F, M> {
             (Execution::Normal { .. } | Execution::Martial(_), Self::EmitProjectile { .. }) => {
                 bail!("normal and martial actions do not support emit_projectile")
             }
-            (
-                Execution::Enemy { .. },
-                Self::Pose(_)
-                | Self::Contact(_)
-                | Self::Projectile { .. }
-                | Self::Throw { .. }
-                | Self::Sound { .. }
-                | Self::WeightedVoice(_)
-                | Self::VoiceChoice { .. }
-                | Self::Effect(_),
-            ) => {
-                bail!(
-                    "enemy authored_callback supports only voice, emit_projectile, camera_shot and movement commands"
-                )
-            }
             _ => self.validate_parameters(),
         }
     }
@@ -271,7 +272,7 @@ impl<H, E, S, V, P, F, M> AttackEvent<H, E, S, V, P, F, M> {
         match self {
             Self::Projectile { .. } => bail!("Unison tracks do not support projectile"),
             Self::Throw { .. } => bail!("Unison tracks do not support throw"),
-            Self::CameraShot(_) => {
+            Self::Command(Op::CameraShot(_)) => {
                 bail!("Unison tracks use their own camera and do not support camera_shot")
             }
             _ => self.validate_parameters(),
@@ -280,16 +281,12 @@ impl<H, E, S, V, P, F, M> AttackEvent<H, E, S, V, P, F, M> {
 
     fn validate_parameters(&self) -> Result<()> {
         match self {
-            Self::AnimationRate(rate) | Self::Pose(ActionPose { rate, .. }) => {
-                ensure!(valid_animation_rate(*rate), "invalid animation_rate {rate}")
-            }
-            Self::CameraShot(shot) => shot.validate()?,
+            Self::Pose(ActionPose { rate, .. }) => valid_animation_rate(*rate)
+                .require_with(|| format!("invalid animation_rate {rate}"))?,
+            Self::Command(op) => op.validate()?,
             Self::WeightedVoice(choice) => choice.validate()?,
             Self::VoiceChoice { options, .. } => {
-                ensure!(
-                    !options.is_empty(),
-                    "voice_choice requires at least one option"
-                );
+                (!options.is_empty()).require("voice_choice requires at least one option")?;
             }
             _ => {}
         }
@@ -297,7 +294,7 @@ impl<H, E, S, V, P, F, M> AttackEvent<H, E, S, V, P, F, M> {
     }
 
     fn validate_timing(&self, at: u16, duration: u16) -> Result<()> {
-        if let Self::CameraShot(shot) = self {
+        if let Self::Command(Op::CameraShot(shot)) = self {
             shot.validate_end(at, duration)?;
         }
         Ok(())
@@ -310,13 +307,12 @@ impl<H, E, S, V, P, F, M> AttackEvent<H, E, S, V, P, F, M> {
         events: &[(u16, Self)],
         validate: impl Fn(&Self) -> Result<()>,
     ) -> Result<()> {
-        ensure!(duration > 0, "{path} requires a positive duration");
+        (duration > 0).require_with(|| format!("{path} requires a positive duration"))?;
         validate_events(path, events, validate)?;
         for (index, (at, event)) in events.iter().enumerate() {
-            ensure!(
-                *at <= duration,
-                "{path}[{index}] starts at tick {at} after the final tick {duration}"
-            );
+            (*at <= duration).require_with(|| {
+                format!("{path}[{index}] starts at tick {at} after the final tick {duration}")
+            })?;
             // Blends change elapsed time. PreparedAttack checks the resolved clock.
             if !blend_timing {
                 event
@@ -335,53 +331,38 @@ pub(crate) fn validate_events<E>(
 ) -> Result<()> {
     let mut previous = 0;
     for (index, (at, event)) in events.iter().enumerate() {
-        ensure!(
-            *at >= previous,
-            "{path}[{index}] precedes the previous event"
-        );
+        (*at >= previous)
+            .require_with(|| format!("{path}[{index}] precedes the previous event"))?;
         validate(event).with_context(|| format!("{path}[{index}]"))?;
         previous = *at;
     }
     Ok(())
 }
 
-fn enemy_events_path(track: &EnemyExecution) -> &'static str {
-    match track {
-        EnemyExecution::Physical { .. } => {
-            r#"$["execution"]["track"]["physical"]["attack"]["events"]"#
-        }
-        _ => r#"$["execution"]["track"]["attack"]["events"]"#,
-    }
-}
+const ENEMY_EVENTS: &str = r#"$["execution"]["track"]["attack"]["events"]"#;
 
 impl Spell {
     fn validate(&self, action: &Definition) -> Result<()> {
         fn check(field: &str, last: u16, ticks: impl Iterator<Item = u16>) -> Result<()> {
             let mut previous = 0;
             for (i, tick) in ticks.enumerate() {
-                ensure!(
-                    tick >= previous,
-                    "execution.release.{field}[{i}] precedes the previous event"
-                );
-                ensure!(
-                    tick <= last,
-                    "execution.release.{field}[{i}] exceeds tick {last}"
-                );
+                (tick >= previous).require_with(|| {
+                    format!("execution.release.{field}[{i}] precedes the previous event")
+                })?;
+                (tick <= last).require_with(|| {
+                    format!("execution.release.{field}[{i}] exceeds tick {last}")
+                })?;
                 previous = tick;
             }
             Ok(())
         }
-        ensure!(
-            self.duration > 0 && self.cast_ticks <= i16::MAX as u16,
-            "invalid spell timeline"
-        );
-        ensure!(
-            !self.projectiles.is_empty()
-                || !self.effects.is_empty()
-                || !self.benefits.is_empty()
-                || !self.sounds.is_empty(),
-            "execution.release requires a projectile, effect, benefit or sound at release"
-        );
+        (self.duration > 0 && self.cast_ticks <= i16::MAX as u16)
+            .require("invalid spell timeline")?;
+        (!self.projectiles.is_empty()
+            || !self.effects.is_empty()
+            || !self.benefits.is_empty()
+            || !self.sounds.is_empty())
+        .require("execution.release requires a projectile, effect, benefit or sound at release")?;
         let last = self.duration - 1;
         check("chant", self.cast_ticks, self.chant.iter().map(|row| row.0))?;
         check(
@@ -406,19 +387,15 @@ impl Spell {
 }
 
 impl Resource for Definition {
-    const FAMILY: &'static str = "action";
-    const ROOT: &'static str = "battle/artes";
-    const ENTRY: &'static str = "action.jsonc";
+    resource_paths!("action", "battle/artes");
     fn validate(&self) -> Result<()> {
         for (name, motion) in &self.motions {
-            ensure!(!name.is_empty(), "empty local motion name");
+            (!name.is_empty()).require("empty local motion name")?;
             crate::animation::validate_reference(&motion.file)?;
             if let Some(reference) = &motion.reference {
                 crate::animation::validate_reference(&reference.file)?;
-                ensure!(
-                    reference.frame.is_finite() && reference.frame >= 0.,
-                    "invalid motion reference frame"
-                );
+                (reference.frame.is_finite() && reference.frame >= 0.)
+                    .require("invalid motion reference frame")?;
             }
         }
         match self.execution {
@@ -429,10 +406,10 @@ impl Resource for Definition {
             }
             Execution::Martial(_) => {}
             Execution::Cast { ref release } if matches!(**release, Release::Timeline(_)) => {}
-            _ => ensure!(
-                self.motions.is_empty(),
-                "this action cannot use local motions"
-            ),
+            _ => self
+                .motions
+                .is_empty()
+                .require("this action cannot use local motions")?,
         }
         let model_event = |event: &AttackEvent| event.validate_for(&self.execution);
         match &self.execution {
@@ -441,23 +418,19 @@ impl Resource for Definition {
                 Release::Scene { .. } => {}
                 Release::Resident { spell } => spell.validate()?,
                 Release::Support { spell } => {
-                    ensure!(
-                        !matches!(
-                            spell.effect,
-                            crate::battle_scene::RecipientEffect::Scene { .. }
-                        ),
-                        "support spell effect needs the techniques or common bank"
-                    );
-                    ensure!(
-                        spell.duration > 0 && spell.at <= spell.duration,
-                        "invalid support spell timeline"
-                    );
+                    (!matches!(
+                        spell.effect,
+                        crate::battle_scene::RecipientEffect::Scene { .. }
+                    ))
+                    .require("support spell effect needs the techniques or common bank")?;
+                    (spell.duration > 0 && spell.at <= spell.duration)
+                        .require("invalid support spell timeline")?;
                     use crate::battle_projectile::SupportBenefit;
                     match spell.benefit {
-                        SupportBenefit::Charge { speed, apex, .. } => ensure!(
-                            spell.at == 0 && apex.is_finite() && speed.is_finite() && speed > 0.,
-                            "invalid transfer spell trajectory or release time"
-                        ),
+                        SupportBenefit::Charge { speed, apex, .. } => {
+                            (spell.at == 0 && apex.is_finite() && speed.is_finite() && speed > 0.)
+                                .require("invalid transfer spell trajectory or release time")?
+                        }
                         SupportBenefit::Recovery(benefit) => benefit
                             .validate_at(r#"$["execution"]["release"]["spell"]["benefit"]"#)?,
                         SupportBenefit::Inspect { .. } | SupportBenefit::Enchant { .. } => {}
@@ -485,7 +458,6 @@ impl Resource for Definition {
                 alternates,
                 ..
             } => {
-                use crate::battle_martial::validate_launches;
                 use crate::battle_normal::ProjectileRef;
                 let technique_event = |event: &TechniqueEvent| {
                     if let TechniqueEvent::Projectile {
@@ -495,47 +467,53 @@ impl Resource for Definition {
                     } = event
                     {
                         match member {
-                            ProjectileRef::Resident(_) => {
-                                ensure!(hit.is_some(), "resident projectile requires a hit")
-                            }
-                            ProjectileRef::Named(_) => ensure!(
-                                hit.is_none() && feedback.is_none(),
-                                "set hit and feedback on the named projectile"
-                            ),
+                            ProjectileRef::Resident(_) => hit
+                                .is_some()
+                                .require("resident projectile requires a hit")?,
+                            ProjectileRef::Named(_) => (hit.is_none() && feedback.is_none())
+                                .require("set hit and feedback on the named projectile")?,
                         }
                     }
                     event.validate_for(&self.execution)
                 };
-                for (slot, row) in all_tracks(track, variants, alternates) {
-                    let path = match slot {
-                        TrackSlot::Default => "execution.track".to_owned(),
-                        TrackSlot::Variant(key) => format!("execution.variants[{key}]"),
-                        TrackSlot::Alternate(key) => format!("execution.alternates[{key}]"),
-                    };
+                let main = std::iter::once(("execution.track".to_owned(), track.as_ref(), false));
+                let variants = variants
+                    .iter()
+                    .map(|(key, row)| (format!("execution.variants[{key}]"), row, false));
+                let branches = alternates
+                    .iter()
+                    .map(|(key, row)| (format!("execution.alternates[{key}]"), row, true));
+                for (path, row, alternate) in main.chain(variants).chain(branches) {
                     let choices = [
                         row.lucky_alternate.is_some(),
                         row.steal.is_some(),
-                        row.landing.is_some(),
+                        row.callbacks.landing.is_some(),
                     ]
                     .into_iter()
                     .filter(|enabled| *enabled)
                     .count();
-                    ensure!(
-                        !matches!(slot, TrackSlot::Alternate(_)) || choices == 0,
-                        "{path}: alternate tracks cannot use lucky_alternate, steal or landing"
-                    );
-                    ensure!(
-                        choices <= 1,
-                        "{path}: lucky_alternate, steal and landing are mutually exclusive"
-                    );
-                    validate_launches(
-                        &path,
-                        &row.launches,
-                        row.shots,
-                        row.hammer.as_ref().map(|hammer| &hammer.pattern),
-                        row.seal,
-                        row.contact_burst.is_some(),
-                    )?;
+                    (!alternate || choices == 0).require_with(|| {
+                        format!(
+                            "{path}: alternate tracks cannot use lucky_alternate, steal or landing"
+                        )
+                    })?;
+                    (choices <= 1).require_with(|| {
+                        format!("{path}: lucky_alternate, steal and landing are mutually exclusive")
+                    })?;
+                    row.callbacks.validate(&path)?;
+                    for (i, salvo) in row.shots.iter().enumerate() {
+                        salvo.validate(&path, i)?;
+                    }
+                    if let Some(hammer) = &row.hammer {
+                        use crate::battle_martial::HammerPattern;
+                        let valid_count = match hammer.pattern {
+                            HammerPattern::Ring { .. } => hammer.times.len() == 2,
+                            HammerPattern::Volley { .. } => !hammer.times.is_empty(),
+                        };
+                        (valid_count && hammer.times.is_sorted()).require_with(|| {
+                            format!("{path}.hammer needs ordered times and rings need exactly two")
+                        })?;
+                    }
                     AttackEvent::validate_track(
                         &format!("{path}.events"),
                         row.duration,
@@ -543,29 +521,28 @@ impl Resource for Definition {
                         &row.events,
                         technique_event,
                     )?;
-                    if let Some(steal) = &row.steal {
+                    if let Some(branch) = &row.steal {
                         AttackEvent::validate_track(
                             &format!("{path}.steal.success_events"),
-                            steal.success_duration,
+                            branch.success_duration,
                             row.blend_timing,
-                            &steal.success_events,
+                            &branch.success_events,
                             technique_event,
                         )?;
                     }
                     if let Some(choice) = row.lucky_alternate {
-                        ensure!(
-                            alternates.contains_key(&choice.alternate),
-                            "{path} is missing lucky alternate {}",
-                            choice.alternate
-                        );
+                        alternates
+                            .contains_key(&choice.alternate)
+                            .require_with(|| {
+                                format!("{path} is missing lucky alternate {}", choice.alternate)
+                            })?;
                     }
                     if let Some(LandingKind::Dive { airborne, .. }) =
-                        row.landing.map(|landing| landing.kind)
+                        row.callbacks.landing.map(|landing| landing.kind)
                     {
-                        ensure!(
-                            alternates.contains_key(&airborne),
-                            "{path} is missing airborne dive alternate {airborne}"
-                        );
+                        alternates.contains_key(&airborne).require_with(|| {
+                            format!("{path} is missing airborne dive alternate {airborne}")
+                        })?;
                     }
                 }
             }
@@ -575,11 +552,10 @@ impl Resource for Definition {
                 };
                 for (index, (at, event)) in attack.events.iter().enumerate() {
                     match event {
-                        EnemyEvent::AuthoredCallback { event, .. } => model_event(event)
-                            .and_then(|_| event.validate_timing(*at, attack.duration)),
-                        EnemyEvent::AnimationRate(rate) if !valid_animation_rate(*rate) => {
-                            Err(anyhow::anyhow!("invalid animation_rate {rate}"))
-                        }
+                        EnemyEvent::Command(op) => op.validate().and_then(|_| match op {
+                            Op::CameraShot(shot) => shot.validate_end(*at, attack.duration),
+                            _ => Ok(()),
+                        }),
                         EnemyEvent::SkillPresentation {
                             event: crate::battle_martial::Presentation::EquipSkillWeapon,
                             ..
@@ -587,7 +563,7 @@ impl Resource for Definition {
                         _ => Ok(()),
                     }
                     .and_then(|_| track.event_skill(event))
-                    .with_context(|| format!("{}[{index}]", enemy_events_path(track)))?;
+                    .with_context(|| format!("{ENEMY_EVENTS}[{index}]"))?;
                 }
             }
             Execution::Martial(action) => {
@@ -605,11 +581,7 @@ impl Resource for Definition {
                 )?;
                 for (index, step) in action.pose_sequence.iter().enumerate() {
                     if let crate::battle_martial::PoseStart::At(at) = step.start {
-                        ensure!(
-                            at <= action.duration,
-                            "execution.pose_sequence[{index}] starts at tick {at} after the final tick {}",
-                            action.duration
-                        );
+                        (at <= action.duration).require_with(|| format!("execution.pose_sequence[{index}] starts at tick {at} after the final tick {}", action.duration))?;
                     }
                     self.validate_pose(&step.pose)?;
                 }
@@ -617,13 +589,11 @@ impl Resource for Definition {
         }
         Ok(())
     }
-    fn validate_links(&self, owner: &Key, library: &crate::library::Library) -> Result<()> {
+    fn validate_links(&self, _: &Key, library: &crate::library::Library) -> Result<()> {
         if let Execution::Cast { release } = &self.execution
             && let Release::Scene { scene } = release.as_ref()
         {
-            let definition = library
-                .catalogue::<crate::battle_scene::document::Definition>()?
-                .get(scene)?;
+            let definition = library.entry(scene)?;
             crate::resources::property(
                 r#"$["execution"]["release"]["scene"]"#,
                 definition
@@ -635,16 +605,13 @@ impl Resource for Definition {
             for (index, (_, event)) in track.events().iter().enumerate() {
                 if let EnemyEvent::ReleaseSpell { technique, .. } = event {
                     crate::resources::property(
-                        format!(
-                            r#"{}[{index}][1]["release_spell"]["technique"]"#,
-                            enemy_events_path(track)
-                        ),
+                        format!(r#"{ENEMY_EVENTS}[{index}][1]["release_spell"]["technique"]"#),
                         crate::arte::document::require_enemy_spell(library, technique),
                     )?;
                 }
             }
         }
-        self.validate_sounds(owner, library)
+        Ok(())
     }
 }
 impl Projectile {
@@ -658,201 +625,268 @@ impl Projectile {
         let mut next = Some(first);
         while let Some(key) = next {
             let (key, projectile) = catalogue.entry(catalogue.resolve(key)?)?;
-            ensure!(visited.insert(key), "cyclic projectile rebound {key}");
+            visited
+                .insert(key)
+                .require_with(|| format!("cyclic projectile rebound {key}"))?;
             chain.push((key, projectile));
             next = projectile.bindings.rebound.as_ref();
         }
         Ok(chain)
     }
 }
-impl Resource for Projectile {
-    const FAMILY: &'static str = "projectile";
-    const ROOT: &'static str = "battle/projectiles";
-    const ENTRY: &'static str = "projectile.jsonc";
-    fn validate_links(&self, _: &ProjectileKey, library: &crate::library::Library) -> Result<()> {
-        let feedback = self
-            .bindings
-            .feedback
-            .as_ref()
-            .and_then(|f| f.sound.as_ref());
-        for (field, key) in [
-            ("hit", self.bindings.hit.sound.as_ref()),
-            ("feedback", feedback),
-        ] {
-            if let Some(key) = key {
-                crate::resources::property(
-                    format!(r#"$["{field}"]["sound"]"#),
-                    sound::require_role(library, key, sound::Role::Effect),
-                )?;
-            }
-        }
-        Ok(())
-    }
-}
+resource_paths!(Projectile as ProjectileKey; "projectile", "battle/projectiles");
 impl Definition {
     fn validate_pose(&self, pose: &ActionPose<String>) -> Result<()> {
-        ensure!(
-            self.motions.contains_key(&pose.clip),
-            "undeclared action motion {}",
-            pose.clip
-        );
-        ensure!(
-            pose.start.is_finite()
-                && pose.start >= 0.
-                && pose
-                    .end
-                    .is_none_or(|end| end.is_finite() && end >= pose.start)
-                && valid_animation_rate(pose.rate)
-                && pose.rate > 0.,
-            "invalid action pose"
-        );
-        Ok(())
+        self.motions
+            .contains_key(&pose.clip)
+            .require_with(|| format!("undeclared action motion {}", pose.clip))?;
+        (pose.start.is_finite()
+            && pose.start >= 0.
+            && pose
+                .end
+                .is_none_or(|end| end.is_finite() && end >= pose.start)
+            && valid_animation_rate(pose.rate)
+            && pose.rate > 0.)
+            .require("invalid action pose")
     }
 
-    pub fn enemy(&self) -> Option<&crate::battle_action::EnemyExecution> {
+    /// Warm-up covers every selectable track. Live battles bind native player
+    /// cues during preparation, after profile selection.
+    pub fn warm_cues(&self, sounds: &mut BTreeSet<Sound>) {
+        match &self.execution {
+            Execution::Normal { track } => {
+                sounds.extend(track.events.iter().flat_map(|(_, e)| e.sounds()))
+            }
+            Execution::Opener { track } => {
+                sounds.extend(track.events.iter().flat_map(|(_, e)| e.sounds()))
+            }
+            Execution::Technique {
+                track,
+                variants,
+                alternates,
+                ..
+            } => sounds.extend(
+                std::iter::once(track.as_ref())
+                    .chain(variants.values())
+                    .chain(alternates.values())
+                    .flat_map(TechniqueTrack::sounds),
+            ),
+            Execution::Cast { release } => {
+                if let Release::Resident { spell } = release.as_ref() {
+                    sounds.extend(spell.sound);
+                    sounds.extend(
+                        spell
+                            .hits
+                            .iter()
+                            .filter_map(|hit| hit.sound.map(Sound::Cue)),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn enemy(&self) -> Option<&EnemyExecution> {
         match &self.execution {
             Execution::Enemy { track } => Some(track),
             _ => None,
         }
     }
+}
 
-    fn validate_sounds(&self, owner: &Key, library: &crate::library::Library) -> Result<()> {
-        let effect = |path, key: &sound::Key| {
-            crate::resources::property(path, sound::require_role(library, key, sound::Role::Effect))
-        };
-        if let Execution::Technique {
-            track,
-            variants,
-            alternates,
-            ..
-        } = &self.execution
-        {
-            for (slot, row) in all_tracks(track, variants, alternates) {
-                let path = match slot {
-                    TrackSlot::Default => r#"$["execution"]["track"]"#.to_owned(),
-                    TrackSlot::Variant(key) => format!(r#"$["execution"]["variants"]["{key}"]"#),
-                    TrackSlot::Alternate(key) => {
-                        format!(r#"$["execution"]["alternates"]["{key}"]"#)
+/// A spell release and a physical finisher can refer to the same arte
+/// without sharing their choreography or portrait. A form can override its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ArteScene {
+    Skill(u16),
+    Spell(u16),
+    Form { arte: u16, owner: u16 },
+}
+
+impl ArteScene {
+    pub fn arte(self) -> u16 {
+        match self {
+            Self::Skill(id) | Self::Spell(id) | Self::Form { arte: id, .. } => id,
+        }
+    }
+}
+
+/// Only techniques with local clips need to restrict which model slots are installed.
+pub type MotionSlots = BTreeMap<Key, BTreeSet<u16>>;
+
+/// Scope each party selection to one rig. Its actions and choreography join
+/// the encounter's shared selection, while local slots and weapons stay on the rig.
+#[derive(Default)]
+pub struct Selection {
+    pub actions: BTreeSet<Key>,
+    pub scenes: BTreeMap<ArteScene, SceneKey>,
+    pub weapon_models: BTreeSet<(Option<u16>, u8)>,
+    pub skill_weapons: BTreeSet<u16>,
+    pub local_slots: MotionSlots,
+    pub cues: BTreeSet<Sound>,
+}
+
+impl Selection {
+    pub fn normals(&mut self, member: &crate::battle_rules::Character) {
+        for normal in member.normal_attacks.values() {
+            self.actions.insert(normal.action.clone());
+        }
+    }
+
+    /// Aliases can share a track while preserving their own scene and weapon.
+    pub fn include<'a>(
+        &mut self,
+        library: &'a Library,
+        arte: &ArteKey,
+        profile: Option<&ProfileKey>,
+    ) -> Result<&'a Key> {
+        let (index, entry) = library.catalogue()?.lookup(arte)?;
+        let id = u16::try_from(index)?;
+        let key = &entry.action;
+        let action = library.entry(key)?;
+        let first = self.actions.insert(key.clone());
+        match &action.execution {
+            Execution::Technique { weapon_model, .. } => {
+                if let Some(track) = profile.and_then(|p| action.technique_tracks(Some(p))) {
+                    if first && !action.motions.is_empty() {
+                        self.local_slots.insert(key.clone(), track.slots());
                     }
-                };
-                let events = std::iter::once((r#"["events"]"#, &row.events));
-                let success = row
-                    .steal
-                    .iter()
-                    .map(|steal| (r#"["steal"]["success_events"]"#, &steal.success_events));
-                for (field, timeline) in events.chain(success) {
-                    for (index, (_, event)) in timeline.iter().enumerate() {
-                        if let TechniqueEvent::Sound { cue, .. } = event {
-                            effect(format!(r#"{path}{field}[{index}][1]["sound"]["cue"]"#), cue)?;
-                        }
+                    if entry.skill.is_some() && track.equips_skill_weapon() {
+                        self.skill_weapons.insert(id);
                     }
                 }
-            }
-        } else if let Execution::Martial(action) = &self.execution {
-            let document = owner.entry_path();
-            for (index, (_, event)) in action.events.iter().enumerate() {
-                let cue = match event {
-                    Event::Sound { cue, .. } => Some(cue),
-                    Event::Projectile { feedback, .. } => {
-                        feedback.as_ref().and_then(|f| f.sound.as_ref())
+                if let Some(scene) = &entry.skill {
+                    self.scenes.insert(ArteScene::Skill(id), scene.clone());
+                    // A portrait-only scene cannot display a thrown weapon.
+                    if let Some(WeaponModel::Skill(slot)) = *weapon_model
+                        && library.entry(scene)?.effects.is_some()
+                    {
+                        self.weapon_models.insert((Some(id), slot));
                     }
-                    _ => None,
-                };
-                let hit = event.hit().and_then(|hit| hit.sound.as_ref());
-                for key in cue.into_iter().chain(hit) {
-                    // The same key may also be used as a voice in a different event.
-                    let prefix = format!(r#"$["execution"]["events"][{index}][1]"#);
-                    sound::require_role_at(library, &document, &prefix, key, sound::Role::Effect)?;
+                }
+                if let Some(WeaponModel::Techniques(slot)) = *weapon_model {
+                    self.weapon_models.insert((None, slot));
                 }
             }
-        } else if let Execution::Cast { release } = &self.execution
-            && let Release::Timeline(spell) = release.as_ref()
+            Execution::Cast { release } => {
+                if let Release::Scene { scene } = release.as_ref() {
+                    self.scenes.insert(ArteScene::Spell(id), scene.clone());
+                }
+            }
+            _ => {}
+        }
+        Ok(key)
+    }
+
+    pub(crate) fn enemy(
+        &mut self,
+        library: &Library,
+        key: &Key,
+        action: &Definition,
+    ) -> Result<()> {
+        if self.actions.insert(key.clone())
+            && let Some(track) = action.enemy()
         {
-            for (index, (_, key)) in spell.sounds.iter().enumerate() {
-                effect(
-                    format!(r#"$["execution"]["release"]["sounds"][{index}][1]"#),
-                    key,
-                )?;
+            let dependencies = track.dependencies()?;
+            self.cues.extend(dependencies.sounds);
+            for spell in dependencies.spells {
+                self.include(library, spell, None)?;
+            }
+            for key in dependencies.skills {
+                let (index, arte) = library.catalogue()?.lookup(key)?;
+                let scene = arte
+                    .skill
+                    .as_ref()
+                    .with_context(|| format!("missing skill artwork for {key}"))?;
+                self.scenes
+                    .insert(ArteScene::Skill(index.try_into()?), scene.clone());
             }
         }
         Ok(())
     }
+
+    pub fn resolve_scenes<T: Clone>(
+        &self,
+        sources: &BTreeMap<SceneKey, T>,
+    ) -> Result<BTreeMap<ArteScene, T>> {
+        self.scenes
+            .iter()
+            .map(|(&id, key)| {
+                let scene = sources
+                    .get(key)
+                    .with_context(|| format!("missing scene {key} for {id:?}"))?;
+                Ok((id, scene.clone()))
+            })
+            .collect()
+    }
 }
 
-/// Capture the whole selected graph, including every rebound and private effect media.
-#[derive(Debug)]
+/// The complete named audio and effect dependencies of a selected action set.
+#[derive(Debug, Default)]
 pub struct Captured {
-    pub definition: Definition,
     pub sounds: BTreeSet<sound::Key>,
-    pub effects: BTreeMap<EffectKey, crate::battle_effect::SourceBank>,
+    pub effects: BTreeMap<EffectKey, Arc<crate::battle_effect::SourceBank>>,
 }
 
-pub fn capture(
-    snapshot: &mut crate::library::Snapshot,
-    key: &Key,
-    cancelled: &impl Fn() -> bool,
-) -> Result<Captured> {
-    capture_additional(snapshot, key, cancelled, |_| false)
-}
-
-/// Capture another action into the same snapshot. Return only effect banks
-/// the caller has not already captured, including their shared artwork.
-pub fn capture_additional(
-    snapshot: &mut crate::library::Snapshot,
-    key: &Key,
-    cancelled: &impl Fn() -> bool,
-    mut has_bank: impl FnMut(&EffectKey) -> bool,
-) -> Result<Captured> {
-    let action: Definition = snapshot.capture_resource(key)?;
-    for motion in action.motions.values() {
-        crate::animation::capture(snapshot, &motion.file)?;
-        if let Some(reference) = &motion.reference {
-            crate::animation::capture(snapshot, &reference.file)?;
+impl Captured {
+    /// Warm-up may skip a malformed action. Publish no partial dependencies
+    /// until all its motions, rebound chains and newly needed banks are valid.
+    pub fn add(
+        &mut self,
+        snapshot: &mut Snapshot,
+        key: &Key,
+        mut reuse: impl FnMut(&EffectKey) -> Option<Arc<crate::battle_effect::SourceBank>>,
+    ) -> Result<()> {
+        let library = snapshot.library().clone();
+        let document = key.entry_path();
+        snapshot.read(&document, crate::preparation::JSON_LIMIT)?;
+        for motion in library.entry(key)?.motions.values() {
+            crate::animation::capture(snapshot, &motion.file)?;
+            if let Some(reference) = &motion.reference {
+                crate::animation::capture(snapshot, &reference.file)?;
+            }
         }
-    }
-    let document = key.entry_path();
-    let mut sounds = snapshot
-        .library()
-        .referenced_resources::<sound::Definition>(&document)?;
-    let mut effects = snapshot
-        .library()
-        .referenced_resources::<Effect>(&document)?;
-    let projectiles = snapshot
-        .library()
-        .referenced_resources::<Projectile>(&document)?;
-    let catalogue = snapshot.library().catalogue::<Projectile>()?.clone();
-    for root in projectiles {
-        for (key, _) in Projectile::rebound_chain(&catalogue, &root)? {
-            snapshot.resource(key)?;
-            let document = key.entry_path();
+        let mut dependencies = BTreeSet::new();
+        let projectiles = library.catalogue::<Projectile>()?;
+        for root in library.referenced_resources::<Projectile>(&document)? {
+            for (key, _) in Projectile::rebound_chain(projectiles, root)? {
+                if dependencies.insert(key.entry_path()) {
+                    snapshot.resource(key)?;
+                }
+            }
+        }
+        let mut sounds = BTreeSet::new();
+        let mut effects = BTreeMap::new();
+        for path in std::iter::once(document).chain(dependencies) {
             sounds.extend(
-                snapshot
-                    .library()
-                    .referenced_resources::<sound::Definition>(&document)?,
+                library
+                    .referenced_resources::<sound::Definition>(&path)?
+                    .cloned(),
             );
-            effects.extend(
-                snapshot
-                    .library()
-                    .referenced_resources::<Effect>(&document)?,
-            );
+            for key in library.referenced_resources::<Effect>(&path)? {
+                snapshot.check()?;
+                if self.effects.contains_key(key) || effects.contains_key(key) {
+                    continue;
+                }
+                let bank = match reuse(key) {
+                    Some(bank) => bank,
+                    None => Arc::new(Effect::capture(snapshot, key)?),
+                };
+                effects.insert(key.clone(), bank);
+            }
         }
-    }
-    let mut banks = BTreeMap::new();
-    for key in effects {
-        ensure!(!cancelled(), "action capture cancelled");
-        if has_bank(&key) {
-            continue;
+        for key in sounds.difference(&self.sounds) {
+            snapshot.resource(key)?;
         }
-        let bank = Effect::capture(snapshot, &key, cancelled)?;
-        banks.insert(key, bank);
+        snapshot.check()?;
+        self.sounds.append(&mut sounds);
+        self.effects.append(&mut effects);
+        Ok(())
     }
-    for key in &sounds {
-        snapshot.resource(key)?;
-    }
-    ensure!(!cancelled(), "action capture cancelled");
-    Ok(Captured {
-        definition: action,
-        sounds,
-        effects: banks,
-    })
+}
+
+pub fn capture(snapshot: &mut Snapshot, key: &Key) -> Result<Captured> {
+    let mut captured = Captured::default();
+    captured.add(snapshot, key, |_| None)?;
+    Ok(captured)
 }

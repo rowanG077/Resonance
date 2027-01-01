@@ -110,15 +110,19 @@ impl FovTween {
     }
 }
 
+scene_state! {
 #[derive(Debug, Clone)]
 pub struct MotionCamera {
     pub mode: u8,
     pub actor: i32,
-    pub position: Tween<3>,
-    pub offset: Tween<3>,
-    pub angles: Tween<3>,
-    pub fov: FovTween,
+    pub position: Tween<3> = Tween::new([0.; 3]),
+    pub offset: Tween<3> = Tween::new([0.; 3]),
+    pub angles: Tween<3> = Tween::new([0.; 3]),
+    pub fov: FovTween = FovTween::new(0.),
     pub target: [f32; 3],
+}
+/// The native parameter bank is zero-initialized independently of activation.
+pub(super) fn dormant() -> Self;
 }
 impl MotionCamera {
     pub(crate) fn toggle_mode(&mut self) -> u8 {
@@ -143,18 +147,6 @@ impl MotionCamera {
         previous
     }
 
-    /// The native parameter bank is zero-initialized independently of activation.
-    pub(super) fn dormant() -> Self {
-        Self {
-            mode: 0,
-            actor: 0,
-            position: Tween::new([0.; 3]),
-            offset: Tween::new([0.; 3]),
-            angles: Tween::new([0.; 3]),
-            fov: FovTween::new(0.),
-            target: [0.; 3],
-        }
-    }
     pub fn settled(&self, channel: u8) -> bool {
         match channel {
             9 => {
@@ -170,17 +162,14 @@ impl MotionCamera {
             _ => false,
         }
     }
-    pub(super) fn step(
-        &mut self,
-        actor_position: impl Fn(i32) -> Option<[f32; 3]>,
-    ) -> ([f32; 3], [f32; 3]) {
+    pub(super) fn step(&mut self, actor_position: Option<[f32; 3]>) -> ([f32; 3], [f32; 3]) {
         self.position.step();
         self.offset.step();
         self.angles.step();
         self.fov.step();
         let position = self.position.value.map(|v| v as f32);
         if self.mode == 0 {
-            if let Some(actor) = actor_position(self.actor) {
+            if let Some(actor) = actor_position {
                 self.target = std::array::from_fn(|i| actor[i] + self.offset.value[i] as f32);
             }
         } else {
@@ -202,20 +191,15 @@ mod tests {
     use super::*;
     #[test]
     fn authored_path_arrives_then_completes_without_overshooting() {
-        let mut path = Tween::new([0., 0., 0.]);
-        path.request([30., 40., 0.], (0x80000000u32 | 5) as i32)
-            .unwrap();
-        for _ in 0..4 {
-            path.step();
+        let mut path = Tween::new([0.; 3]);
+        let end = [30., 40., 0.];
+        path.request(end, i32::MIN | 5).unwrap();
+        for (ticks, point, done) in [(4, [24., 32., 0.], false), (1, end, false), (1, end, true)] {
+            for _ in 0..ticks {
+                path.step();
+            }
+            assert_eq!((path.value, path.settled()), (point.map(f64::from), done));
         }
-        assert_eq!(path.value, [24., 32., 0.]);
-        assert!(!path.settled());
-        path.step();
-        assert_eq!(path.value, [30., 40., 0.]);
-        assert!(!path.settled());
-        path.step();
-        assert_eq!(path.value, [30., 40., 0.]);
-        assert!(path.settled());
     }
     #[test]
     fn first_classroom_camera_matches_the_independent_dolphin_direction() {
@@ -223,12 +207,11 @@ mod tests {
             mode: 1,
             actor: 1,
             position: Tween::new([-81., -315., 138.]),
-            offset: Tween::new([0.; 3]),
             angles: Tween::new([90., 0., 208.]),
             fov: FovTween::new(23.),
-            target: [0.; 3],
+            ..MotionCamera::dormant()
         };
-        let (_, target) = camera.step(|_| None);
+        let (_, target) = camera.step(None);
         for (a, b) in target.into_iter().zip([388.47153, -1197.9476, 138.]) {
             assert!((a - b).abs() < 0.001);
         }
@@ -236,7 +219,7 @@ mod tests {
     #[test]
     fn classroom_bucket_zoom_matches_the_observed_settled_fov() {
         let mut zoom = FovTween::new(23.);
-        zoom.request(35., (0x8000_0000u32 | 90) as i32).unwrap();
+        zoom.request(35., i32::MIN | 90).unwrap();
         for _ in 0..83 {
             zoom.step();
         }
@@ -252,8 +235,7 @@ mod tests {
         let mut zoom = FovTween::new(35.);
         zoom.request(27., i32::MIN | 1).unwrap();
         zoom.step();
-        assert_eq!(zoom.value, 27.);
-        assert!(!zoom.settled());
+        resonance_content::observe!(zoom.value => 27., !zoom.settled());
         zoom.step();
         assert!(zoom.settled());
     }

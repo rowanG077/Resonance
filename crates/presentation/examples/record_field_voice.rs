@@ -1,5 +1,6 @@
 //! Record a spoken line through the field mixer, without an audio device.
-use anyhow::{Context as ContextExt, Result, ensure};
+use anyhow::{Context as ContextExt, Result};
+use resonance_content::Required;
 use resonance_events::AudioCommand;
 use std::path::Path;
 
@@ -12,7 +13,7 @@ fn main() -> Result<()> {
     let voice = args.next().context("VOICE required")?.parse()?;
     let frames = args.next().context("FRAMES required")?.parse()?;
     let volume = args.next().context("VOLUME required")?.parse()?;
-    ensure!(args.next().is_none(), "unexpected arguments");
+    args.next().is_none().require("unexpected arguments")?;
     resonance_presentation::record_field_audio(
         Path::new(&root),
         340,

@@ -83,7 +83,7 @@ def main(argv=None):
                 '-depth', '8', f'rgba:{raw}',
             ], env=env, check=True)
             subprocess.run([
-                'cargo', 'run', '--quiet', '--offline', '-p', 'resonance-asset-writer',
+                'cargo', 'run', '--quiet', '--offline', '-p', 'resonance-formats', '--features', 'media',
                 '--example', 'rgba_to_ktx2', '--', str(size[0]), str(size[1]),
                 str(raw), str(staged/'atlas.ktx2'),
             ], cwd=ROOT, check=True)

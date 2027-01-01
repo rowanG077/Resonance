@@ -1,13 +1,12 @@
 //! Persistent battle records. Transient actors and result tasks never enter saves.
-use super::{CharacterKey, Party};
+use super::{CharacterKey, PartyData, party_record, recovery};
 use crate::battle::HuntingSymbol;
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_content::{
     battle_profile::Species,
     library::Library,
     menu_data::{ExTendency, MenuData},
 };
-use std::collections::BTreeMap;
 use symphonia_constants::EquipmentSlot;
 
 // Shared by runtime counters, save recovery and strict validation.
@@ -31,7 +30,7 @@ fn technique_drift(member: &super::Member, data: &MenuData) -> Result<i32> {
                 .technique_drift,
         );
     }
-    for id in member.active_skills().iter().flatten() {
+    for id in member.active_training().ex_skills.iter().flatten() {
         drift += match data
             .ex_skills
             .skills
@@ -62,76 +61,50 @@ impl SpeciesHistory {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BattleStatistics {
-    #[serde(skip)]
-    pub species_history: SpeciesHistory,
-    /// No previous formation until the first encounter starts.
-    pub previous_formation: Option<resonance_content::battle_rules::FormationKey>,
-    pub battle_gel_used: bool,
-    /// Whether Lloyd entered battle or changed weapons with a non-Wooden Blade.
-    pub lloyd_non_wooden_blade_used: bool,
-    pub ordinary_escape_used: bool,
-    /// Ordinary escapes led by Sheena.
-    #[serde(deserialize_with = "super::recovery::number")]
-    pub sheena_escapes: u8,
-    #[serde(deserialize_with = "super::recovery::number")]
-    pub total: u16,
-    /// Victories at Hard or Mania difficulty.
-    #[serde(deserialize_with = "super::recovery::number")]
-    pub hard_victories: u16,
-    /// Last field model or encounter group hunted with Presea in slot one.
-    pub hunting_symbol: Option<HuntingSymbol>,
-    #[serde(deserialize_with = "super::recovery::number")]
-    pub hunting_streak: u8,
-    #[serde(deserialize_with = "super::recovery::number")]
-    pub escaped: u32,
-    /// Duration of the most recently completed battle, not a cumulative clock.
-    #[serde(deserialize_with = "super::recovery::number")]
-    pub combat_ticks: u32,
-    /// Zero before a battle.
-    #[serde(deserialize_with = "super::recovery::number")]
-    pub formation_count: u32,
-    /// Signed hundredths, with a cap only on the positive total.
-    #[serde(deserialize_with = "super::recovery::number")]
-    pub grade: i32,
-    #[serde(deserialize_with = "super::recovery::number")]
-    pub maximum_combo: u16,
-    #[serde(deserialize_with = "super::recovery::number")]
-    pub maximum_combo_damage: u32,
-    /// One entry per character, independent of current formation order.
-    #[serde(deserialize_with = "super::recovery::counts")]
-    pub participation: BTreeMap<CharacterKey, u16>,
-    #[serde(deserialize_with = "super::recovery::counts")]
-    pub kills: BTreeMap<CharacterKey, u16>,
-    #[serde(deserialize_with = "super::recovery::counts")]
-    pub deaths: BTreeMap<CharacterKey, u8>,
-    /// New Game Plus can retain lifetime deaths while resetting title eligibility.
-    pub death_this_run: bool,
-    #[serde(deserialize_with = "super::recovery::counts")]
-    pub items: BTreeMap<CharacterKey, u8>,
-    /// Accepted victory voice groups, recorded at confirmation.
-    pub victory_groups: u64,
+party_record! {
+    #[derive(PartialEq, Eq)]
+    BattleStatistics {
+        #[serde(skip)]
+        pub species_history: SpeciesHistory,
+        /// No previous formation until the first encounter starts.
+        pub previous_formation: Option<resonance_content::battle_rules::FormationKey>,
+        pub battle_gel_used: bool,
+        /// Whether Lloyd entered battle or changed weapons with a non-Wooden Blade.
+        pub lloyd_non_wooden_blade_used: bool,
+        pub ordinary_escape_used: bool,
+        /// Ordinary escapes led by Sheena.
+        pub sheena_escapes: u8 => "recovery::number",
+        pub total: u16 => "recovery::number" <= MAX_BATTLES,
+        /// Victories at Hard or Mania difficulty.
+        pub hard_victories: u16 => "recovery::number" <= MAX_BATTLES,
+        /// Last field model or encounter group hunted with Presea in slot one.
+        pub hunting_symbol: Option<HuntingSymbol>,
+        pub hunting_streak: u8 => "recovery::number",
+        pub escaped: u32 => "recovery::number" <= MAX_ESCAPES,
+        /// Duration of the most recently completed battle, not a cumulative clock.
+        pub combat_ticks: u32 => "recovery::number" <= MAX_COMBAT_TICKS,
+        /// Zero before a battle.
+        pub formation_count: u32 => "recovery::number",
+        /// Signed hundredths, with a cap only on the positive total.
+        pub grade: i32 => "recovery::number" <= MAX_GRADE,
+        pub maximum_combo: u16 => "recovery::number",
+        pub maximum_combo_damage: u32 => "recovery::number",
+        /// One entry per character, independent of current formation order.
+        pub participation: BTreeMap<CharacterKey, u16> => "recovery::counts" <= MAX_BATTLES,
+        pub kills: BTreeMap<CharacterKey, u16> => "recovery::counts" <= MAX_KILLS,
+        pub deaths: BTreeMap<CharacterKey, u8> => "recovery::counts" <= MAX_DEATHS_AND_ITEMS,
+        /// New Game Plus can retain lifetime deaths while resetting title eligibility.
+        pub death_this_run: bool,
+        pub items: BTreeMap<CharacterKey, u8> => "recovery::counts" <= MAX_DEATHS_AND_ITEMS,
+        /// Accepted victory voice groups, recorded at confirmation.
+        pub victory_groups: u64,
+    }
 }
 
 impl BattleStatistics {
     pub(super) fn recover(&mut self) {
-        self.total = self.total.min(MAX_BATTLES);
-        self.hard_victories = self.hard_victories.min(MAX_BATTLES);
-        self.escaped = self.escaped.min(MAX_ESCAPES);
-        self.combat_ticks = self.combat_ticks.min(MAX_COMBAT_TICKS);
-        self.grade = self.grade.min(MAX_GRADE);
+        self.cap_amounts();
         self.hunting_streak = self.hunting_streak.min(self.hunting_limit());
-        for count in self.participation.values_mut() {
-            *count = (*count).min(MAX_BATTLES);
-        }
-        for count in self.kills.values_mut() {
-            *count = (*count).min(MAX_KILLS);
-        }
-        for count in self.deaths.values_mut().chain(self.items.values_mut()) {
-            *count = (*count).min(MAX_DEATHS_AND_ITEMS);
-        }
     }
 
     /// Apply one actor's ledger to its persistent character. An unused counter stays absent.
@@ -178,20 +151,8 @@ impl BattleStatistics {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        ensure!(
-            self.total <= MAX_BATTLES
-                && self.hard_victories <= MAX_BATTLES
-                && self.escaped <= MAX_ESCAPES
-                && self.combat_ticks <= MAX_COMBAT_TICKS
-                && self.grade <= MAX_GRADE
-                && self.hunting_streak <= self.hunting_limit()
-                && self.participation.values().all(|&n| n <= MAX_BATTLES)
-                && self.kills.values().all(|&n| n <= MAX_KILLS)
-                && self.deaths.values().all(|&n| n <= MAX_DEATHS_AND_ITEMS)
-                && self.items.values().all(|&n| n <= MAX_DEATHS_AND_ITEMS),
-            "invalid saved battle statistics"
-        );
-        Ok(())
+        (self.amounts_valid() && self.hunting_streak <= self.hunting_limit())
+            .require("invalid saved battle statistics")
     }
 
     /// Record an ordinary escape once, before updating the aggregate total.
@@ -246,20 +207,16 @@ impl BattleStatistics {
 impl super::Member {
     /// Eternal Apprentice tracks Lloyd's weapon whenever he enters battle or changes it.
     pub fn lloyd_uses_non_wooden_blade(&self, library: &Library) -> Result<bool> {
-        let role = library
-            .catalogue::<resonance_content::characters::Entry>()?
-            .get(&self.character)?
-            .native_role;
+        let role = library.entry(&self.character)?.native_role;
         if role != Some(symphonia_constants::PartyCharacterId::Lloyd) {
             return Ok(false);
         }
-        let wooden = library
-            .native_asset_if_bound("item", symphonia_constants::ItemId::WoodenBlade as u32)?;
+        let Some(weapon) = &self.equipment[EquipmentSlot::Weapon.index()] else {
+            return Ok(true);
+        };
         Ok(
-            match (&self.equipment[EquipmentSlot::Weapon.index()], wooden) {
-                (Some(weapon), Some(wooden)) => weapon.as_str() != wooden.key,
-                _ => true,
-            },
+            library.native_binding("item", symphonia_constants::ItemId::WoodenBlade as u32)?
+                != Some(weapon),
         )
     }
 
@@ -273,23 +230,20 @@ impl super::Member {
     }
 }
 
-impl Party {
+impl PartyData {
     /// Activate after the entire encounter is prepared.
     /// Keep mutations in the candidate party until the encounter is committed.
     pub fn begin_battle(&mut self, active: &[(CharacterKey, i8)], library: &Library) -> Result<()> {
-        ensure!(
-            (1..=4).contains(&active.len()),
-            "invalid active battle formation"
-        );
+        (1..=4)
+            .contains(&active.len())
+            .require("invalid active battle formation")?;
         let mut participants = Vec::with_capacity(active.len());
         let mut non_wooden_blade = false;
         for (key, balance) in active {
-            let index = self.member_index(key).map_err(anyhow::Error::msg)?;
-            ensure!(
-                (-100..=100).contains(balance)
-                    && !participants.iter().any(|(other, _)| *other == index),
-                "invalid active battle formation"
-            );
+            let index = self.member_index(key).runtime()?;
+            ((-100..=100).contains(balance)
+                && !participants.iter().any(|(other, _)| *other == index))
+            .require("invalid active battle formation")?;
             non_wooden_blade |= self.members[index].lloyd_uses_non_wooden_blade(library)?;
             participants.push((index, *balance));
         }
@@ -303,11 +257,7 @@ impl Party {
                 .entry(member.character.clone())
                 .or_default();
             *count = count.saturating_add(1).min(MAX_BATTLES);
-            if let Some(d) = &mut member.doll_progress {
-                d.balance = balance;
-            } else {
-                member.technique_balance = balance;
-            }
+            member.active_training_mut().technique_balance = balance;
         }
         self.cooking.full = false;
         Ok(())
@@ -317,6 +267,7 @@ impl Party {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::party::Party;
 
     #[test]
     fn battle_history_roundtrips_and_requires_current_fields() -> Result<()> {
@@ -402,20 +353,13 @@ mod tests {
     #[test]
     fn weapon_history_remembers_any_non_wooden_blade() -> Result<()> {
         use super::super::native_test_source as source;
-        let (_root, library) = source::library_with(|root| {
-            source::write(
-                root,
-                "bindings/items.jsonc",
-                &serde_json::json!({"135":source::item(1)}),
-            )
-        })?;
-        let data =
-            resonance_content::session::SessionData::load(source::files(&library)?.as_ref())?;
+        let (_root, library) = super::super::fixture::package(serde_json::json!({
+            "bindings/items.jsonc": {"135": source::item(1)}
+        }))?;
+        let data = super::super::fixture::session(&library)?;
         let mut party = Party::new(&data, Default::default())?;
         let lloyd = [(source::character(1), 0)];
-        let member = party
-            .member_index(&lloyd[0].0)
-            .map_err(anyhow::Error::msg)?;
+        let member = party.member_index(&lloyd[0].0).runtime()?;
         party.members[member].equipment[0] = Some(source::item(1));
         party.begin_battle(&lloyd, &library)?;
         assert!(!party.battles.lloyd_non_wooden_blade_used);

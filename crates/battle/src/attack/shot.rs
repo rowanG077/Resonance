@@ -1,43 +1,63 @@
-//! Relative projectile placement is resolved from the actor at release.
-use crate::{ActionId, ActorId, Battle, ProjectileDefinition};
-use anyhow::{Result, ensure};
-use std::sync::Arc;
+//! Resolve projectile placement once, at the launch tick.
+use crate::prelude::*;
+use crate::{ProjectileDefinition, action::Sequence};
+use std::num::NonZeroU16;
 
-#[derive(Debug, Clone)]
+/// Local adjustment and world constraints applied before the template's own offset.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct ProjectileShot {
-    pub definition: Arc<ProjectileDefinition>,
-    /// Actor-local offset of the emission origin, before the template's offset.
+    pub origin: super::AttackOrigin,
     pub offset: [f32; 3],
-    pub heading_offset: f32,
+    pub heading: ShotHeading,
+    pub height: Option<f32>,
     pub scatter: Option<ProjectileScatter>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
+pub enum ShotHeading {
+    #[default]
+    Facing,
+    Turn(f32),
+    Fixed(f32),
+}
+
+impl ShotHeading {
+    fn resolve(self, facing: f32) -> f32 {
+        match self {
+            Self::Facing => facing,
+            Self::Turn(angle) => facing + angle,
+            Self::Fixed(angle) => angle,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(
+    any(test, feature = "test-support"),
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct ProjectileScatter {
     /// Independent signed grid positions along world X and Z.
-    pub position_range: u16,
+    pub position_range: NonZeroU16,
     pub position_step: f32,
     /// Signed actor-local X velocity added to the projectile template.
-    pub lateral_range: u16,
+    pub lateral_range: NonZeroU16,
     pub lateral_step: f32,
 }
 
 impl ProjectileShot {
-    pub(super) fn validate(&self) -> Result<()> {
-        self.definition.validate_independent_launch()?;
-        ensure!(
-            self.offset.iter().all(|value| value.is_finite()) && self.heading_offset.is_finite(),
-            "invalid projectile placement"
-        );
+    pub(super) fn validate(&self, definition: &ProjectileDefinition) -> Result<()> {
+        definition.validate_independent_launch()?;
+        (crate::action::finite(self.offset)
+            && self.heading.resolve(0.).is_finite()
+            && self.height.is_none_or(f32::is_finite))
+        .require("invalid targeted projectile transform")?;
         if let Some(scatter) = self.scatter {
-            ensure!(
-                scatter.position_range > 0
-                    && scatter.lateral_range > 0
-                    && scatter.position_step.is_finite()
-                    && scatter.lateral_step.is_finite()
-                    && self.definition.motion.velocity_jitter == [0.; 3],
-                "invalid projectile scatter"
-            );
+            (scatter.position_step.is_finite()
+                && scatter.lateral_step.is_finite()
+                && definition.motion.velocity_jitter == [0.; 3])
+                .require("invalid projectile scatter")?;
         }
         Ok(())
     }
@@ -45,48 +65,35 @@ impl ProjectileShot {
     pub(super) fn emit(
         &self,
         battle: &mut Battle,
-        action: ActionId,
-        actor: ActorId,
-        target: ActorId,
+        sequence: &mut Sequence,
+        definition: &Arc<ProjectileDefinition>,
     ) -> Result<()> {
-        let owner = battle.actor(actor)?;
-        let heading = owner.heading + self.heading_offset;
-        let offset = crate::geometry::rotate(self.offset, owner.heading);
-        let mut position = std::array::from_fn(|axis| owner.position[axis] + offset[axis]);
-        let mut definition = Arc::clone(&self.definition);
+        let (mut position, _) =
+            super::resolve_origin(self.origin, battle, sequence.actor, sequence.target)?;
+        let facing = battle.actor(sequence.actor)?.heading;
+        if self.offset != [0.; 3] {
+            let offset = crate::geometry::rotate(self.offset, facing);
+            position = std::array::from_fn(|axis| position[axis] + offset[axis]);
+        }
+        if let Some(height) = self.height {
+            position[1] = height;
+        }
+        let mut launch = crate::projectile::Launch::from(self.heading.resolve(facing));
         if let Some(scatter) = self.scatter {
-            #[cfg(any(test, feature = "test-support"))]
-            let observed = battle
-                .random_inputs
-                .as_mut()
-                .map(|inputs| {
-                    inputs.scatter(
-                        crate::random_inputs::Key {
-                            clock: battle.ledger.elapsed_ticks,
-                            owner: actor,
-                            target,
-                            action: action.0,
-                            contact: crate::random_inputs::Contact::Projectile(
-                                battle.next_projectile,
-                            ),
-                        },
-                        scatter,
-                    )
-                })
-                .transpose()?;
-            #[cfg(any(test, feature = "test-support"))]
-            let [x, z, lateral] =
-                observed.unwrap_or_else(|| std::array::from_fn(|_| battle.random.next_u16()));
-            #[cfg(not(any(test, feature = "test-support")))]
-            let [x, z, lateral] = std::array::from_fn(|_| battle.random.next_u16());
-            let sample =
-                |value: u16, range: u16| (i32::from(value as i16) % i32::from(range)) as f32;
+            let [x, z, lateral] = sequence.projectile_samples(
+                battle,
+                #[cfg(any(test, feature = "test-support"))]
+                |inputs, key| inputs.scatter(key, scatter),
+            )?;
+            let sample = |value: u16, range: NonZeroU16| {
+                (i32::from(value as i16) % i32::from(range.get())) as f32
+            };
             position[0] += scatter.position_step * sample(x, scatter.position_range);
             position[2] += scatter.position_step * sample(z, scatter.position_range);
-            Arc::make_mut(&mut definition).velocity[0] +=
-                scatter.lateral_step * sample(lateral, scatter.lateral_range);
+            let mut velocity = definition.velocity;
+            velocity[0] += scatter.lateral_step * sample(lateral, scatter.lateral_range);
+            launch.velocity = Some(velocity);
         }
-        battle.emit_at(definition, action, actor, target, position, heading)?;
-        Ok(())
+        sequence.emit(battle, definition.clone(), position, launch)
     }
 }

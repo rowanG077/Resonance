@@ -1,4 +1,5 @@
 //! Transition readiness ends at the GPU fence for a ready frame, not CPU load.
+use crate::prelude::*;
 use bevy::{
     prelude::*,
     render::{
@@ -7,12 +8,9 @@ use bevy::{
         renderer::{RenderDevice, RenderQueue},
     },
 };
-use std::{
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Instant,
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, Ordering},
 };
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -82,13 +80,24 @@ struct Ticket {
     submitted: AtomicBool,
     completed: OnceLock<f64>,
 }
-#[derive(Resource, Clone, Default, ExtractResource)]
-#[extract_app(bevy::render::RenderApp)]
+#[derive(Resource)]
 struct Frame(Option<Arc<Ticket>>);
+
+impl ExtractResource<RenderApp> for Frame {
+    type Source = Trace;
+
+    fn extract_resource(trace: &Trace) -> Self {
+        Self(
+            trace
+                .pending
+                .as_ref()
+                .and_then(|pending| pending.frame.clone()),
+        )
+    }
+}
 
 pub(crate) fn install(app: &mut App) {
     app.init_resource::<Trace>()
-        .init_resource::<Frame>()
         .add_plugins(ExtractResourcePlugin::<Frame>::default())
         .add_systems(Last, observe);
     app.sub_app_mut(RenderApp)
@@ -115,15 +124,11 @@ pub(crate) fn begin(world: &mut World, from: Place, to: Place) {
         started: Instant::now(),
         frame: None,
     });
-    world.resource_mut::<Frame>().0 = None;
 }
 
 pub(crate) fn failed(world: &mut World) {
     if let Some(mut trace) = world.get_resource_mut::<Trace>() {
         trace.finish("failed");
-    }
-    if let Some(mut frame) = world.get_resource_mut::<Frame>() {
-        frame.0 = None;
     }
 }
 
@@ -162,24 +167,23 @@ impl Trace {
 }
 
 pub(crate) fn observe(world: &mut World) {
-    let mut trace = world.remove_resource::<Trace>().unwrap();
-    if let Some(pending) = &mut trace.pending {
+    if world.resource::<Trace>().pending.is_none() {
+        return;
+    }
+    world.resource_scope(|world, mut trace: Mut<Trace>| {
+        let pending = trace.pending.as_mut().unwrap();
         if let Some(frame) = &pending.frame {
             if frame.completed.get().is_some() {
                 trace.finish("ready");
-                world.resource_mut::<Frame>().0 = None;
             }
         } else if pending.to.ready(world) {
-            let frame = Arc::new(Ticket {
+            pending.frame = Some(Arc::new(Ticket {
                 started: pending.started,
                 submitted: AtomicBool::new(false),
                 completed: OnceLock::new(),
-            });
-            pending.frame = Some(frame.clone());
-            world.resource_mut::<Frame>().0 = Some(frame);
+            }));
         }
-    }
-    world.insert_resource(trace);
+    });
 }
 
 fn submitted(frame: Res<Frame>, device: Res<RenderDevice>, queue: Res<RenderQueue>) {
@@ -218,59 +222,33 @@ mod tests {
             |name| Place::Field(resonance_content::field::document::Key::new(name).unwrap());
         let mut world = World::new();
         world.init_resource::<Trace>();
-        world.init_resource::<Frame>();
-        begin(
-            &mut world,
-            field("fields/test/332"),
-            field("fields/test/340"),
-        );
-        let started = world.resource::<Trace>().pending.as_ref().unwrap().started;
-        assert!(
-            world
-                .resource::<Trace>()
-                .completed_since(0, field("fields/test/340"))
-                .is_none()
-        );
-        begin(
-            &mut world,
-            field("fields/test/332"),
-            field("fields/test/340"),
-        );
-        assert_eq!(
-            world.resource::<Trace>().pending.as_ref().unwrap().started,
-            started
-        );
-        let ticket = Arc::new(Ticket {
+        let from = field("fields/test/332");
+        let to = field("fields/test/340");
+        begin(&mut world, from.clone(), to.clone());
+        let trace = world.resource::<Trace>();
+        let started = trace.pending.as_ref().unwrap().started;
+        assert!(trace.completed_since(0, to.clone()).is_none());
+        begin(&mut world, from, to.clone());
+        let trace = world.resource_mut::<Trace>().into_inner();
+        let pending = trace.pending.as_mut().unwrap();
+        assert_eq!(pending.started, started);
+        pending.frame = Some(Arc::new(Ticket {
             started,
             submitted: AtomicBool::new(true),
-            completed: OnceLock::from(37.5),
-        });
-        world
-            .resource_mut::<Trace>()
-            .pending
-            .as_mut()
+            completed: OnceLock::new(),
+        }));
+        // Signal the very ticket that reaches the render world.
+        Frame::extract_resource(trace)
+            .0
             .unwrap()
-            .frame = Some(ticket);
+            .completed
+            .set(37.5)
+            .unwrap();
         observe(&mut world);
-        let record = world.resource::<Trace>().last.as_ref().unwrap();
-        assert!(
-            world
-                .resource::<Trace>()
-                .completed_since(0, field("fields/test/340"))
-                .is_some()
-        );
-        assert!(
-            world
-                .resource::<Trace>()
-                .completed_since(1, field("fields/test/340"))
-                .is_none()
-        );
-        assert!(
-            world
-                .resource::<Trace>()
-                .completed_since(0, Place::Battle)
-                .is_none()
-        );
+        let trace = world.resource::<Trace>();
+        let record = trace.completed_since(0, to.clone()).unwrap();
+        assert!(trace.completed_since(1, to.clone()).is_none());
+        assert!(trace.completed_since(0, Place::Battle).is_none());
         assert_eq!(
             (record.sequence, record.outcome, record.total_ms),
             (1, "ready", 37.5)
@@ -281,12 +259,12 @@ mod tests {
         );
         observe(&mut world);
         assert_eq!(world.resource::<Trace>().sequence, 1);
-        begin(&mut world, field("fields/test/340"), Place::Battle);
+        begin(&mut world, to, Place::Battle);
         failed(&mut world);
         let trace = world.resource::<Trace>();
         assert_eq!(trace.last.as_ref().unwrap().outcome, "failed");
         assert_eq!(trace.sequence, 2);
         assert!(trace.pending.is_none());
-        assert!(world.resource::<Frame>().0.is_none());
+        assert!(Frame::extract_resource(trace).0.is_none());
     }
 }

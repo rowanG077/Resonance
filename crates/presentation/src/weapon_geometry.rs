@@ -1,24 +1,23 @@
-//! Shared triangle ribbons for weapon trails and kendama strings.
-use bevy::{asset::RenderAssetUsages, mesh::PrimitiveTopology, prelude::*};
+//! Shared triangles for battle particles, weapon trails and kendama strings.
+use crate::materials::GeometryVertex;
+use bevy::prelude::*;
 
-#[derive(Default)]
-pub(crate) struct Vertices {
-    positions: Vec<[f32; 3]>,
-    normals: Vec<[f32; 3]>,
-    colors: Vec<[f32; 4]>,
-    uv: Vec<[f32; 2]>,
-}
+#[derive(Default, Deref, DerefMut)]
+pub(crate) struct Vertices(pub(crate) Vec<GeometryVertex>);
+
 impl Vertices {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.positions.is_empty()
+    pub(crate) fn vertex(&mut self, point: Vec3, normal: Vec3, [u, v]: [f32; 2], color: [f32; 4]) {
+        self.push(GeometryVertex {
+            position: point.extend(1.).to_array(),
+            normal: normal.extend(0.).to_array(),
+            uv: [u, v, u, v],
+            color,
+        });
     }
     pub(crate) fn quad(&mut self, positions: [Vec3; 4], uv: [[f32; 2]; 4], colors: [[f32; 4]; 4]) {
         // Two triangles form one ribbon segment.
         for i in [0, 1, 2, 2, 1, 3] {
-            self.positions.push(positions[i].to_array());
-            self.normals.push([0., 1., 0.]);
-            self.uv.push(uv[i]);
-            self.colors.push(colors[i]);
+            self.vertex(positions[i], Vec3::Y, uv[i], colors[i]);
         }
     }
     pub(crate) fn line(&mut self, a: Vec3, b: Vec3, eye: Vec3, camera: Quat, width: f32, fov: f32) {
@@ -39,32 +38,6 @@ impl Vertices {
             [[0.; 2]; 4],
             [[1., 1., 1., 128. / 255.]; 4],
         );
-    }
-    /// The same triangles in the streamed geometry layout.
-    pub(crate) fn packed(&self) -> impl Iterator<Item = crate::materials::GeometryVertex> + '_ {
-        self.positions
-            .iter()
-            .zip(&self.normals)
-            .zip(&self.uv)
-            .zip(&self.colors)
-            .map(
-                |(((position, normal), uv), color)| crate::materials::GeometryVertex {
-                    position: [position[0], position[1], position[2], 1.],
-                    normal: [normal[0], normal[1], normal[2], 0.],
-                    uv: [uv[0], uv[1], uv[0], uv[1]],
-                    color: *color,
-                },
-            )
-    }
-    pub(crate) fn mesh(self) -> Mesh {
-        Mesh::new(
-            PrimitiveTopology::TriangleList,
-            RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
-        )
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uv)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.colors)
     }
 }
 

@@ -1,182 +1,199 @@
 //! Soft sparks surround brighter motes whose paths wander as they fade.
-use super::{Orbit, normalized, particle};
+use super::{Orbit, ParticleRandom, Source, Visit, normalized};
 use crate::{
-    effect::{BillboardController, Blend, Fade, GLOW_SPRITE},
+    effect::{BillboardController, Blend, Fade, GLOW_SPRITE, ORB_SPRITE},
     world::random,
 };
 
-pub(crate) const RISE_PER_TICK: f32 = 0.98;
+const RISE_PER_TICK: f32 = 0.98;
 const PALETTE_SHADE_STRIDE: u16 = 7;
 const PALETTE_SHADES: u16 = 4;
 const CONTIGUOUS_SHADES_START: u16 = 65;
-pub(super) const MAX_PALETTE: i32 =
-    resonance_content::effect::FIELD_PALETTE_COLORS as i32 - PALETTE_SHADES as i32;
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Scatter {
-    pub palette: u16,
-    pub size: [f32; 2],
-    pub variation: [u32; 2],
-    pub lifetime: [u32; 2],
-    turn: f32,
-}
-impl Scatter {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Keep independent timing and mutable emission state explicit at the call site"
-    )]
-    pub(super) fn emit(
-        &mut self,
-        center: [f32; 3],
-        born: u32,
-        clock: u32,
-        speed: f32,
-        phase: u8,
-        blend: Option<Blend>,
+impl super::Emitter {
+    // A diffuse cloud uses fixed sizes, custom fades and owner cleanup. At
+    // release the native cloud reuses its alpha slots for duration.
+    fn layer(
+        &self,
+        src: Source,
+        slot: usize,
+        color: u16,
         rng: &mut u32,
-        out: &mut super::Births,
-    ) {
-        const PLANAR_SPEED: f32 = 0.8;
-        random(rng);
+    ) -> crate::effect::BillboardEffect {
+        let released = self.phase == 2;
+        let image = [GLOW_SPRITE, ORB_SPRITE][slot];
+        let alpha = if slot == 0 { 50 } else { 150 };
+        if self.recipe == super::EmitterRecipe::Scatter {
+            let size = self.vary(1 + 2 * slot, rng);
+            let alpha = if slot == 0 && !released { 125 } else { alpha };
+            let life = self.args[5 + slot] as u32 + 1;
+            return src.light(image, color, life, size, alpha);
+        }
+        let life = self.args[if released { 5 + slot } else { 3 + slot }] as u32 + 1;
+        let size = self.args[1 + slot + usize::from(released)] as f32;
+        let alpha = if released {
+            alpha
+        } else {
+            self.args[5 + slot].min(255) as u8
+        };
+        let mut p = src.light(image, color, life, size, alpha);
+        p.owner = (self.phase == 0).then_some(src.owner);
+        p.field_fog = false;
+        p
+    }
+
+    pub(super) fn scatter(&mut self, visit: Visit<'_, '_>, actor: &crate::Actor) {
+        let phase = self.phase;
+        let palette = self.args[0] as u16;
         if phase > 2 {
             return;
         }
+        let Visit { src, rng, out } = visit;
+        let blend = actor.particle_blend();
+        let cloud = self.recipe == super::EmitterRecipe::Cloud;
         let planar = phase == 1;
         let release = phase == 2;
-        let periodic = clock.is_multiple_of(3);
-        let speed = if planar { PLANAR_SPEED } else { speed };
-        let glows = match (release, periodic) {
-            (true, true) => 5,
-            (true, false) => 0,
-            (false, _) => 1,
+        let periodic = src.clock.is_multiple_of(3);
+        let speed = if planar { 0.8 } else { src.speed / 10. };
+        let glows = if release {
+            if periodic { 5 } else { 0 }
+        } else {
+            1
         };
+        let sample = |rng: &mut u32| 90. - rng.sample(180);
         for spoke in 0..glows {
-            let size = self.size[0] + (random(rng) % self.variation[0]) as f32;
-            let mut spark = particle(center, born, self.palette, self.lifetime[0]);
-            spark.recipe = GLOW_SPRITE;
-            spark.size = [size; 2];
+            let mut spark = self.layer(src, 0, palette, rng);
             spark.blend = Some(blend.unwrap_or(Blend::Additive));
             if release {
                 let mut orbit = Orbit::new(
-                    center,
+                    src.center,
                     [0., 1., 0.],
                     1.,
                     1.,
-                    1. - self.turn - spoke as f32 * 72.,
+                    1. - self.angle - spoke as f32 * 72.,
                     0.1,
                 );
                 orbit.radial = [1., 0., 0.];
-                spark.position = orbit.position(0);
                 spark.controller = Some(BillboardController::Orbit(orbit));
                 spark.size_delta = 0.25;
-                spark.rgba[3] = 50;
             } else {
-                let x = 90. - (random(rng) % 180) as f32;
-                let z = 90. - (random(rng) % 180) as f32;
-                let y = if planar {
-                    0.
-                } else {
-                    90. - (random(rng) % 180) as f32
-                };
-                random(rng);
-                spark.size_delta = if random(rng).is_multiple_of(2) {
-                    -0.25
-                } else {
-                    0.25
-                };
-                spark.velocity = normalized([x, y, z]).map(|v| v * speed);
-                if planar {
-                    spark.controller = Some(BillboardController::Scatter {
-                        direction: [x, y, z],
-                        speed,
-                        planar,
-                        wandering: false,
-                    });
+                // Clouds always draw three axes. Planar sparks draw only X and Z.
+                let mut direction = [
+                    sample(rng),
+                    sample(rng),
+                    if cloud || !planar { sample(rng) } else { 0. },
+                ];
+                if !cloud || !planar {
+                    direction.swap(1, 2);
                 }
-                spark.rgba[3] = 125;
-                spark.fade = Fade::Linear(-0.625);
+                random(rng);
+                spark.size_delta = rng.signed(0.25);
+                if cloud || planar {
+                    spark.controller = Some(Drift::Fixed.controller(direction, speed, planar));
+                }
+                if cloud {
+                    let fade = self.args[7] as f32 / 16.;
+                    if fade != 0. {
+                        spark.fade = Fade::Linear(fade);
+                    }
+                } else {
+                    spark.velocity = normalized(direction).map(|v| v * speed);
+                    spark.fade = Fade::Linear(-0.625);
+                }
             }
-            spark.rotation[2] = (random(rng) % 360) as f32;
+            spark.rotation[2] = rng.sample(360);
             out.push(spark);
         }
         if !periodic {
             return;
         }
         if release {
-            self.turn += 4.;
+            self.angle += 4.;
         }
         let color = if blend.is_some() {
-            if phase == 0 {
-                super::palette(108, rng)
+            if cloud || phase == 0 {
+                rng.palette(108)
             } else {
                 36
             }
         } else {
-            let stride = if self.palette < CONTIGUOUS_SHADES_START {
+            let stride = if !cloud && palette < CONTIGUOUS_SHADES_START {
                 PALETTE_SHADE_STRIDE
             } else {
                 1
             };
-            self.palette + stride * (random(rng) % u32::from(PALETTE_SHADES)) as u16
+            palette + stride * (random(rng) % u32::from(PALETTE_SHADES)) as u16
         };
-        let size = self.size[1] + (random(rng) % self.variation[1]) as f32;
+        let mut mote = self.layer(src, 1, color, rng);
+        mote.blend = blend.map(|_| Blend::Subtractive);
         let direction = std::array::from_fn(|axis| {
-            if phase != 0 && axis == 1 {
+            if !cloud && phase != 0 && axis == 1 {
                 0.
             } else {
-                90. - (random(rng) % 180) as f32
+                sample(rng)
             }
         });
         let speed_sample = random(rng);
-        let mut mote = particle(center, born, color, self.lifetime[1]);
-        mote.size = [size; 2];
-        mote.rgba[3] = 150;
-        mote.blend = blend.map(|_| Blend::Subtractive);
-        mote.controller = Some(BillboardController::Scatter {
-            direction,
-            speed: if planar {
-                PLANAR_SPEED + f32::from(speed_sample % 12 >= 10)
-            } else {
-                if release {
-                    random(rng);
-                }
-                speed
-            },
-            planar,
-            wandering: true,
-        });
+        if release {
+            random(rng);
+        }
+        let motion = match (cloud, phase) {
+            (true, 0) => Drift::Spatial,
+            (true, 1) => Drift::Fixed,
+            _ => Drift::Wander,
+        };
+        let speed = if planar {
+            speed + f32::from(speed_sample % 12 >= 10)
+        } else {
+            speed
+        };
+        mote.controller = Some(motion.controller(direction, speed, planar));
         out.push(mote);
     }
 }
 
-pub(crate) fn wander(direction: &mut [f32; 3], rng: &mut u32) {
-    let axis = if random(rng).is_multiple_of(2) { 2 } else { 0 };
-    if direction[2 - axis] == 0. {
-        return;
-    }
-    direction[axis] += if random(rng).is_multiple_of(2) {
-        -2.
-    } else {
-        2.
-    };
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Drift {
+    Fixed,
+    Wander,
+    Horizontal,
+    Spatial,
 }
 
-pub(crate) fn drift(direction: &mut [f32; 3], rng: &mut u32) {
-    for value in &mut direction[..2] {
-        *value += if random(rng).is_multiple_of(2) {
-            -2.5
-        } else {
-            2.5
-        };
+impl Drift {
+    pub(super) fn controller(
+        self,
+        direction: [f32; 3],
+        speed: f32,
+        planar: bool,
+    ) -> BillboardController {
+        BillboardController::Drift {
+            direction,
+            speed,
+            rise: if planar { RISE_PER_TICK } else { 0. },
+            motion: self,
+        }
     }
-}
 
-pub(crate) fn diffuse(direction: &mut [f32; 3], rng: &mut u32) {
-    for value in direction {
-        *value += if random(rng).is_multiple_of(2) {
-            -2.
-        } else {
-            2.
-        };
+    pub(crate) fn turn(self, direction: &mut [f32; 3], rng: &mut u32) {
+        match self {
+            Self::Fixed => {}
+            Self::Wander => {
+                let axis = if random(rng).is_multiple_of(2) { 2 } else { 0 };
+                if direction[2 - axis] != 0. {
+                    direction[axis] += rng.signed(2.);
+                }
+            }
+            Self::Horizontal | Self::Spatial => {
+                let (axes, angle) = if matches!(self, Self::Horizontal) {
+                    (2, 2.5)
+                } else {
+                    (3, 2.)
+                };
+                for v in &mut direction[..axes] {
+                    *v += rng.signed(angle);
+                }
+            }
+        }
     }
 }

@@ -1,17 +1,466 @@
-//! Typed instrument operations compiled by the importer.
-use super::{Envelope, HostRequest, PanRamp, Parameters, Sweep, Voice, Wait};
+//! Cookers and players share the editable instrument commands. Each command
+//! declares its operands, dependencies, preparation checks and voice action.
+use super::{HostRequest, Sweep, Voice, Wait, pan_ramp};
 use crate::{
     data::{
-        Command, Comparison, Controller, Envelope as Definition, Interpolation, Operand, PanAxis,
-        SweepSlot, Variable,
+        Command, Comparison, Controller, Envelope, Interpolation, MessageTarget, Operand, PanAxis,
+        Variable,
     },
+    envelope::Generator,
     modulation, resample,
 };
 use anyhow::{Context, Result, ensure};
 
-// Each instrument control tick represents one millisecond and renders 32 frames.
-fn wait_frames(milliseconds: u16) -> u64 {
-    u64::from(milliseconds) * crate::CONTROL_FRAMES as u64
+// The bank reader follows each `link` to collect programs. Admission verifies
+// these same links and executes each `check` once. The mixer uses only the
+// voice action after =>. It borrows curves without allocating or cloning.
+macro_rules! instructions {
+    ($voice:ident, $controls:ident, $read:ident, $defined:ident;
+     $resources:ident, $local:ident, $spatial:ident;
+     $(
+        $(#[$meta:meta])* $variant:ident $({
+            $($(#[$attr:meta])* $field:ident: $ty:ty
+                $(as $mode:ident)? $(= $default:ident)?),+ $(,)?
+        })?
+        $(link $link:ident ($program:ident, $pc:ident))?
+        $(check($($checked:ident),+) $check:block)?
+        => $apply:expr,
+    )*) => {
+        // Expand in data so the public asset type retains its schema identity.
+        macro_rules! command_schema {
+            () => {
+                #[cfg_attr(test, derive(PartialEq))]
+                #[asset(omit_none)]
+                #[serde(tag = "operation", rename_all = "snake_case")]
+                pub enum Command {
+                    $($(#[$meta])* $variant $({
+                        $($(#[$attr])* $(#[serde($default, skip_serializing_if = "is_default")])?
+                            $field: $ty),+
+                    })?),*
+                }
+
+                // Constructors mirror the variants. Some operations are editable only.
+                #[cfg(any(test, feature = "cook", feature = "test-support"))]
+                #[allow(non_snake_case, dead_code)]
+                pub(crate) mod op {
+                    use super::*;
+                    $($(pub const fn $variant($($field: $ty),+) -> Command {
+                        Command::$variant { $($field),+ }
+                    })?)*
+                }
+
+                impl Command {
+                    pub(crate) fn program_target(&self) -> Option<(u16, usize, Link)> {
+                        match *self {
+                            $($(Self::$variant { $program, $pc, .. } =>
+                                Some(($program, usize::from($pc), Link::$link)),)?)*
+                            _ => None,
+                        }
+                    }
+
+                    fn validate(
+                        &self, $resources: &Resources, length: usize, $spatial: &mut bool,
+                    ) -> Result<()> {
+                        if let Some((id, pc, link)) = self.program_target() {
+                            $resources.check_target(id, pc, link)?;
+                        }
+                        let $local = |pc: usize| {
+                            ensure!(pc < length, "instrument loop target is out of bounds");
+                            Ok(())
+                        };
+                        match *self {
+                            $($(Self::$variant { $($checked),+, .. } => $check,)?)*
+                            _ => {}
+                        }
+                        Ok(())
+                    }
+                }
+            };
+        }
+        pub(crate) use command_schema;
+
+        impl Voice<'_> {
+            fn apply(&mut $voice, command: &Command, $controls: &mut super::Controls)
+                -> Result<Option<HostRequest>>
+            {
+                let $read = |register| $voice.variable(register, $controls);
+                let $defined = |id| $voice.resources.programs.contains_key(&id);
+                match command {
+                    $(Command::$variant $({ $($field),+ })? => {
+                        $($(let $field = instructions!(@operand $field $($mode)?);)+)?
+                        $apply
+                    })*
+                }
+                Ok(None)
+            }
+        }
+    };
+    (@operand $field:ident borrowed) => { $field.as_deref() };
+    (@operand $field:ident) => { *$field };
+}
+
+instructions! {
+    self, controls, read, defined; resources, local, spatial;
+
+    VoiceHandle { destination: Variable, child: bool = default }
+    check(destination) { destination.validate_write()? } => {
+        let handle = if child { self.last_child } else { self.handle };
+        self.set_variable(destination, handle as i32, controls);
+    },
+    SendMessage { target: MessageTarget, value: Variable }
+    check(target, value) {
+        value.validate()?;
+        match target {
+            MessageTarget::Handle(variable) => variable.validate()?,
+            MessageTarget::Macro(id) => {
+                ensure!(id != u16::MAX, "host message callbacks are not implemented")
+            }
+        }
+    } => {
+        let target = match target {
+            MessageTarget::Handle(var) => {
+                super::MessageTarget::Handle(read(var) as u32)
+            }
+            MessageTarget::Macro(id) => super::MessageTarget::Macro(id),
+        };
+        return Ok(Some(HostRequest::Message((target, read(value)))));
+    },
+    ReceiveMessage { destination: Variable }
+    check(destination) { destination.validate_write()? } => {
+        let value = self.program.messages.pop_front().unwrap_or(0);
+        self.set_variable(destination, value, controls);
+    },
+    MessageTrap { program: u16, instruction: usize }
+    link Conditional(program, instruction) => {
+        if defined(program) {
+            self.program.message_trap = Some((program, instruction));
+        }
+    },
+    ClearMessageTrap => self.program.message_trap = None,
+    Noop => {},
+    End => self.finish_program(),
+    SetVariable { destination: Variable, value: i16 }
+    check(destination) { destination.validate_write()? } =>
+        self.set_variable(destination, i32::from(value), controls),
+    Calculate {
+        destination: Variable,
+        #[serde(rename = "arithmetic")]
+        operation: Arithmetic,
+        left: Variable,
+        right: Operand,
+    }
+    check(destination, left, right) {
+        destination.validate_write()?;
+        left.validate()?;
+        right.validate()?;
+    } => {
+        let left = read(left) as i16;
+        let right = self.operand(right, controls);
+        let value = operation.evaluate(left, right);
+        self.set_variable(destination, i32::from(value), controls);
+    },
+    Branch {
+        comparison: Comparison,
+        left: Variable,
+        right: Variable,
+        invert: bool = default,
+        instruction: usize,
+    }
+    check(left, right, instruction) {
+        left.validate()?;
+        right.validate()?;
+        local(instruction)?;
+    } => {
+        let (left, right) = (read(left), read(right));
+        let passes = match comparison {
+            Comparison::Equal => left == right,
+            Comparison::Less => left < right,
+        };
+        if passes != invert {
+            self.program.address.1 = instruction;
+        }
+    },
+    Jump { program: u16, instruction: usize }
+    link Jump(program, instruction) => self.program.address = (program, instruction),
+    SpawnMacro {
+        program: u16,
+        instruction: u16,
+        key_offset: i8 = default,
+        priority: u8,
+        max_voices: u8,
+    }
+    link Child(program, instruction) => {
+        self.last_child = u32::MAX;
+        if defined(program) {
+            return Ok(Some(HostRequest::Spawn {
+                note: crate::data::Note {
+                    macro_id: program,
+                    key: crate::control::transpose(self.note.key, key_offset),
+                    velocity: (self.volume >> 16).min(127) as u8,
+                    pan: (self.pan.value() >> 16).clamp(0, 127) as u8,
+                    priority,
+                    max_voices,
+                },
+                instruction,
+            }));
+        }
+    },
+    RandomBranch { minimum: u8, program: u16, instruction: usize }
+    link Conditional(program, instruction) => {
+        if self.random.next() as u8 >= minimum && defined(program) {
+            self.program.address = (program, instruction);
+        }
+    },
+    Loop {
+        instruction: usize,
+        count: u16,
+        key_off: bool = default,
+        sample_end: bool = default,
+    }
+    check(instruction) { local(instruction)? } =>
+        self.repeat(instruction, count, key_off, sample_end, false),
+    RandomLoop {
+        instruction: usize,
+        /// Exclusive upper bound, sampled only when entering the loop.
+        count: u16,
+        key_off: bool = default,
+        sample_end: bool = default,
+    }
+    check(instruction, count) {
+        local(instruction)?;
+        ensure!(count != 0, "random loop requires a nonzero bound");
+    } => self.repeat(instruction, count, key_off, sample_end, true),
+    Envelope { envelope: Envelope }
+    check(envelope) {
+        match envelope {
+            Envelope::Ordinary(p) => ensure!(p.sustain <= 32767, "invalid ordinary sustain"),
+            Envelope::Dls(p) => {
+                ensure!(p.sustain <= 193, "invalid DLS logarithmic sustain");
+                p.timing.validate()?;
+            }
+        }
+    } => {
+        self.envelope = match envelope {
+            Envelope::Ordinary(p) => Generator::new(p),
+            Envelope::Dls(p) => Generator::logarithmic(
+                p.resolve(self.note.velocity, self.note.key)?,
+                &self.tables.dls,
+            )?,
+        };
+    },
+    PitchEnvelope { envelope: dls::Timing, sustain: u16, depth_8: i16 }
+    check(envelope, sustain) {
+        ensure!(sustain <= 193, "invalid pitch envelope sustain");
+        envelope.validate()?;
+    } => {
+        let parameters = envelope.resolve(sustain, self.note.velocity, self.note.key)?;
+        self.automation.pitch_envelope = Some((
+            crate::dls::Envelope::new(parameters, &self.tables.dls)?,
+            depth_8,
+        ));
+    },
+    StartSample { sample: u16 }
+    check(sample) { resources.sample(sample)?; } => {
+        let cursor = resample::SampleCursor::new(self.resources.sample(sample)?)?;
+        let (mode, set) = self.interpolation;
+        let mode = match mode {
+            Interpolation::Polyphase => {
+                resample::Mode::Polyphase(&self.tables.coefficients.0[usize::from(set)])
+            }
+            Interpolation::Linear => resample::Mode::Linear,
+            Interpolation::Direct => resample::Mode::Direct,
+        };
+        // The control quantum sets the final pitch (including sweeps)
+        // before consuming the first sample.
+        self.source = Some(super::Source {
+            cursor,
+            filter: resample::Resampler::new(mode, 0),
+            delay: self.automation.interaural_delay.then(Default::default),
+        });
+        self.envelope.restart();
+    },
+    StopSample => self.source = None,
+    Release => self.release_envelopes(),
+    PitchOffset {
+        from_original: bool = default,
+        semitones: i8,
+        cents: i8 = default,
+        wait_ms: u16 = default,
+        from_start: bool = default,
+    } => {
+        let base = if from_original { self.note.key } else { self.key };
+        self.key = crate::control::transpose(base, semitones);
+        self.cents = cents;
+        self.pitch_wait(wait_ms, from_start)?;
+    },
+    SetNote {
+        key: u8,
+        cents: i8 = default,
+        wait_ms: u16 = default,
+        from_start: bool = default,
+    }
+    check(key) { ensure!(key < 128, "invalid instrument key") } => {
+        self.key = key;
+        self.cents = cents;
+        self.pitch_wait(wait_ms, from_start)?;
+    },
+    RandomNote {
+        low: u8,
+        high: u8,
+        cents: i8 = default,
+        random_cents: bool = default,
+        relative: bool = default,
+    } => {
+        let (low, high) = if relative {
+            (
+                self.key.saturating_sub(low),
+                self.key.saturating_add(high).min(127),
+            )
+        } else {
+            (low.min(high), high.max(low))
+        };
+        let random = &self.random;
+        self.cents = if random_cents {
+            (random.below(201) as i16 - 100) as i8
+        } else {
+            cents
+        };
+        let span = u16::from(high) - u16::from(low) + 1;
+        self.key = ((u16::from(low) + random.below(span)) & 127) as u8;
+    },
+    PanRamp { axis: PanAxis, initial: u8, delta: i8, milliseconds: u16 } => {
+        // Surround automation has no stereo output.
+        if axis == PanAxis::Pan {
+            self.pan = pan_ramp(initial, delta, milliseconds);
+        }
+    },
+    ScaleVolume { from_velocity: bool = default, factor: u16 } => {
+        let start = self.volume_source(from_velocity);
+        self.volume = scale_volume(start, factor);
+    },
+    SetVolume {
+        factor: u8,
+        offset: u8 = default,
+        curve: Option<Box<VolumeCurve>> as borrowed,
+        from_velocity: bool = default,
+    } => {
+        let scaled = self.volume_source(from_velocity) * u32::from(factor) / 127;
+        self.volume = curve_level(scaled, offset, curve);
+    },
+    FadeVolume {
+        factor: u8,
+        offset: u8 = default,
+        curve: Option<Box<VolumeCurve>> as borrowed,
+        milliseconds: u16,
+        from_silence: bool = default,
+    } => {
+        let scaled = (self.volume * u32::from(factor)) >> 7;
+        let target = curve_level(scaled, offset, curve) as i32;
+        if from_silence {
+            self.volume = 0;
+        }
+        self.volume_ramp = Some(super::VolumeRamp::new(self.volume, target, milliseconds));
+    },
+    Auxiliary { bus: u8, value: u8 }
+    check(bus, value) {
+        ensure!(bus < 2 && value < 128, "invalid instrument auxiliary control")
+    } =>
+        self.automation.auxiliary_override[usize::from(bus)] = Some(value),
+    VolumeControl { value: u16 }
+    check(value) {
+        ensure!(value < 16384, "invalid volume selector")
+    } => self.automation.volume_control = Some(value),
+    /// Replace a controller route with a scaled signed variable or constant.
+    SelectControl { target: ControlTarget, source: Operand, scale: i32 }
+    check(source) { source.validate()? } =>
+        self.automation.selectors[target as usize] = Some((source, scale)),
+    SetAge { value: u16 } => self.set_age(i32::from(value), self.priority_age.duration),
+    AddAge { value: i16 } => self.set_age(
+        self.priority_age.value() + i32::from(value),
+        self.priority_age.duration,
+    ),
+    AgePeriod { milliseconds: u32 } => self.set_age(
+        self.priority_age.value(),
+        crate::volume::frames_from_millis(u64::from(milliseconds))?,
+    ),
+    PitchSweep {
+        slot: SweepSlot = default,
+        step_hz: i16,
+        period: u8,
+        wait_ms: u16,
+    } => {
+        self.automation.pitch_sweeps[slot as usize] = Sweep::new(step_hz, period);
+        self.pitch_wait(wait_ms, false)?;
+    },
+    KeyOffTrap { program: u16, instruction: usize }
+    link Jump(program, instruction) => {
+        self.program.key_off_trap = Some((program, instruction));
+    },
+    ClearKeyOffTrap => self.program.key_off_trap = None,
+    Wait {
+        milliseconds: Option<u16>,
+        from_start: bool = default,
+        key_off: bool = default,
+        sample_end: bool = default,
+    } => self.schedule(milliseconds, Clock::Milliseconds(from_start), key_off, sample_end)?,
+    BeatWait {
+        ticks: Option<u16>,
+        key_off: bool = default,
+        sample_end: bool = default,
+    } => self.schedule(ticks, Clock::Beat, key_off, sample_end)?,
+    /// Uniform duration below the bound, drawn from the shared synthesizer.
+    RandomWait { upper_ms: u16, key_off: bool = default, sample_end: bool = default }
+        => self.schedule(Some(upper_ms), Clock::Random, key_off, sample_end)?,
+    Priority { value: u8 } => self.note.priority = value,
+    /// End or release older voices in the same group.
+    ExclusiveGroup { group: u8, kill: bool = default } => {
+        self.exclusive_group = group;
+        if group != 0 {
+            return Ok(Some(HostRequest::Group { group, kill }));
+        }
+    },
+    VolumeCurve { alternate: bool = default, interaural_delay: bool = default }
+    check(interaural_delay) { *spatial |= interaural_delay; } => {
+        self.automation.alternate_volume = alternate;
+        self.automation.interaural_delay = interaural_delay;
+    },
+    Interpolation { mode: Interpolation, coefficients: u8 }
+    check(coefficients) {
+        ensure!(coefficients < 4, "invalid interpolation coefficients")
+    } => {
+        // Loops can repeat the current selection without resetting source state.
+        let selected = (mode, coefficients);
+        ensure!(
+            self.source.is_none() || self.interpolation == selected,
+            "changing an active source mode is not implemented"
+        );
+        self.interpolation = selected;
+    },
+    ModulationDepth { semitones: i8, cents: i8 = default } =>
+        self.automation.vibrato.modulation_depth_8 = crate::data::pitch_depth(semitones, cents),
+    Vibrato {
+        period_ms: u16,
+        /// Unsigned 8.8 semitones after authored sign normalization.
+        depth_8: u16,
+        /// Start half a cycle ahead.
+        reverse: bool = default,
+        scale_by_modulation: bool = default,
+    } => {
+        self.automation.vibrato.depth_8 = i32::from(depth_8);
+        self.automation.vibrato.scale_by_modulation = scale_by_modulation;
+        self.automation.vibrato.oscillator.set(period_ms, reverse);
+    },
+    Lfo { period_ms: u16 } => self.automation.lfo.set(period_ms, false),
+    TremoloInput { input: TremoloInput } => self.automation.tremolo_input = input,
+    Tremolo { scale: u16, modulation_scale: u16 } => {
+        self.automation.tremolo = modulation::Tremolo::new(scale, modulation_scale)
+    },
+}
+
+enum Clock {
+    Milliseconds(bool),
+    Beat,
+    Random,
 }
 
 impl Voice<'_> {
@@ -19,593 +468,168 @@ impl Voice<'_> {
         &mut self,
         controls: &mut super::Controls,
         fuel: &mut usize,
-    ) -> Result<()> {
-        while !self.done && self.ready() {
-            if self.wait.until != 0 {
-                self.wait_reference = self.wait.until.min(self.now());
+    ) -> Result<Option<HostRequest>> {
+        while self.commands_ready() {
+            if self.program.wait.until != 0 {
+                self.wait_reference = self.program.wait.until.min(self.frame);
             }
+            let (id, pc) = self.program.address;
             ensure!(
                 *fuel > 0,
-                "music program {} instruction budget exhausted at {}",
-                self.macro_id,
-                self.pc
+                "music program {id} instruction budget exhausted at {pc}"
             );
             *fuel -= 1;
-            let command = *self
+            let command = self
                 .resources
-                .program(self.macro_id)?
-                .get(self.pc)
-                .with_context(|| {
-                    format!("music program {} instruction {}", self.macro_id, self.pc)
-                })?;
-            self.pc += 1;
-            self.wait = Wait::default();
-            match command {
-                Command::Noop => {}
-                Command::End => self.finish_program(),
-                Command::SetVariable { destination, value } => {
-                    self.set_variable(destination, i32::from(value), controls)?
-                }
-                Command::VoiceHandle { destination, child } => {
-                    self.set_variable(
-                        destination,
-                        if child { self.last_child } else { self.handle } as i32,
-                        controls,
-                    )?;
-                }
-                Command::SendMessage { target, value } => {
-                    let target = match target {
-                        crate::data::MessageTarget::Handle(variable) => {
-                            super::MessageTarget::Handle(self.variable(variable, controls)? as u32)
-                        }
-                        crate::data::MessageTarget::Macro(program) => {
-                            super::MessageTarget::Macro(program)
-                        }
-                    };
-                    self.host_request = Some(HostRequest::Message {
-                        target,
-                        value: self.variable(value, controls)?,
-                    });
-                    break;
-                }
-                Command::ReceiveMessage { destination } => {
-                    let value = self.messages.pop_front().unwrap_or(0);
-                    self.set_variable(destination, value, controls)?;
-                }
-                Command::MessageTrap {
-                    program,
-                    instruction,
-                } => {
-                    if self.resources.programs.contains_key(&program) {
-                        self.message_trap = Some((program, instruction));
-                    }
-                }
-                Command::ClearMessageTrap => self.message_trap = None,
-                Command::Calculate {
-                    destination,
-                    operation,
-                    left,
-                    right,
-                } => {
-                    let left = self.variable(left, controls)? as i16;
-                    let right = match right {
-                        Operand::Variable(variable) => self.variable(variable, controls)? as i16,
-                        Operand::Constant(value) => value,
-                    };
-                    self.set_variable(
-                        destination,
-                        i32::from(operation.evaluate(left, right)),
-                        controls,
-                    )?;
-                }
-                Command::Branch {
-                    comparison,
-                    left,
-                    right,
-                    invert,
-                    instruction,
-                } => {
-                    let (left, right) = (
-                        self.variable(left, controls)?,
-                        self.variable(right, controls)?,
-                    );
-                    let passes = match comparison {
-                        Comparison::Equal => left == right,
-                        Comparison::Less => left < right,
-                    };
-                    if passes != invert {
-                        self.pc = instruction;
-                    }
-                }
-                Command::SpawnMacro {
-                    program,
-                    instruction,
-                    key_offset,
-                    priority,
-                    max_voices,
-                } => {
-                    self.last_child = u32::MAX;
-                    if self.resources.programs.contains_key(&program) {
-                        self.host_request = Some(HostRequest::Spawn {
-                            note: crate::data::Note {
-                                macro_id: program,
-                                key: (i16::from(self.original_key) + i16::from(key_offset))
-                                    .clamp(0, 127) as u8,
-                                velocity: (self.volume >> 16).min(127) as u8,
-                                pan: (self.pan[0].value() >> 16).clamp(0, 127) as u8,
-                                priority,
-                                max_voices,
-                            },
-                            instruction,
-                        });
-                        break;
-                    }
-                }
-                Command::Jump {
-                    program,
-                    instruction,
-                } => {
-                    self.macro_id = program;
-                    self.pc = instruction;
-                }
-                Command::RandomBranch {
-                    minimum,
-                    program,
-                    instruction,
-                } => {
-                    if self.random.next() as u8 >= minimum
-                        && self.resources.programs.contains_key(&program)
-                    {
-                        self.macro_id = program;
-                        self.pc = instruction;
-                    }
-                }
-                Command::Loop {
-                    instruction,
-                    count,
-                    key_off,
-                    sample_end,
-                }
-                | Command::RandomLoop {
-                    instruction,
-                    count,
-                    key_off,
-                    sample_end,
-                } => {
-                    match self.loop_remaining {
-                        0 => {
-                            self.loop_remaining = if matches!(command, Command::RandomLoop { .. }) {
-                                ensure!(count != 0, "random loop requires a nonzero bound");
-                                self.random.below(count)
-                            } else {
-                                count
-                            }
-                        }
-                        u16::MAX => {}
-                        _ => self.loop_remaining -= 1,
-                    }
-                    if self.loop_remaining != 0 {
-                        if key_off && self.key_off || sample_end && self.sample_ended() {
-                            self.loop_remaining = 0;
-                        } else {
-                            self.pc = instruction;
-                        }
-                    }
-                }
-                Command::Envelope { envelope } => {
-                    self.parameters = match envelope {
-                        Definition::Ordinary(p) => Parameters::Ordinary(p),
-                        Definition::Dls(p) => {
-                            Parameters::Dls(p.resolve(self.velocity, self.original_key)?)
-                        }
-                    };
-                    self.envelope = Envelope::new(self.parameters, self.tables)?;
-                }
-                Command::PitchEnvelope {
-                    envelope,
-                    sustain,
-                    depth_8,
-                } => {
-                    let parameters = envelope.resolve(sustain, self.velocity, self.original_key)?;
-                    self.pitch_envelope = Some((
-                        crate::dls::Envelope::new(parameters, &self.tables.dls)?,
-                        depth_8,
-                    ));
-                }
-                Command::StartSample { sample } => {
-                    ensure!(
-                        !self.interaural_delay || self.tables.mix.spatial.is_some(),
-                        "instrument requires uncooked spatial audio tables"
-                    );
-                    self.delay = self.interaural_delay.then(Default::default);
-                    let cursor = resample::SampleCursor::new(self.resources.sample(sample)?)?;
-                    let ratio = crate::pitch::playback_ratio(
-                        (i32::from(self.key) << 16) + (i32::from(self.cents) << 16) / 100,
-                        cursor.sample(),
-                        0,
-                    )?;
-                    let mode = match self.source_mode {
-                        Interpolation::Polyphase => resample::Mode::Polyphase(
-                            &self.tables.coefficients.0[self.coefficient_set],
-                        ),
-                        Interpolation::Linear => resample::Mode::Linear,
-                        Interpolation::Direct => resample::Mode::Direct,
-                    };
-                    self.source = Some((cursor, resample::Resampler::new(mode, ratio)));
-                    self.sample_finished = false;
-                    self.envelope = Envelope::new(self.parameters, self.tables)?;
-                }
-                Command::StopSample => {
-                    self.break_source();
-                }
-                Command::Release => self.release_envelopes(),
-                Command::PitchOffset {
-                    from_original,
-                    semitones,
-                    cents,
-                    wait_ms,
-                    from_start,
-                } => {
-                    let base = if from_original {
-                        self.original_key
-                    } else {
-                        self.key
-                    };
-                    self.key = (i16::from(base) + i16::from(semitones)).clamp(0, 127) as u8;
-                    self.cents = cents;
-                    self.pitch_wait(wait_ms, from_start);
-                }
-                Command::SetNote {
-                    key,
-                    cents,
-                    wait_ms,
-                    from_start,
-                } => {
-                    ensure!(key < 128, "invalid instrument key");
-                    self.key = key;
-                    self.cents = cents;
-                    self.pitch_wait(wait_ms, from_start);
-                }
-                Command::RandomNote {
-                    low,
-                    high,
-                    cents,
-                    random_cents,
-                    relative,
-                } => {
-                    let (low, high) = if relative {
-                        (
-                            self.key.saturating_sub(low),
-                            self.key.saturating_add(high).min(127),
-                        )
-                    } else {
-                        (low.min(high), high.max(low))
-                    };
-                    let random = &self.random;
-                    self.cents = if random_cents {
-                        (random.below(201) as i16 - 100) as i8
-                    } else {
-                        cents
-                    };
-                    self.key = ((u16::from(low)
-                        + random.below(u16::from(high) - u16::from(low) + 1))
-                        & 127) as u8;
-                }
-                Command::PanRamp {
-                    axis,
-                    initial,
-                    delta,
-                    milliseconds,
-                } => {
-                    self.pan[match axis {
-                        PanAxis::Pan => 0,
-                        PanAxis::Surround => 1,
-                    }] = PanRamp::new(initial, delta, milliseconds);
-                }
-                Command::ScaleVolume {
-                    from_velocity,
-                    factor,
-                } => {
-                    let start = if from_velocity {
-                        u32::from(self.velocity) << 16
-                    } else {
-                        self.volume
-                    };
-                    self.volume = scale_volume(start, factor);
-                }
-                Command::SetVolume {
-                    factor,
-                    offset,
-                    curve,
-                    from_velocity,
-                } => {
-                    let start = if from_velocity {
-                        u32::from(self.velocity) << 16
-                    } else {
-                        self.volume
-                    };
-                    self.volume = (start * u32::from(factor) / 127 + (u32::from(offset) << 16))
-                        .min(127 << 16);
-                    if let Some(curve) = curve {
-                        self.volume = curve.translate(self.volume);
-                    }
-                }
-                Command::FadeVolume {
-                    factor,
-                    offset,
-                    curve,
-                    milliseconds,
-                    from_silence,
-                } => {
-                    let target = (((self.volume * u32::from(factor)) >> 7)
-                        + (u32::from(offset) << 16))
-                        .min(127 << 16);
-                    let target = curve.map_or(target, |curve| curve.translate(target)) as i32;
-                    if from_silence {
-                        self.volume = 0;
-                    }
-                    self.volume_ramp =
-                        Some(super::VolumeRamp::new(self.volume, target, milliseconds));
-                }
-                Command::Auxiliary { bus, value } => {
-                    ensure!(bus < 2 && value < 128, "invalid auxiliary control");
-                    self.auxiliary_override[usize::from(bus)] = Some(value);
-                }
-                Command::VolumeControl { value } => self.volume_control = Some(value),
-                Command::SelectControl {
-                    target,
-                    source,
-                    scale,
-                } => {
-                    self.selectors[target as usize] = Some((source, scale));
-                }
-                Command::SetAge { value } => self.set_age(i32::from(value)),
-                Command::AddAge { value } => {
-                    self.set_age(self.priority_age.value() + i32::from(value));
-                }
-                Command::AgePeriod { milliseconds } => self.set_age_period(milliseconds)?,
-                Command::PitchSweep {
-                    slot,
-                    step_hz,
-                    period,
-                    wait_ms,
-                } => {
-                    self.pitch_sweeps[match slot {
-                        SweepSlot::First => 0,
-                        SweepSlot::Second => 1,
-                    }] = Sweep::new(step_hz, period);
-                    self.pitch_wait(wait_ms, false);
-                }
-                Command::KeyOffTrap {
-                    program,
-                    instruction,
-                } => {
-                    self.key_off_trap = Some((program, instruction));
-                }
-                Command::ClearKeyOffTrap => self.key_off_trap = None,
-                Command::Wait {
-                    milliseconds,
-                    from_start,
-                    key_off,
-                    sample_end,
-                } => {
-                    if milliseconds != Some(0)
-                        && !(key_off && self.key_off)
-                        && !(sample_end && self.sample_ended())
-                    {
-                        let base = if from_start {
-                            self.macro_started_at.unwrap()
-                        } else {
-                            self.now()
-                        };
-                        self.wait = Wait {
-                            until: milliseconds
-                                .map(|duration| {
-                                    base.checked_add(wait_frames(duration))
-                                        .context("wait deadline overflow")
-                                })
-                                .transpose()?
-                                .unwrap_or(u64::MAX),
-                            key_off,
-                            sample_end,
-                        };
-                    }
-                }
-                Command::BeatWait {
-                    ticks,
-                    key_off,
-                    sample_end,
-                } => {
-                    if ticks != Some(0)
-                        && !(key_off && self.key_off)
-                        && !(sample_end && self.sample_ended())
-                    {
-                        let until = if let Some(ticks) = ticks {
-                            // Scores use 384 ticks per quarter note. Sample tempo when issued.
-                            let duration =
-                                (u64::from(ticks) * 60 * 1024 * u64::from(crate::SOURCE_RATE))
-                                    .div_ceil(u64::from(self.bpm_1024) * 384);
-                            self.wait_reference
-                                .checked_add(duration)
-                                .context("beat wait overflow")?
-                        } else {
-                            u64::MAX
-                        };
-                        self.wait = Wait {
-                            until,
-                            key_off,
-                            sample_end,
-                        };
-                    }
-                }
-                Command::RandomWait {
-                    upper_ms,
-                    key_off,
-                    sample_end,
-                } => {
-                    if upper_ms != 0
-                        && !(key_off && self.key_off)
-                        && !(sample_end && self.sample_ended())
-                    {
-                        let duration = self.random.below(upper_ms);
-                        self.wait = Wait {
-                            until: self.now() + wait_frames(duration),
-                            key_off,
-                            sample_end,
-                        };
-                    }
-                }
-                Command::Priority { value } => self.priority = value,
-                Command::ExclusiveGroup { group, kill } => {
-                    self.exclusive_group = group;
-                    self.host_request = (group != 0).then_some(HostRequest::Group { group, kill });
-                    if group != 0 {
-                        break;
-                    }
-                }
-                Command::VolumeCurve {
-                    alternate,
-                    interaural_delay,
-                } => {
-                    self.alternate_volume = alternate;
-                    self.interaural_delay = interaural_delay;
-                }
-                Command::Interpolation { mode, coefficients } => {
-                    ensure!(
-                        coefficients < 4,
-                        "invalid interpolation coefficient selection"
-                    );
-                    // Loops can repeat the current selection without resetting source state.
-                    ensure!(
-                        self.source.is_none()
-                            || (self.source_mode, self.coefficient_set)
-                                == (mode, usize::from(coefficients)),
-                        "changing an active source mode is not implemented"
-                    );
-                    self.source_mode = mode;
-                    self.coefficient_set = usize::from(coefficients);
-                }
-                Command::ModulationDepth { semitones, cents } => {
-                    let coarse = i32::from(semitones) * 256;
-                    let fine = i32::from(cents) * 256 / 100;
-                    self.vibrato.modulation_depth_8 = (if coarse < 0 {
-                        coarse - fine
-                    } else {
-                        coarse + fine
-                    }) as i16;
-                }
-                Command::Vibrato {
-                    period_ms,
-                    depth_8,
-                    reverse,
-                    scale_by_modulation,
-                } => {
-                    self.vibrato.depth_8 = i32::from(depth_8);
-                    self.vibrato.scale_by_modulation = scale_by_modulation;
-                    self.vibrato.oscillator.set(period_ms, reverse);
-                }
-                Command::Lfo { period_ms } => self.lfo.set(period_ms, false),
-                Command::TremoloInput { input } => self.tremolo_input = input,
-                Command::Tremolo {
-                    scale,
-                    modulation_scale,
-                } => self.tremolo = modulation::Tremolo::new(scale, modulation_scale),
+                .program(id)?
+                .get(pc)
+                .with_context(|| format!("music program {id} instruction {pc}"))?;
+            self.program.address.1 += 1;
+            self.program.wait = Wait::default();
+            if let Some(request) = self.apply(command, controls)? {
+                return Ok(Some(request));
             }
         }
+        Ok(None)
+    }
+
+    fn repeat(
+        &mut self,
+        instruction: usize,
+        count: u16,
+        key_off: bool,
+        sample_end: bool,
+        random: bool,
+    ) {
+        // Draw on entry even if the loop will immediately be interrupted.
+        let remaining = match self.program.loop_remaining {
+            0 if random => self.random.below(count),
+            0 => count,
+            u16::MAX => u16::MAX,
+            n => n - 1,
+        };
+        self.program.loop_remaining = 0;
+        if remaining != 0 && !self.interrupted(key_off, sample_end) {
+            self.program.loop_remaining = remaining;
+            self.program.address.1 = instruction;
+        }
+    }
+
+    // Bypassed waits leave the beat reference intact and consume no random values.
+    fn schedule(
+        &mut self,
+        units: Option<u16>,
+        clock: Clock,
+        key_off: bool,
+        sample_end: bool,
+    ) -> Result<()> {
+        if units == Some(0) || self.interrupted(key_off, sample_end) {
+            return Ok(());
+        }
+        let until = match (units, clock) {
+            (None, _) => u64::MAX,
+            (Some(ticks), Clock::Beat) => {
+                // Scores use 384 ticks per quarter note. Sample tempo when issued.
+                let duration = (u64::from(ticks) * 60 * 1024 * u64::from(crate::SOURCE_RATE))
+                    .div_ceil(u64::from(self.bpm_1024) * 384);
+                self.wait_reference
+                    .checked_add(duration)
+                    .context("beat wait overflow")?
+            }
+            (Some(n), clock) => {
+                let start = match clock {
+                    Clock::Milliseconds(true) => self.macro_started_at.unwrap(),
+                    _ => self.frame,
+                };
+                let ms = if matches!(clock, Clock::Random) {
+                    self.random.below(n)
+                } else {
+                    n
+                };
+                // Each instrument control tick represents one millisecond and renders 32 frames.
+                start
+                    .checked_add(u64::from(ms) * crate::CONTROL_FRAMES as u64)
+                    .context("wait deadline overflow")?
+            }
+        };
+        self.program.wait = Wait {
+            until,
+            key_off,
+            sample_end,
+        };
         Ok(())
     }
 
-    fn pitch_wait(&mut self, milliseconds: u16, from_start: bool) {
-        if milliseconds != 0 {
-            self.wait.until = if milliseconds == u16::MAX {
-                u64::MAX
-            } else {
-                wait_frames(milliseconds)
-                    + if from_start {
-                        self.macro_started_at.unwrap()
-                    } else {
-                        self.now()
-                    }
-            };
+    fn pitch_wait(&mut self, ms: u16, from_start: bool) -> Result<()> {
+        self.schedule(
+            (ms != u16::MAX).then_some(ms),
+            Clock::Milliseconds(from_start),
+            false,
+            false,
+        )
+    }
+
+    fn volume_source(&self, from_velocity: bool) -> u32 {
+        if from_velocity {
+            u32::from(self.note.velocity) << 16
+        } else {
+            self.volume
         }
     }
 
+    // A Loaded score has already checked every register, operand and write
+    // destination. The interpreter only applies live MIDI saturation here.
     pub(super) fn control(
         &self,
         target: crate::data::ControlTarget,
         default: u16,
         controls: &super::Controls,
-    ) -> Result<u16> {
-        let Some((source, scale)) = self.selectors[target as usize] else {
-            return Ok(default);
-        };
-        let value = match source {
-            Operand::Variable(variable) => self.variable(variable, controls)? as i16,
-            Operand::Constant(value) => value,
-        };
-        Ok(crate::control::signed(value, scale))
-    }
-
-    fn variable(&self, variable: Variable, controls: &super::Controls) -> Result<i32> {
-        Ok(match variable {
-            Variable::Controller(controller) => i32::from(match controller {
-                Controller::Paired(index) => *controls
-                    .paired
-                    .get(usize::from(index))
-                    .context("invalid paired controller")?,
-                Controller::PitchBend => controls.pitch_bend,
-                Controller::Surround => controls.surround,
-                Controller::Lfo => (i32::from(self.lfo.value) * 2 + 8192) as u16,
-            }),
-            Variable::Local(index) => *self
-                .variables
-                .get(usize::from(index))
-                .context("invalid local macro variable")?,
-            Variable::Global(index) => {
-                ensure!(index < 16, "invalid global macro variable");
-                self.random.variable(index)
-            }
+    ) -> u16 {
+        self.automation.selectors[target as usize].map_or(default, |(source, scale)| {
+            crate::control::signed(self.operand(source, controls), scale)
         })
     }
 
-    fn set_variable(
-        &mut self,
-        variable: Variable,
-        value: i32,
-        controls: &mut super::Controls,
-    ) -> Result<()> {
+    fn operand(&self, operand: Operand, controls: &super::Controls) -> i16 {
+        match operand {
+            Operand::Variable(variable) => self.variable(variable, controls) as i16,
+            Operand::Constant(value) => value,
+        }
+    }
+
+    fn variable(&self, variable: Variable, controls: &super::Controls) -> i32 {
+        match variable {
+            Variable::Controller(controller) => i32::from(match controller {
+                Controller::Paired(index) => controls.paired[usize::from(index)],
+                Controller::PitchBend => controls.pitch_bend,
+                Controller::Surround => controls.surround,
+                Controller::Lfo => self.automation.lfo_control(),
+            }),
+            Variable::Local(index) => self.program.variables[usize::from(index)],
+            Variable::Global(index) => self.random.variable(index),
+        }
+    }
+
+    fn set_variable(&mut self, variable: Variable, value: i32, controls: &mut super::Controls) {
         match variable {
             Variable::Controller(controller) => {
                 let value = (value as i16).clamp(0, 16383) as u16;
                 match controller {
-                    Controller::Paired(index) => {
-                        ensure!(
-                            index != 6,
-                            "RPN data-entry controller writes are not implemented"
-                        );
-                        *controls
-                            .paired
-                            .get_mut(usize::from(index))
-                            .context("invalid paired controller")? = value;
-                    }
+                    Controller::Paired(index) => controls.paired[usize::from(index)] = value,
                     Controller::PitchBend => controls.pitch_bend = value,
                     Controller::Surround => controls.surround = value,
                     Controller::Lfo => {}
                 }
             }
-            Variable::Local(index) => {
-                *self
-                    .variables
-                    .get_mut(usize::from(index))
-                    .context("invalid local macro variable")? = value
-            }
-            Variable::Global(index) => {
-                ensure!(index < 16, "invalid global macro variable");
-                self.random.set_variable(index, value);
-            }
+            Variable::Local(index) => self.program.variables[usize::from(index)] = value,
+            Variable::Global(index) => self.random.set_variable(index, value),
         }
-        Ok(())
     }
+}
+
+fn curve_level(scaled: u32, offset: u8, curve: Option<&crate::data::VolumeCurve>) -> u32 {
+    let value = (scaled + (u32::from(offset) << 16)).min(127 << 16);
+    curve.map_or(value, |curve| curve.translate(value))
 }
 
 fn scale_volume(volume: u32, factor: u16) -> u32 {

@@ -1,7 +1,7 @@
 //! Real device stress test, unconditionally muted. Never writes to speakers.
 use anyhow::{Result, ensure};
-use resonance_media::{MovieDecoder, MovieStream};
-use resonance_playback::{Mixer, SOURCE_RATE, Worker};
+use resonance_audio::playback::{Mixer, SOURCE_RATE, Worker};
+use resonance_media::MovieStream;
 use std::{
     collections::VecDeque,
     path::PathBuf,
@@ -21,8 +21,8 @@ fn main() -> Result<()> {
     let budget = Duration::try_from_secs_f64(seconds)?;
     let stall: u64 = args.next().unwrap_or_else(|| "200".into()).parse()?;
     let device = match args.next() {
-        Some(period) => resonance_audio_device::Device::with_period(period.parse()?)?,
-        None => resonance_audio_device::Device::default_output()?,
+        Some(period) => resonance_audio::playback::device::Device::with_period(period.parse()?)?,
+        None => resonance_audio::playback::device::Device::default_output()?,
     };
     println!("Device: {:?}; forced_silent=true", device.description);
     let output = device.output();
@@ -49,17 +49,18 @@ fn main() -> Result<()> {
     let mut rounds = 0;
     while !remaining().is_zero() {
         let id = rounds % 2;
-        let decoder = MovieDecoder::load(&mut library.snapshot(), &movies[id as usize])?;
-        let lookahead = decoder.format().video_lookahead();
-        let stream = MovieStream::start(decoder, VecDeque::new(), SOURCE_RATE)?;
+        let source =
+            resonance_content::movie::capture(&mut library.snapshot(), &movies[id as usize])?;
+        let stream = MovieStream::from_source(source.stream, source.audio, Some(SOURCE_RATE))?;
+        let lookahead = stream.format.video_lookahead();
         let pcm = stream.audio();
         let mut frames = VecDeque::new();
         let started = Instant::now();
         while !remaining().is_zero() {
             stream.check()?;
-            stream.advance_video(&mut frames, lookahead, None)?;
+            stream.video.advance_video(&mut frames, lookahead, None)?;
             if (pcm.finished() || pcm.buffered() >= u64::from(SOURCE_RATE) / 2)
-                && (stream.video_complete() || frames.len() >= lookahead)
+                && (stream.video.video_complete() || frames.len() >= lookahead)
             {
                 break;
             }
@@ -89,7 +90,10 @@ fn main() -> Result<()> {
             previous = Some(position);
             let ended = handle.empty();
             let due = if ended { Duration::MAX } else { position };
-            if let Some(frame) = stream.advance_video(&mut frames, lookahead, Some(due))? {
+            if let Some(frame) = stream
+                .video
+                .advance_video(&mut frames, lookahead, Some(due))?
+            {
                 skipped += frame.index - next;
                 next = frame.index + 1;
                 selected += 1;

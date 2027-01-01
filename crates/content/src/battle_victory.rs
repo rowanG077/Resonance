@@ -1,7 +1,6 @@
 //! Victory motion packages and regional group-voice descriptors.
 //! Selection and native playback are owned by the game and battle runtimes.
-use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
+use crate::prelude::*;
 
 pub mod document;
 
@@ -9,8 +8,7 @@ pub const GROUP_COUNT: u8 = 54;
 pub const LINEUPS: &str = "battle/victory/lineups.jsonc";
 
 /// Ground-plane [x, z] positions in foreground order, followed by spectators.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Lineups {
     pub two: [[f32; 2]; 4],
     pub three: [[f32; 2]; 4],
@@ -19,15 +17,12 @@ pub struct Lineups {
 
 impl Lineups {
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            [&self.two, &self.three, &self.four]
-                .into_iter()
-                .flatten()
-                .flatten()
-                .all(|v| v.is_finite()),
-            "invalid victory lineup position"
-        );
-        Ok(())
+        [&self.two, &self.three, &self.four]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .all(|v| v.is_finite())
+            .require("invalid victory lineup position")
     }
 }
 
@@ -37,6 +32,12 @@ pub struct Performances {
     pub ordinary: Vec<Ordinary>,
     #[serde(default)]
     pub groups: Vec<Group>,
+}
+
+impl Performances {
+    pub fn group_voices(&self) -> impl Iterator<Item = &crate::sound::Key> {
+        self.groups.iter().filter_map(|group| group.voice.as_ref())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, symphonia_script::AssetSchema)]
@@ -57,19 +58,14 @@ pub struct Ordinary {
     pub unsupported_reason: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(sparse(start, blend, repeat), omit_none, snake_case, Copy, PartialEq)]
 #[derive(symphonia_script::TryMap)]
 pub enum Event<Voice = crate::battle_voice::Sound, Effect = crate::battle_voice::Sound> {
     Pose {
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         start: f32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         end: Option<f32>,
         rate: f32,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         blend: u8,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         repeat: bool,
     },
     Expression([u8; 4]),
@@ -84,7 +80,6 @@ pub enum Event<Voice = crate::battle_voice::Sound, Effect = crate::battle_voice:
     Sound(Effect),
     /// Resume the actor's ordinary idle after a completed celebration.
     Idle {
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         blend: u8,
     },
 }
@@ -98,33 +93,23 @@ impl Event {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-pub struct Group {
+/// Playback replaces only the authored recording with a resolved sound.
+#[symphonia_script::asset(sparse(required_leader, requirements), strict)]
+#[derive(symphonia_script::TryMap)]
+pub struct Group<Voice = Option<crate::sound::Key>> {
     pub id: u8,
     /// Playback anchor for the group's recording, which can include several speakers.
     pub character: crate::characters::Key,
-    pub voice: Option<crate::sound::Key>,
+    pub voice: Voice,
     pub participants: Vec<crate::characters::Key>,
     /// Restrict selection to this battle leader, independently of the speaker.
     pub required_leader: Option<crate::characters::Key>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub requirements: Requirements,
     pub selection: SelectionRule,
 }
 
 /// A condition can require a fallen companion independently of the roster check.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, Default, PartialEq, Eq)]
 pub enum Availability {
     AllActive,
     #[default]
@@ -133,29 +118,19 @@ pub enum Availability {
 }
 
 /// Eligibility and timing of ordinary dialogue exchanges.
-#[derive(
-    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse, strict, Default, PartialEq, Eq)]
 pub struct Requirements {
     /// All of these tests must pass before the exchange can be drawn.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<Condition>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seen: Vec<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_story: Option<u32>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub availability: Availability,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub draw_before_speech: bool,
     /// Use the order produced by exchange sort instead of resolving ties by ID.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub exchange_sort: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[symphonia_script::asset(kind, strict, PartialEq, Eq)]
 pub enum SelectionRule {
     Encounter {
         priority: u8,
@@ -167,9 +142,8 @@ pub enum SelectionRule {
     },
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+/// Accept a sample when its masked bits match the declared value.
+#[symphonia_script::asset(strict, Copy, PartialEq, Eq)]
 pub struct RandomGate {
     pub mask: u16,
     pub accepted: u16,
@@ -190,18 +164,14 @@ impl SelectionRule {
 
     pub fn validate(&self) -> Result<()> {
         match self {
-            Self::Encounter { formations, .. } => ensure!(
-                !formations.is_empty()
-                    && formations
-                        .iter()
-                        .enumerate()
-                        .all(|(index, id)| !formations[..index].contains(id)),
-                "invalid victory encounter restrictions"
-            ),
-            Self::Ordinary { gate, .. } => ensure!(
-                gate.mask != 0 && gate.accepted & !gate.mask == 0,
-                "invalid victory random gate"
-            ),
+            Self::Encounter { formations, .. } => (!formations.is_empty()
+                && formations
+                    .iter()
+                    .enumerate()
+                    .all(|(index, id)| !formations[..index].contains(id)))
+            .require("invalid victory encounter restrictions")?,
+            Self::Ordinary { gate, .. } => (gate.mask != 0 && gate.accepted & !gate.mask == 0)
+                .require("invalid victory random gate")?,
         }
         Ok(())
     }
@@ -228,70 +198,39 @@ mod selection_tests {
 
     #[test]
     fn gate_masks_and_overlapping_priorities_are_validated() -> Result<()> {
-        let ordinary = SelectionRule::Ordinary {
+        let gated = |gate| SelectionRule::Ordinary { priority: 0, gate };
+        let matching = |formations| SelectionRule::Encounter {
             priority: 0,
-            gate: RandomGate {
-                mask: 4,
-                accepted: 4,
-            },
+            formations,
         };
+        let gate = RandomGate {
+            mask: 4,
+            accepted: 4,
+        };
+        let ordinary = gated(gate);
         ordinary.validate()?;
-        assert_eq!(
-            (0..8)
-                .filter(|&sample| RandomGate {
-                    mask: 4,
-                    accepted: 4
-                }
-                .accepts(sample))
-                .count(),
-            4
-        );
-        for gate in [
-            RandomGate {
-                mask: 0,
-                accepted: 0,
-            },
-            RandomGate {
-                mask: 3,
-                accepted: 4,
-            },
-        ] {
-            assert!(
-                SelectionRule::Ordinary { priority: 0, gate }
-                    .validate()
-                    .is_err()
-            );
+        assert_eq!((0..8).filter(|&sample| gate.accepts(sample)).count(), 4);
+        crate::check::cases! { |rule: SelectionRule| rule.validate();
+            gated(RandomGate { mask: 0, accepted: 0 }) => [];
+            gated(RandomGate { mask: 3, accepted: 4 }) => [];
+            matching(vec![]) => [];
+            matching(vec![formation(31), formation(31)]) => [];
         }
-        for formations in [vec![], vec![formation(31), formation(31)]] {
-            assert!(
-                SelectionRule::Encounter {
-                    priority: 0,
-                    formations
-                }
-                .validate()
-                .is_err()
-            );
-        }
-        let encounter = SelectionRule::Encounter {
-            priority: 0,
-            formations: vec![formation(31)],
-        };
+        let encounter = matching(vec![formation(31)]);
         encounter.validate()?;
-        assert!(ordinary.conflicts_with(&ordinary));
-        assert!(encounter.conflicts_with(&encounter));
-        assert!(!encounter.conflicts_with(&ordinary));
-        assert!(!encounter.conflicts_with(&SelectionRule::Encounter {
-            priority: 0,
-            formations: vec![formation(900)]
-        }));
+        crate::observe!("victory condition conflicts";
+            ordinary.conflicts_with(&ordinary);
+            encounter.conflicts_with(&encounter);
+            !encounter.conflicts_with(&ordinary);
+            !encounter.conflicts_with(&matching(vec![formation(900)]));
+        );
         Ok(())
     }
 }
 
 /// Independent victory checks. Affection ranks are zero-based, with Lloyd's
 /// closest companion at rank zero.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(snake_case, strict, PartialEq, Eq)]
 pub enum Condition {
     Flawless,
     EnemyScanned,
@@ -323,31 +262,26 @@ pub enum Condition {
     RegalRecovered(bool),
 }
 
-impl Group {
+impl<Voice> Group<Voice> {
     pub fn validate(&self) -> Result<()> {
         self.selection.validate()?;
-        ensure!(
-            self.requirements.seen.iter().all(|id| (1..64).contains(id)),
-            "invalid victory history group"
-        );
-        ensure!(
-            (1..64).contains(&self.id) && (1..=4).contains(&self.participants.len()),
-            "invalid victory group identity or participant count"
-        );
-        ensure!(
-            self.participants
-                .iter()
-                .enumerate()
-                .all(|(index, id)| { !self.participants[..index].contains(id) })
-                && self.participants.contains(&self.character),
-            "invalid victory group participants"
-        );
-        ensure!(
-            self.required_leader
-                .as_ref()
-                .is_none_or(|id| self.participants.contains(id)),
-            "victory selection leader is not a participant"
-        );
-        Ok(())
+        self.requirements
+            .seen
+            .iter()
+            .all(|id| (1..64).contains(id))
+            .require("invalid victory history group")?;
+        ((1..64).contains(&self.id) && (1..=4).contains(&self.participants.len()))
+            .require("invalid victory group identity or participant count")?;
+        (self
+            .participants
+            .iter()
+            .enumerate()
+            .all(|(index, id)| !self.participants[..index].contains(id))
+            && self.participants.contains(&self.character))
+        .require("invalid victory group participants")?;
+        self.required_leader
+            .as_ref()
+            .is_none_or(|id| self.participants.contains(id))
+            .require("victory selection leader is not a participant")
     }
 }

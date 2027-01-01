@@ -1,10 +1,11 @@
 # Unison Force
 
-Enable this directory with `--mod mods/unison-force` or copy it into a numbered regular
-folder under `local/mods`. Its item is sold by **Marble's**.
+Enable with `--mod mods/unison-force` or copy this directory to
+`local/mods/000200-unison-force`. Buy Unison Force at **Marble's** and
+use it in battle to fill the Unison gauge. Using it before the story
+unlocks Unison Attacks consumes the item and leaves the gauge unchanged.
 
-Fills the Unison gauge during battle after the story unlocks Unison Attacks.
-Using it earlier consumes the item and leaves the gauge unchanged.
-The item definition is under `items/unison-force`.
-`overlay.sym` adds its shop contribution and explicitly reuses a base item's icon
-metadata. No original item number is allocated, and loading a save grants nothing.
+The [item definition](items/unison-force/item.jsonc) sets the base price,
+selects the battle action and reuses the Rune Bottle icon.
+The [shop patch](shops/marble-s/shop.patch.jsonc) adds Unison Force to the
+store. The value `5000` sets its display order.

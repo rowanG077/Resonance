@@ -1,15 +1,10 @@
 //! An MPEG-1 elementary stream supplies pictures in coding order. plmpeg
 //! reconstructs the reference pictures and emits them in display order.
-use crate::{AudioChunk, DecodeResult, StreamReader, VideoFrame};
+use crate::{StreamReader, VideoFrame};
 use anyhow::{Context, Result, ensure};
 use plmpeg::{DecodeStatus, Decoder, Frame, FrameRate};
-use resonance_audio::flac;
 use std::{
     io::{BufRead, BufReader, Read, Seek},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc::SyncSender,
-    },
     time::Duration,
 };
 
@@ -68,20 +63,19 @@ impl Mpeg1 {
             match self.decoder.decode()? {
                 DecodeStatus::NeedMoreData => feed(&mut self.input, &mut self.decoder)?,
                 DecodeStatus::EndOfStream => return Ok(None),
-                DecodeStatus::FrameReady => {
-                    let index = u32::try_from(self.decoder.frames_decoded() - 1)?;
-                    let frame = self.decoder.frame().context("missing MPEG-1 picture")?;
-                    let [width, height] = self.dimensions;
-                    return Ok(Some(VideoFrame {
-                        index,
-                        timestamp: timestamp(self.rate, index),
-                        width,
-                        height,
-                        rgba: rgba(frame),
-                    }));
-                }
+                DecodeStatus::FrameReady => break,
             }
         }
+        let index = u32::try_from(self.decoder.frames_decoded() - 1)?;
+        let frame = self.decoder.frame().context("missing MPEG-1 picture")?;
+        let [width, height] = self.dimensions;
+        Ok(Some(VideoFrame {
+            index,
+            timestamp: timestamp(self.rate, index),
+            width,
+            height,
+            rgba: rgba(frame),
+        }))
     }
 }
 
@@ -140,31 +134,4 @@ fn rgba(frame: &Frame) -> Vec<u8> {
         }
     }
     pixels
-}
-
-pub(super) fn audio(
-    mut reader: flac::Reader<'_>,
-    stop: &AtomicBool,
-    sender: &SyncSender<DecodeResult<AudioChunk>>,
-) -> Result<()> {
-    let format = reader.format();
-    let mut frame = 0;
-    let mut pcm = Vec::new();
-    while frame < format.frames && !stop.load(Ordering::Acquire) {
-        pcm.clear();
-        reader.append_block(frame, &mut pcm)?;
-        let chunk = AudioChunk {
-            start_frame: u64::from(frame),
-            timestamp: Duration::from_secs_f64(f64::from(frame) / f64::from(format.sample_rate)),
-            samples: pcm
-                .iter()
-                .map(|&sample| f32::from(sample) / 32768.)
-                .collect(),
-        };
-        frame += (pcm.len() / 2) as u32;
-        sender
-            .send(Ok(Some(chunk)))
-            .context("movie consumer closed")?;
-    }
-    Ok(())
 }

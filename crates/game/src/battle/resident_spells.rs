@@ -26,24 +26,23 @@ pub fn prepare(
             },
         ));
     }
-    spell.projectiles = stored_spells::schedule(
-        0,
-        pattern_spells::launches(&rule.contacts),
-        |member, variant| {
-            let mut row = table.member(member.try_into()?)?.clone();
+    spell.projectiles = pattern_spells::schedule(
+        &rule.contacts,
+        stored_spells::launches(0, |member, variant| {
+            let mut row = table.member(member)?.clone();
             if let Some(volume) = rule.volume {
                 if let Some(shape) = volume.shape {
                     row.contact.shape = shape;
                 }
                 row.contact.radius = volume.radius;
                 row.contact.height = volume.height;
-                row.contact.recoil_direction = volume.recoil_direction;
+                row.contact.hit = volume.recoil_direction;
             }
             row.lifetime = rule.lifetime.or(row.lifetime);
             row.motion.turn = rule.turn.or(row.motion.turn);
             let hit = &rule.hits[variant.unwrap_or(0)];
             bindings.projectile(&row, hit, techniques, &[(0, common), (1, techniques)])
-        },
+        }),
     )?;
     pattern_spells::place(
         &mut spell,

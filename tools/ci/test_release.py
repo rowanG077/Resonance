@@ -195,7 +195,7 @@ class ArchiveTests(unittest.TestCase):
     def synthetic_packages(self, root, target):
         cache = tempfile.TemporaryDirectory()
         self.addCleanup(cache.cleanup)
-        licenses = {"bevy": "MIT", "bevy_core_pipeline": "MIT", "symphonia": "MPL-2.0",
+        licenses = {"bevy": "MIT", "symphonia": "MPL-2.0",
                     "encoding_rs": "(Apache-2.0 OR MIT) AND BSD-3-Clause"}
         if "linux" in target:
             licenses["sctk-adwaita"] = "MIT"

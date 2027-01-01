@@ -1,22 +1,32 @@
 use super::stats::recover;
 use super::*;
-use resonance_content::menu_data::{MenuData, Technique, TechniqueUse};
+use resonance_content::{
+    arte::document::Entry,
+    menu_data::{MenuData, TechniqueUse},
+};
 use symphonia_constants::ServiceCue;
 
-/// A different doll can offer the same key as an ordinary arte.
-pub(super) fn can_bind_arte(data: &SessionData, learned: &BTreeSet<ArteKey>, id: &ArteKey) -> bool {
-    learned.contains(id)
-        || data
-            .rules
-            .iter()
-            .flat_map(|rules| rules.items.values())
-            .filter_map(|item| item.properties.battle_form.as_ref())
-            .any(|form| form.artes.contains(id) && !form.hidden.contains(id))
+impl Training {
+    /// A binding may stay dormant until a doll offering the same arte is equipped.
+    pub(super) fn can_bind_arte(&self, data: &SessionData, id: &ArteKey) -> bool {
+        self.techniques.contains(id)
+            || data
+                .rules
+                .items
+                .values()
+                .filter_map(|item| item.properties.battle_form.as_ref())
+                .any(|form| form.artes.contains(id) && !form.hidden.contains(id))
+    }
+
+    fn forget(&mut self, id: &ArteKey) {
+        self.techniques.remove(id);
+        self.unison_arte.take_if(|arte| arte == id);
+    }
 }
 
 impl Member {
-    pub fn battle_form(&self) -> Option<&resonance_content::menu_data::BattleForm> {
-        self.form_in(&self.rules.as_ref()?.items)
+    pub fn battle_form(&self) -> Option<&Arc<resonance_content::menu_data::BattleForm>> {
+        dolls::form(self.rules.as_ref()?, &self.doll.as_ref()?.item)
     }
 
     pub fn special_guard(&self) -> Option<&ArteKey> {
@@ -26,48 +36,38 @@ impl Member {
         }
     }
 
-    pub(super) fn form_in<'a>(
-        &self,
-        items: &'a resonance_content::menu_data::MenuItems,
-    ) -> Option<&'a resonance_content::menu_data::BattleForm> {
-        items
-            .get(self.narikiri_doll.as_ref()?)?
-            .properties
-            .battle_form
-            .as_ref()
-    }
-
     /// Variants become selectable after learning. Linked finishers stay hidden.
     pub fn active_arte(&self, id: &ArteKey) -> bool {
         if let Some(form) = self.battle_form() {
-            form.starts_with(id)
-                || self
-                    .doll_progress
-                    .as_ref()
-                    .is_some_and(|d| d.learned.contains(id))
+            form.starts_with(id) || self.active_training().techniques.contains(id)
         } else {
-            self.techniques.contains(id)
+            self.training.techniques.contains(id)
         }
     }
 
+    /// A doll supplies its starting artes without writing them into the
+    /// wearer's save or treating them as learned variants.
+    pub fn active_artes(&self) -> impl Iterator<Item = &ArteKey> {
+        let starting = self
+            .battle_form()
+            .into_iter()
+            .flat_map(|form| form.artes.iter().filter(move |id| form.starts_with(id)));
+        self.active_training().techniques.iter().chain(starting)
+    }
+
     pub fn active_unison_arte(&self) -> Option<&ArteKey> {
-        self.doll_progress
+        self.active_training()
+            .unison_arte
             .as_ref()
-            .map_or(self.unison_arte.as_ref(), |d| d.unison_arte.as_ref())
             .filter(|id| Some(*id) != self.special_guard())
     }
 
     /// The wearer's choice stays dormant while a doll is equipped.
     pub fn set_unison_arte(&mut self, technique: Option<ArteKey>) -> bool {
-        let slot = match &mut self.doll_progress {
-            Some(doll) => &mut doll.unison_arte,
-            None => &mut self.unison_arte,
-        };
-        if *slot == technique {
-            return false;
-        }
+        let slot = &mut self.active_training_mut().unison_arte;
+        let changed = *slot != technique;
         *slot = technique;
-        true
+        changed
     }
 
     pub fn can_assign_unison(&self, id: &ArteKey) -> bool {
@@ -78,50 +78,46 @@ impl Member {
                 .is_none_or(|f| f.unison_artes.contains(id))
     }
 
-    /// Bindings may remain dormant while the item is unequipped.
-    pub(super) fn can_bind_arte(&self, data: &SessionData, id: &ArteKey) -> bool {
-        can_bind_arte(data, &self.techniques, id)
-    }
-
     pub(super) fn acquire_level_techniques(
         &mut self,
-        definition: &resonance_content::session::CharacterDefinition,
+        data: &SessionData,
         can_learn: impl Fn(&ArteKey) -> Result<bool, String>,
     ) -> Result<Vec<ArteKey>, String> {
         let mut learned = Vec::new();
-        // Catalogue order determines acquisition notices and empty shortcuts.
-        for technique in &definition.allowed_techniques {
-            if !self.techniques.contains(technique)
-                && definition
-                    .level_techniques
-                    .range(..=self.level)
-                    .any(|(_, ids)| ids.contains(technique))
+        // Owner order determines acquisition notices and empty shortcuts.
+        for technique in data.characters[&self.character].allowed_techniques.iter() {
+            if !self.training.techniques.contains(technique)
+                && data.rules.techniques.get(technique).is_ok_and(|entry| {
+                    entry
+                        .automatic_level()
+                        .is_some_and(|level| level <= self.level)
+                })
                 && can_learn(technique)?
             {
-                self.techniques.insert(technique.clone());
+                self.training.techniques.insert(technique.clone());
                 self.disabled_techniques.remove(technique);
                 // Level acquisition always updates the wearer's own loadout.
-                assignments::fill_empty(&mut self.arte_bindings, technique);
+                self.training.fill_empty_shortcut(technique);
                 learned.push(technique.clone());
             }
         }
         Ok(learned)
     }
 
-    pub fn can_forget_technique(&self, id: &ArteKey, tech: &Technique) -> bool {
-        self.doll_progress.is_none()
-            && self.techniques.contains(id)
-            && !tech.alternatives.is_empty()
+    pub fn can_forget_technique(&self, id: &ArteKey, tech: &Entry) -> bool {
+        self.doll.is_none()
+            && self.training.techniques.contains(id)
+            && !tech.menu.forget_with.is_empty()
     }
 
     pub fn field_cast(
         &self,
         data: &MenuData,
         id: &ArteKey,
-        tech: &Technique,
+        tech: &Entry,
         at_save_point: bool,
     ) -> Option<(TechniqueUse, u16)> {
-        let action = tech.field_use?;
+        let action = tech.menu.field_use?;
         if !self.can_lead_field() || self.ailments.curse || !self.active_arte(id) {
             return None;
         }
@@ -130,12 +126,12 @@ impl Member {
     }
 
     pub fn technique_cost(&self, data: &MenuData, id: &ArteKey, at_save_point: bool) -> u16 {
-        let technique = &data.techniques[id];
-        let raw = u16::from(technique.tp);
+        let technique = &data.techniques[id].rules;
+        let raw = u16::from(technique.tp_cost);
         if at_save_point
             && let Some(cost) = self
                 .equipped_ex(&data.ex_skills)
-                .filter_map(|skill| data.ex_skills.skills.get(skill)?.save_point_tp_cost)
+                .filter_map(|skill| data.ex_skills.skills.get(skill).ok()?.save_point_tp_cost)
                 .min()
         {
             return u16::from(cost);
@@ -143,23 +139,24 @@ impl Member {
         let discount = self.tp_discount(data);
         let guard = self.special_guard() == Some(id) && self.active_arte(id);
         if guard || self.battle_form().is_some() {
-            use resonance_content::menu_data::ex_effect as ex;
-            let technical = self.has_ex_effect(ex::TP_COST_REDUCTION);
-            if !guard && technique.spell {
+            use resonance_content::menu_data::ExEffect as Ex;
+            let ex = self.active_ex();
+            let technical = ex.has(Ex::TpCostReduction);
+            if !guard && technique.capabilities.spell {
                 return discount.spell_cost(u32::from(raw), technical) as u16;
             }
             return discount.martial_cost(
                 raw,
                 guard.then(|| self.maximum_vitals()[1]),
                 technical,
-                self.has_ex_effect(ex::PHYSICAL_ARTE_BOOST),
+                ex.has(Ex::PhysicalArteBoost),
             ) as u16;
         }
         discount.apply(u32::from(raw)) as u16
     }
 }
 
-impl Party {
+impl PartyData {
     pub fn assign_unison_arte(
         &mut self,
         data: &MenuData,
@@ -178,24 +175,29 @@ impl Party {
     /// Forget optional elemental variants across the whole roster, including
     /// reserve members and shortcuts assigned by other characters.
     pub fn forget_elemental_artes(&mut self) {
-        self.forget_matching_artes(|_, rules, key| rules.techniques[key].elemental);
+        self.forget_matching_artes(|_, rules, key| {
+            rules.techniques[key].menu.elemental_base.is_some()
+        });
         let Some(rules) = self.members.iter().find_map(|m| m.rules.clone()) else {
             return;
         };
-        let elemental = |id: &ArteKey| rules.techniques.get(id).is_some_and(|t| t.elemental);
+        let elemental = |id: &ArteKey| {
+            rules
+                .techniques
+                .get(id)
+                .is_ok_and(|t| t.menu.elemental_base.is_some())
+        };
         let mut forgotten = BTreeSet::new();
         for progress in self.stored_dolls.values_mut().chain(
             self.members
                 .iter_mut()
-                .filter_map(|m| m.doll_progress.as_mut()),
+                .filter_map(|m| Some(&mut m.doll.as_mut()?.training)),
         ) {
-            if progress.unison_arte.as_ref().is_some_and(elemental) {
-                progress.unison_arte = None;
-            }
+            progress.unison_arte.take_if(|id| elemental(id));
             progress
                 .arte_bindings
                 .retain(|binding| !elemental(&binding.technique));
-            forgotten.extend(progress.learned.extract_if(.., elemental));
+            forgotten.extend(progress.techniques.extract_if(.., elemental));
         }
         for index in 0..self.members.len() {
             for id in &forgotten {
@@ -208,14 +210,15 @@ impl Party {
     /// usage history. Members outside the active formation are included.
     pub fn forget_opposite_path_artes(&mut self) {
         self.forget_matching_artes(|member, rules, key| {
+            let route = resonance_content::arte::LearningRoute::from_balance(
+                member.training.technique_balance,
+            );
             rules
                 .techniques
                 .get(key)
-                .is_some_and(|tech| match tech.route {
-                    1 => member.technique_balance > 0,
-                    2 => member.technique_balance <= 0,
-                    _ => false,
-                })
+                .ok()
+                .and_then(|tech| tech.rules.learning.route)
+                .is_some_and(|path| path != route)
         });
     }
 
@@ -224,6 +227,7 @@ impl Party {
             let member = &self.members[index];
             let Some(rules) = &member.rules else { continue };
             let forgotten: Vec<_> = member
+                .training
                 .techniques
                 .iter()
                 .filter(|id| forget(member, rules, id))
@@ -241,14 +245,14 @@ impl Party {
         member: usize,
         id: &ArteKey,
     ) -> Result<bool, String> {
-        let tech = data.techniques.get(id).ok_or("unknown technique")?;
+        let tech = data.techniques.get(id).map_err(|_| "unknown technique")?;
         let target = self.members.get(member).ok_or("unknown party member")?;
         if !target.can_forget_technique(id, tech) {
             return Ok(false);
         }
         // Forgetting clears current membership and assignments while retaining
         // acquisition history and use counts.
-        for id in &tech.alternatives {
+        for id in &tech.menu.forget_with {
             self.remove_technique(member, id);
         }
         Ok(true)
@@ -258,41 +262,21 @@ impl Party {
     /// erase an identically named arte from the wearer's normal loadout.
     pub fn remove_active_technique(&mut self, member: usize, id: &ArteKey) {
         let target = &mut self.members[member];
-        let Some(doll) = target.doll_progress.as_mut() else {
+        let Some(doll) = &mut target.doll else {
             return self.remove_technique(member, id);
         };
-        doll.learned.remove(id);
-        doll.arte_bindings
+        doll.training.forget(id);
+        doll.training
+            .arte_bindings
             .retain(|binding| &binding.technique != id);
-        if doll.unison_arte.as_ref() == Some(id) {
-            doll.unison_arte = None;
-        }
-        if !target.techniques.contains(id) {
+        if !target.training.techniques.contains(id) {
             self.clear_arte_assignments(member, id);
         }
     }
 
     pub fn remove_technique(&mut self, member: usize, id: &ArteKey) {
-        let target = &mut self.members[member];
-        target.techniques.remove(id);
-        if target.unison_arte.as_ref() == Some(id) {
-            target.unison_arte = None;
-        }
+        self.members[member].training.forget(id);
         self.clear_arte_assignments(member, id);
-    }
-
-    fn clear_arte_assignments(&mut self, member: usize, id: &ArteKey) {
-        let caster = self.members[member].character.clone();
-        self.members[member].disabled_techniques.remove(id);
-        let keep = |owner: &CharacterKey, binding: &resonance_content::input::ArteBinding| {
-            binding.caster.as_ref().unwrap_or(owner) != &caster || &binding.technique != id
-        };
-        for owner in &mut self.members {
-            owner.arte_bindings.retain(|b| keep(&owner.character, b));
-        }
-        if !self.inactive.is_empty() {
-            std::sync::Arc::make_mut(&mut self.inactive).retain_bindings(keep);
-        }
     }
 
     /// A rejected field spell leaves both TP and its targets unchanged.
@@ -304,7 +288,7 @@ impl Party {
         id: &ArteKey,
         at_save_point: bool,
     ) -> Result<Option<ServiceCue>, String> {
-        let tech = data.techniques.get(id).ok_or("unknown technique")?;
+        let tech = data.techniques.get(id).map_err(|_| "unknown technique")?;
         let caster_data = self.members.get(caster).ok_or("unknown caster")?;
         let Some((action, cost)) = caster_data.field_cast(data, id, tech, at_save_point) else {
             return Ok(None);
@@ -317,23 +301,11 @@ impl Party {
                 let maximum = member.maximum_vitals()[0];
                 recover(&mut member.hp, maximum, hp.into())
             }
-            TechniqueUse::Cure { .. } if member.has_curable_ailment() => {
-                member.ailments = Default::default();
-                true
-            }
+            TechniqueUse::Cure { .. } => member.cure(),
             TechniqueUse::Revive { hp } => member.revive(hp.into()),
             _ => false,
         };
-        let changed = if action.targets_all() {
-            let mut changed = false;
-            for id in &self.formation {
-                let index = self.member_index(id)?;
-                changed |= apply(&mut self.members[index]);
-            }
-            changed
-        } else {
-            apply(&mut self.members[target])
-        };
+        let changed = self.apply_to_targets(target, action.targets_all(), apply)?;
         if changed {
             self.members[caster].tp -= cost;
         }
@@ -344,227 +316,5 @@ impl Party {
                 ServiceCue::Remedy
             }),
         )
-    }
-}
-
-#[cfg(test)]
-mod binding_tests {
-    use super::super::native_test_source::{arte, character, fixture};
-    use super::*;
-    use resonance_content::input::{InputChord, PhysicalInput, StandardAction};
-    #[test]
-    fn one_combo_per_arte_replaces_roundtrips_and_is_cleared_when_forgotten() {
-        let (data, _, mut party) = fixture();
-        party.members[0].techniques.insert(arte(10));
-        let map = party.settings.preferences.keymap.clone();
-        for action in StandardAction::ALL {
-            for input in map.get(action) {
-                let result =
-                    party.assign_arte_binding(0, arte(10), InputChord(vec![input.clone()]));
-                assert_eq!(result.is_err(), action.combat_action().is_some());
-            }
-        }
-        for n in 0..32 {
-            assert!(
-                party
-                    .assign_arte_binding(
-                        0,
-                        arte(10),
-                        InputChord(vec![PhysicalInput::Button(format!("Other({n})"))])
-                    )
-                    .unwrap()
-            );
-        }
-        assert_eq!(party.members[0].arte_bindings.len(), 1);
-        let mut restored: Party =
-            serde_json::from_slice(&serde_json::to_vec(&party).unwrap()).unwrap();
-        assert_eq!(
-            restored.members[0].arte_bindings,
-            party.members[0].arte_bindings
-        );
-        assert_eq!(party.settings.preferences.keymap, map);
-        // Remapping a free input onto a combat action protects that action immediately.
-        restored.settings.preferences.keymap.assign(
-            StandardAction::Confirm,
-            PhysicalInput::Button("Other(31)".into()),
-        );
-        assert!(
-            restored.members[0].arte_bindings[0]
-                .chord
-                .validate(&restored.settings.preferences.keymap)
-                .is_err()
-        );
-        restored.members[0].unison_arte = Some(arte(10));
-        restored.remove_technique(0, &arte(10));
-        assert_eq!(restored.members[0].unison_arte, None);
-        assert!(restored.members[0].arte_bindings.is_empty());
-
-        // The default movement keys are ordinary keys after rebinding.
-        let key = |name: &str| PhysicalInput::Key(name.into());
-        let map = &mut party.settings.preferences.keymap;
-        map.assign(StandardAction::MoveLeft, key("KeyJ"));
-        map.assign(StandardAction::MoveUp, key("KeyI"));
-        let chord = InputChord(vec![key("KeyA"), key("KeyW")]);
-        party
-            .assign_arte_binding(0, arte(10), chord.clone())
-            .unwrap();
-        let mut loaded: Party =
-            serde_json::from_slice(&serde_json::to_vec(&party).unwrap()).unwrap();
-        loaded.recover(&data).unwrap();
-        assert_eq!(loaded.members[0].arte_bindings[0].chord, chord);
-    }
-    #[test]
-    fn recording_and_replacement_are_local_to_the_owner_and_caster() {
-        let (data, _, mut party) = fixture();
-        let chord = InputChord(vec![
-            PhysicalInput::Key("Enter".into()),
-            PhysicalInput::Key("KeyW".into()),
-        ]);
-        let reverse = InputChord(chord.0.iter().cloned().rev().collect());
-        let other = InputChord(vec![PhysicalInput::Key("F11".into())]);
-        let own = TechniqueShortcut {
-            character: character(1),
-            technique: arte(10),
-        };
-        let ally = TechniqueShortcut {
-            character: character(3),
-            technique: arte(10),
-        };
-
-        party
-            .assign_arte_binding(0, arte(10), chord.clone())
-            .unwrap();
-        assert!(
-            !party
-                .assign_arte_binding(0, arte(10), reverse.clone())
-                .unwrap()
-        );
-        party
-            .assign_arte_binding(2, arte(10), reverse.clone())
-            .unwrap();
-        party
-            .record_arte_binding(0, ally.clone(), other.clone(), None)
-            .unwrap();
-        let before = serde_json::to_value(&party).unwrap();
-        let mut party: Party = serde_json::from_value(before.clone()).unwrap();
-        party.recover(&data).unwrap();
-        assert_eq!(party.arte_binding_target(0, &chord), Some(own.clone()));
-        assert_eq!(party.arte_binding_target(0, &other), Some(ally.clone()));
-
-        let unknown = TechniqueShortcut {
-            character: character(3),
-            technique: arte(999),
-        };
-        assert!(
-            party
-                .record_arte_binding(0, ally.clone(), reverse.clone(), None)
-                .is_err()
-        );
-        assert!(
-            party
-                .record_arte_binding(0, unknown, reverse.clone(), Some(own.clone()))
-                .is_err()
-        );
-        assert_eq!(serde_json::to_value(&party).unwrap(), before);
-        assert!(
-            party
-                .record_arte_binding(0, ally.clone(), reverse, Some(own.clone()))
-                .unwrap()
-        );
-        assert_eq!(party.arte_binding_target(0, &other), None);
-        assert!(
-            party
-                .record_arte_binding(0, own.clone(), chord.clone(), Some(own))
-                .is_err()
-        );
-
-        party.remove_technique(0, &arte(10));
-        for owner in [0, 2] {
-            assert_eq!(party.arte_binding_target(owner, &chord), Some(ally.clone()));
-        }
-        party.remove_technique(2, &arte(10));
-        for owner in [0, 2] {
-            assert!(party.members[owner].arte_bindings.is_empty());
-        }
-    }
-    #[test]
-    fn either_horizontal_sign_claims_the_same_arte_slot() {
-        use resonance_content::input::AxisDirection;
-        let (_, _, mut party) = fixture();
-        party.members[0].techniques.extend([arte(10), arte(11)]);
-        let chord = |axis| {
-            InputChord(vec![
-                PhysicalInput::Button("East".into()),
-                PhysicalInput::Axis(axis),
-            ])
-        };
-        party
-            .assign_arte_binding(0, arte(10), chord(AxisDirection::LeftLeft))
-            .unwrap();
-        assert_eq!(
-            party.members[0].arte_bindings[0].chord,
-            chord(AxisDirection::LeftHorizontal).normalized(&party.settings.preferences.keymap)
-        );
-        let previous = party
-            .arte_binding_target(0, &chord(AxisDirection::LeftRight))
-            .unwrap();
-        assert_eq!(previous.technique, arte(10));
-        assert!(
-            party
-                .assign_arte_binding(0, arte(11), chord(AxisDirection::LeftRight))
-                .is_err()
-        );
-        party
-            .record_arte_binding(
-                0,
-                TechniqueShortcut {
-                    character: character(1),
-                    technique: arte(11),
-                },
-                chord(AxisDirection::LeftRight),
-                Some(previous),
-            )
-            .unwrap();
-        assert_eq!(party.members[0].arte_bindings.len(), 1);
-        assert_eq!(party.members[0].arte_bindings[0].technique, arte(11));
-    }
-    #[test]
-    fn saved_recordings_require_distinct_targets_and_chords_per_owner() {
-        use resonance_content::input::ArteBinding;
-        let (data, _, mut party) = fixture();
-        party.members[0].techniques.insert(arte(10));
-        party.members[1].techniques.insert(arte(10));
-        let chord = InputChord(vec![
-            PhysicalInput::Key("Enter".into()),
-            PhysicalInput::Key("ArrowUp".into()),
-        ]);
-        party
-            .assign_arte_binding(0, arte(10), chord.clone())
-            .unwrap();
-        party.validate(&data).unwrap();
-        party.members[0].arte_bindings.push(ArteBinding {
-            caster: None,
-            technique: arte(10),
-            chord: InputChord(vec![PhysicalInput::Key("F11".into())]),
-        });
-        assert!(
-            party
-                .validate(&data)
-                .unwrap_err()
-                .to_string()
-                .contains("arte assignment")
-        );
-        party.members[0].arte_bindings.pop();
-        party.members[0].arte_bindings.push(ArteBinding {
-            caster: Some(character(2)),
-            technique: arte(10),
-            chord: InputChord(chord.0.into_iter().rev().collect()),
-        });
-        assert!(party.validate(&data).is_err());
-        party.members[0].arte_bindings[1].chord =
-            InputChord(vec![PhysicalInput::Key("F11".into())]);
-        party.validate(&data).unwrap();
-        party.members[1].techniques.remove(&arte(10));
-        assert!(party.validate(&data).is_err());
     }
 }

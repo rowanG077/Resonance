@@ -1,12 +1,11 @@
 use super::{TILE_COLUMNS, TILE_ROWS, TILE_SIZE, WORLD_DEPTH, WORLD_WIDTH};
-use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
+use crate::prelude::*;
 
 pub use symphonia_constants::WorldId as World;
 
 /// Canonical map coordinates increase east/south. Height is independent of the
 /// map. Construction and deserialization reject nonfinite positions.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy, PartialEq)]
 #[serde(try_from = "[f32; 3]", into = "[f32; 3]")]
 pub struct Position([f32; 3]);
 impl TryFrom<[f32; 3]> for Position {
@@ -22,10 +21,10 @@ impl From<Position> for [f32; 3] {
 }
 impl Position {
     pub fn from_map(mut point: [f32; 3]) -> Result<Self> {
-        ensure!(
-            point.iter().all(|v| v.is_finite()),
-            "nonfinite world position"
-        );
+        point
+            .iter()
+            .all(|v| v.is_finite())
+            .require("nonfinite world position")?;
         point[0] = wrap(point[0], WORLD_WIDTH);
         point[1] = wrap(point[1], WORLD_DEPTH);
         Ok(Self(point))
@@ -111,10 +110,8 @@ pub struct TileCoordinate {
 }
 impl TileCoordinate {
     pub fn new(column: u8, row: u8) -> Result<Self> {
-        ensure!(
-            usize::from(column) < TILE_COLUMNS && usize::from(row) < TILE_ROWS,
-            "invalid world tile coordinate"
-        );
+        (usize::from(column) < TILE_COLUMNS && usize::from(row) < TILE_ROWS)
+            .require("invalid world tile coordinate")?;
         Ok(Self { column, row })
     }
     pub fn column(self) -> u8 {
@@ -143,14 +140,13 @@ mod tests {
         let northwest = Position::from_map([0., 0., 250.])?;
         assert_eq!(northwest.plane(), [-3200., 3200., 250.]);
         let across = northwest.translated([-1., 1., 0.])?;
-        assert_eq!(across.map(), [76799., 57599., 250.]);
-        assert_eq!(across.tile(), TileCoordinate::new(11, 8)?);
-        assert_eq!(northwest.displacement_to(across), [-1., 1.]);
-        assert_eq!(across.translated([1., -1., 0.])?, northwest);
-        assert_eq!(northwest.tile().neighbor([-1, -1]), across.tile());
-        assert_eq!(
-            Position::from_map([-0.000001, -0.000001, 0.])?.tile(),
-            northwest.tile()
+        crate::observe!("wrapping across the map boundary";
+            across.map() => [76799., 57599., 250.];
+            across.tile() => TileCoordinate::new(11, 8)?;
+            northwest.displacement_to(across) => [-1., 1.];
+            across.translated([1., -1., 0.])? => northwest;
+            northwest.tile().neighbor([-1, -1]) => across.tile();
+            Position::from_map([-0.000001, -0.000001, 0.])?.tile() => northwest.tile();
         );
         for point in [
             [f32::NAN, 0., 0.],

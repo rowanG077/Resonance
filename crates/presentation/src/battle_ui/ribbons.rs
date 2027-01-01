@@ -100,6 +100,7 @@ impl State {
     }
 
     /// Batches use the solid surface, dialogue font, and existing battle font atlas.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
         &mut self,
         input: Input,
@@ -108,15 +109,15 @@ impl State {
         frame: &BattleFrame,
         order_label: &str,
         bounds: [f32; 4],
-    ) -> Result<[Batch; 3]> {
-        let [mut panels, mut labels, mut arrows] = std::array::from_fn(|_| Batch::default());
+        [panels, labels, arrows]: &mut [HudLayer; 3],
+    ) -> Result<()> {
         if frame.recognized_result.is_some() {
             *self = Self::default();
-            return Ok([panels, labels, arrows]);
+            return Ok(());
         }
         opening_roster(
-            &mut panels,
-            &mut labels,
+            panels,
+            labels,
             font,
             enemies,
             frame,
@@ -139,9 +140,9 @@ impl State {
             } else {
                 PRESET_BACKDROP
             };
-            backdrop(&mut panels, [x, 348., width + 20., 14.], [color; 4], 4., 0.);
+            backdrop(panels, [x, 348., width + 20., 14.], [color; 4], 4., 0.);
             label(
-                &mut labels,
+                labels,
                 font,
                 order_label,
                 [x + 22., 334.],
@@ -149,33 +150,25 @@ impl State {
                 WHITE,
             )?;
             if (self.phase / 8).is_multiple_of(2) {
-                for (omitted, rect, uv) in [
-                    (
-                        QuickOrder::Cancel,
-                        [x + (width / 2.).trunc(), 360., 32., 20.],
-                        [224., 64., 248., 48.],
-                    ),
-                    (
-                        QuickOrder::UpperPreset,
-                        [x + (width / 2.).trunc(), 316., 32., 20.],
-                        [224., 48., 248., 64.],
-                    ),
-                    (
-                        QuickOrder::LeftPreset,
-                        [x, 334., 20., 28.],
-                        [208., 48., 192., 72.],
-                    ),
-                    (
-                        QuickOrder::RightPreset,
-                        [x + width, 334., 20., 28.],
-                        [192., 48., 208., 72.],
-                    ),
-                ] {
+                use QuickOrder::*;
+                let middle = x + (width / 2.).trunc();
+                let mut arrow = |omitted, [x, y, w, h]: [f32; 4], uv| {
                     if input.order != omitted {
-                        let [x, y, w, h] = rect;
                         arrows.quad([x, y, x + w, y + h], uv, hud_color(WHITE));
                     }
-                }
+                };
+                arrow(Cancel, [middle, 360., 32., 20.], [224., 64., 248., 48.]);
+                arrow(
+                    UpperPreset,
+                    [middle, 316., 32., 20.],
+                    [224., 48., 248., 64.],
+                );
+                arrow(LeftPreset, [x, 334., 20., 28.], [208., 48., 192., 72.]);
+                arrow(
+                    RightPreset,
+                    [x + width, 334., 20., 28.],
+                    [192., 48., 208., 72.],
+                );
             }
         }
         if enemies_x < ENEMY_HIDDEN {
@@ -186,37 +179,22 @@ impl State {
                     .map(|enemy| enemy.group)
             });
             let mut y = 354.;
-            let groups: Vec<_> = (0..enemy_group_count(enemies))
-                .filter(|&group| {
-                    enemies.iter().any(|e| {
-                        usize::from(e.group) == group
-                            && frame.actors[e.actor.index()].available()
-                            && frame.actors[e.actor.index()].hp > 0
-                    })
-                })
-                .collect();
-            let page = selected_group
-                .and_then(|selected| groups.iter().position(|&g| g == usize::from(selected)))
+            // First living member names each group, in formation order.
+            let living = combat::living_groups(enemies, frame, None).map(|(enemy, _)| enemy);
+            let page = living
+                .clone()
+                .position(|e| Some(e.group) == selected_group)
                 .unwrap_or(0)
                 / 4;
-            for &group in groups.iter().skip(page * 4).take(4) {
-                let Some(enemy) = enemies.iter().find(|enemy| {
-                    usize::from(enemy.group) == group
-                        && frame
-                            .actors
-                            .get(enemy.actor.index())
-                            .is_some_and(|actor| actor.available() && actor.hp > 0)
-                }) else {
-                    continue;
-                };
+            for enemy in living.skip(page * 4).take(4) {
                 backdrop(
-                    &mut panels,
+                    panels,
                     [enemies_x - 8., y, 256., 12.],
                     ENEMY_BACKDROP,
                     3.,
                     4.,
                 );
-                let color = if selected_group.map(usize::from) == Some(group) {
+                let color = if selected_group == Some(enemy.group) {
                     let wave = ((self.phase.wrapping_mul(8) % 360) as f32 + input.fraction * 8.)
                         .to_radians()
                         .sin();
@@ -226,7 +204,7 @@ impl State {
                     WHITE
                 };
                 label(
-                    &mut labels,
+                    labels,
                     font,
                     &enemy.name,
                     [enemies_x + 8., y - 10.],
@@ -236,7 +214,7 @@ impl State {
                 y -= 24.;
             }
         }
-        Ok([panels, labels, arrows])
+        Ok(())
     }
 }
 
@@ -255,10 +233,7 @@ fn opening_roster(
     const FADE: u64 = 40;
     // Skip ordinary combat frames without traversing the formation.
     if frame.update >= HOLD + FADE + STAGGER * enemies.len() as u64
-        || !enemies.iter().any(|e| {
-            let actor = &frame.actors[e.actor.index()];
-            actor.available() && actor.hp > 0
-        })
+        || !enemies.iter().any(|e| e.alive(frame))
     {
         return Ok(());
     }
@@ -289,13 +264,7 @@ fn opening_roster(
                     [20., 26.],
                     spacing,
                     |[left, top, _, bottom], uv| {
-                        party::slanted_quad(
-                            labels,
-                            [left, top, left + 22., bottom],
-                            uv,
-                            8.,
-                            [WHITE; 4],
-                        );
+                        labels.slanted([left, top, left + 22., bottom], uv, 8., [WHITE; 4]);
                     },
                 )
             };
@@ -318,34 +287,31 @@ fn label(
     size: [f32; 2],
     color: [u8; 4],
 ) -> Result<()> {
-    for (offset, color) in [(1., SHADOW), (0., color)] {
-        command_strip::label(
-            batch,
-            font,
-            value,
-            [x + offset, y + offset],
-            size,
-            size[0],
-            0.,
-            [color; 2],
-        )?;
-    }
-    Ok(())
+    batch.shadowed(
+        font,
+        value,
+        [x, y],
+        (size, text::Advance::Dialogue(size[0]), 0.),
+        (1., SHADOW),
+        [color; 2],
+    )
 }
 
 fn backdrop(batch: &mut Batch, [x, y, w, h]: [f32; 4], colors: [[u8; 4]; 4], edge: f32, skew: f32) {
-    party::backdrop(batch, [x, y, x + w, y + h], colors, edge, skew);
+    batch.backdrop([x, y, x + w, y + h], colors, edge, skew);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::battle::fixtures::actor_id;
+    use resonance_content::observe;
 
     #[test]
     #[ignore = "requires the dialogue font"]
     fn opening_names_group_the_starting_enemies_and_leave_in_order() -> Result<()> {
         let font = fixtures::dialogue_font()?;
-        let mut actor = fixtures::actor(Default::default());
+        let mut actor = fixtures::actor();
         actor.side = Side::Enemy;
         let mut enemies = Vec::new();
         for (slot, (name, group)) in [
@@ -359,7 +325,7 @@ mod tests {
         .enumerate()
         {
             enemies.push(EnemyHud {
-                actor: ActorId::from_index(slot)?,
+                actor: actor_id(slot),
                 group,
                 name: name.into(),
                 icon: None,
@@ -388,8 +354,8 @@ mod tests {
             let [u, v, _, _] = font.glyphs[&c].rect;
             [u as f32, v as f32]
         });
-        assert!(initial.uv.iter().step_by(4).copied().eq(glyphs));
-        let glyph_x = |index: usize| initial.positions[index * 4 + 3][0] + 320.;
+        assert!(initial.iter().map(|q| q.uv[0]).eq(glyphs));
+        let glyph_x = |index: usize| initial[index].positions[3][0] + 320.;
         let second_row = "Black Bat2".len();
         for (start, name) in [(0, "Black Bat"), (second_row, "Cardinal Knight")] {
             let width = bitmap_text::width(&font, name, 20., bitmap_text::Spacing::Font)?;
@@ -402,17 +368,16 @@ mod tests {
         );
         frame.update = 121;
         let (_, leaving) = draw(&frame)?;
-        assert_eq!(leaving.positions[0][0], initial.positions[0][0] + 28.);
-        assert_eq!(
-            leaving.positions[4 * second_row],
-            initial.positions[4 * second_row]
+        observe!(
+            leaving[0].positions[0][0] => initial[0].positions[0][0] + 28.,
+            leaving[second_row].positions[0] => initial[second_row].positions[0],
         );
         frame.update = 168;
-        assert!(draw(&frame)?.0.indices.is_empty());
+        assert!(draw(&frame)?.0.is_empty());
         frame.update = 10;
         frame.actors.iter_mut().for_each(|actor| actor.hp = 0);
         let (panels, labels) = draw(&frame)?;
-        assert!(panels.indices.is_empty() && labels.indices.is_empty());
+        assert!(panels.is_empty() && labels.is_empty());
         Ok(())
     }
 
@@ -435,8 +400,7 @@ mod tests {
             input.tick = tick;
             state.advance(input, 13);
         }
-        assert_eq!(state.presented, [-224., 512.]);
-        assert_eq!(state.sample(0.5), [-216., 504.]);
+        observe!(state.presented => [-224., 512.], state.sample(0.5) => [-216., 504.]);
         for tick in 12..=25 {
             input.tick = tick;
             state.advance(input, 13);

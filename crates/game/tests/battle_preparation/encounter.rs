@@ -1,13 +1,16 @@
-use super::{native_key, opening_options, opening_setup};
+use super::{ColdEncounter, native_key, opening_options, opening_setup};
 use anyhow::{Context, Result};
-use resonance_content::menu_data::MenuData;
+use resonance_content::Required;
+use resonance_content::menu_data::{
+    CUSTOMIZE_PATH, FIGURINES_PATH, MANUAL_PATH, RENAME_PATH, SYNOPSIS_PATH,
+};
 
 #[test]
 #[ignore = "requires current opening battle publications; CPU preparation only"]
 fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generation() -> Result<()> {
     use resonance_battle::Sound;
     use resonance_content::battle_victory::{LINEUPS, Lineups};
-    use resonance_events::{battle::DefeatPolicy, party::Party};
+    use resonance_events::battle::DefeatPolicy;
     use resonance_game::battle::encounter::PrepareOptions;
     use std::sync::Arc;
 
@@ -21,46 +24,34 @@ fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generatio
     let open = || super::common::mod_library("projectile generation", modification.path());
     let library = open()?;
     library.document::<Lineups>(LINEUPS)?.validate()?;
-    let retained = resonance_content::preparation::capture(
-        &library,
-        &[],
-        || false,
-        resonance_content::diagnostics::Diagnostics::new(true),
-    )?;
-    let mut menus: MenuData = resonance_content::menu_data::MenuData::load(&retained)?;
-    let mut data = resonance_content::session::SessionData::load(&retained)?;
+    let mut fixture = ColdEncounter::from_library(&library)?;
+    let retained = &fixture.files;
+    let menus = Arc::make_mut(&mut Arc::make_mut(&mut fixture.session).rules);
     menus.presentation.world_map = None;
+    menus.presentation.monsters = None;
     assert!(menus.validate().is_err());
     menus.validate_gameplay()?;
-    data.rules = Some(Arc::new(menus.clone()));
-    let mut party = Party::new(&data, Default::default()).map_err(anyhow::Error::msg)?;
-    party.formation = super::native_members(&retained, &[1, 2, 3])?;
-    party.field_leader = party.formation.first().cloned();
+    let mut party = fixture.party(&[1, 2, 3])?;
     for (index, level) in [(0, 3), (1, 1), (2, 2)] {
         party
-            .raise_level(&data, index, level, None, || 7)
+            .raise_level(&fixture.session, index, level, None, || 7)
             .map_err(anyhow::Error::msg)?;
     }
 
-    let mut invalid = menus.clone();
-    let zombie = native_key::<resonance_content::monster::Monster>(&retained, 36)?;
-    invalid
-        .presentation
+    let mut invalid = fixture.session.as_ref().clone();
+    let zombie = native_key::<resonance_content::monster::Monster>(retained, 36)?;
+    Arc::make_mut(&mut invalid.rules)
         .monsters
-        .as_mut()
-        .unwrap()
-        .records
         .get_mut(&zombie)
         .context("missing Zombie")?
         .statistics
         .clear();
     assert!(
         super::capture_fixture(
-            &retained,
+            retained,
             &invalid,
-            &data,
             &party,
-            opening_setup(&retained, 1, DefeatPolicy::GameOver)?,
+            opening_setup(retained, 1, DefeatPolicy::GameOver)?,
         )
         .is_err(),
         "selected enemy data must still validate"
@@ -74,115 +65,65 @@ fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generatio
                     Default::default()
                 },
                 colette_state: if formation == 2 { 1000 } else { 0 },
-                ..opening_options(&retained, 0x2345)?
+                ..opening_options(retained, 0x2345)?
             })
         };
-        let (assets, prepared) = super::prepare_encounter(
-            &retained,
-            &menus,
-            &data,
-            &party,
-            opening_setup(&retained, formation, DefeatPolicy::GameOver)?,
-            options()?,
-        )?;
+        let (mut assets, prepared) =
+            fixture.prepare_with(&party, formation, DefeatPolicy::GameOver, options()?)?;
 
         for path in [
-            resonance_content::menu_data::MANUAL_PATH,
-            resonance_content::menu_data::FIGURINES_PATH,
-            resonance_content::menu_data::SYNOPSIS_PATH,
-            resonance_content::menu_data::CUSTOMIZE_PATH,
-            resonance_content::menu_data::RENAME_PATH,
+            MANUAL_PATH,
+            FIGURINES_PATH,
+            SYNOPSIS_PATH,
+            CUSTOMIZE_PATH,
+            RENAME_PATH,
         ] {
             assert!(
                 !assets.files.contains_key(path),
                 "encounter captured unrelated menu page {path}"
             );
         }
-        let audio = super::audio_catalogue(&assets.files)?;
+        let audio = &assets.audio;
         let sound = |request| -> Result<_> {
-            match request {
-                Sound::Cue(index) => {
-                    anyhow::ensure!(
-                        audio
-                            .bindings
-                            .sounds
-                            .find(u32::from(index))
-                            .is_some_and(|key| audio
-                                .sounds
-                                .get(key)
-                                .is_ok_and(|sound| sound.effect_file().is_some())),
-                        "unpublished battle cue {index}"
-                    );
-                }
-                Sound::Stream(index) => {
-                    anyhow::ensure!(
-                        audio
-                            .bindings
-                            .voices
-                            .find(u32::from(index))
-                            .is_some_and(|key| audio
-                                .sounds
-                                .get(key)
-                                .is_ok_and(|sound| sound.voice().is_some())),
-                        "unpublished battle voice {index}"
-                    );
-                }
-                Sound::Named(handle) => {
-                    let key = audio.sounds.key(handle as usize)?;
-                    anyhow::ensure!(
-                        audio
-                            .sounds
-                            .get(key)
-                            .is_ok_and(|sound| sound.effect_file().is_some())
-                            || audio
-                                .sounds
-                                .get(key)
-                                .is_ok_and(|sound| sound.voice().is_some()),
-                        "unpublished named battle sound {key}"
-                    );
-                }
+            let key = match request {
+                Sound::Cue(index) => audio.bindings.sounds.target(index.into())?,
+                Sound::Stream(index) => audio.bindings.voices.target(index.into())?,
+                Sound::Named(handle) => audio.sounds.key(handle as usize)?,
             };
+            let source = audio.sounds.get(key)?;
+            let valid = match request {
+                Sound::Cue(_) => source.is_effect(),
+                Sound::Stream(_) => source.voice().is_some(),
+                Sound::Named(_) => source.is_effect() || source.voice().is_some(),
+            };
+            valid.require_with(|| format!("unpublished battle sound {request:?} ({key})"))?;
             Ok(Some(request))
         };
         if formation == 1 {
-            let mut changed = menus.clone();
-            changed.items.clear();
+            Arc::make_mut(&mut assets.menus).items = Default::default();
             let error = assets
-                .prepare(&changed, options()?, sound)
+                .prepare(options()?, sound)
                 .err()
                 .expect("changed selected equipment must be checked before deriving stats");
             assert!(error.to_string().contains("missing equipped item"));
+            assets.menus = fixture.session.rules.clone();
         }
         assert_eq!(prepared.characters, party.formation);
-        assert_eq!(
-            prepared
-                .core
-                .models()
-                .unwrap()
-                .definition(resonance_battle::ActorId::from_index(1)?)
-                .context("missing Colette model")?
-                .forced_eye_frame,
-            (formation == 2).then_some(15),
+        let models = prepared.core.models().unwrap();
+        let body = |slot| -> Result<_> {
+            let actor = resonance_battle::ActorId::from_index(slot)?;
+            let definition = models
+                .definition(actor)
+                .with_context(|| format!("missing model for actor {slot}"))?;
+            let render = super::render_model(&prepared, definition.resource)?;
+            Ok((definition, render))
+        };
+        let (colette, render) = body(1)?;
+        observe!("Colette story state";
+            colette.forced_eye_frame => (formation == 2).then_some(15);
+            prepared.results.formation => native_key(retained, u32::from(formation))?;
         );
-        assert_eq!(
-            prepared.results.formation,
-            native_key::<resonance_content::battle_rules::Formation>(
-                &retained,
-                u32::from(formation)
-            )?
-        );
-        let colette = prepared
-            .core
-            .models()
-            .unwrap()
-            .definition(resonance_battle::ActorId::from_index(1)?)
-            .context("missing Colette model")?;
-        let body = prepared
-            .models
-            .iter()
-            .find(|body| body.resource == colette.resource)
-            .context("missing Colette render model")?;
-        let part = &body.parts[0];
+        let part = &render.parts[0];
         let crystal = part
             .scene
             .appearance
@@ -200,22 +141,11 @@ fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generatio
                     .is_some_and(|binding| binding.texture == crystal)
             })
             .context("missing crystal material")?;
-        assert_eq!(
-            part.uv_offsets[material][1],
-            if formation == 2 { 0.5 } else { 0.75 }
+        observe!("material UV offset";
+            part.uv_offsets[material][1] => if formation == 2 { 0.5 } else { 0.75 };
+            prepared.results.enemies.len() => usize::from(formation);
         );
-        assert_eq!(prepared.results.enemies.len(), usize::from(formation));
-        let lloyd = prepared
-            .core
-            .models()
-            .unwrap()
-            .definition(resonance_battle::ActorId::from_index(0)?)
-            .context("missing Lloyd model")?;
-        let body = prepared
-            .models
-            .iter()
-            .find(|body| body.resource == lloyd.resource)
-            .context("missing Lloyd render model")?;
+        let (_, body) = body(0)?;
         let bandage = body
             .skeleton
             .bones
@@ -228,7 +158,7 @@ fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generatio
             "battle appearance must preserve the story's uncovered Exsphere"
         );
         let first = prepared.core;
-        let second = assets.prepare(&menus, options()?, sound)?.core;
+        let second = assets.prepare(options()?, sound)?.core;
         assert_eq!(first.snapshot(), second.snapshot());
         assert_eq!(first.actors().len(), 3 + usize::from(formation));
         // The held snapshot must not consume one of the registered world visits.
@@ -237,12 +167,10 @@ fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generatio
         assert_eq!(first.random_state(), seed);
         std::fs::write(&path, b"false")?;
         // Replay uses the admitted generation despite a corrupt selected source.
-        let replay = assets.prepare(&menus, options()?, sound)?.core;
-        assert_eq!(first.snapshot(), replay.snapshot());
-        assert!(
-            retained
-                .read(resonance_content::battle_projectile::PATH)
-                .is_ok()
+        let replay = assets.prepare(options()?, sound)?.core;
+        observe!("deterministic replay";
+            first.snapshot() => replay.snapshot();
+            retained.read(resonance_content::battle_projectile::PATH).is_ok();
         );
     }
     // A fresh capture still rejects a broken required document.

@@ -1,4 +1,5 @@
-use crate::{ActionId, ActorId, Battle, Cue, SpellSlot, TechniqueTarget};
+use crate::{ActionId, ActorId, Battle, Cue, Ex, SpellSlot, TechniqueTarget};
+use crate::{ActionKey, CastPhase, CastReleasePose, Control, VoicePriority};
 use anyhow::{Context, Result};
 
 #[derive(Debug, Clone)]
@@ -8,11 +9,11 @@ pub struct SpellChargeDefinition {
 }
 
 impl Battle {
-    pub(crate) fn spell_target(&self, actor: ActorId, action: crate::ActionKey) -> ActorId {
+    pub(crate) fn spell_target(&self, actor: ActorId, action: ActionKey) -> ActorId {
         self.aimed_target(
             actor,
             self.spell_aim(actor, action),
-            self.runtime[actor.index()].target,
+            self.actors[actor].opponent(),
         )
     }
 
@@ -23,17 +24,17 @@ impl Battle {
         target: ActorId,
     ) -> ActorId {
         match aim {
-            TechniqueTarget::Ally => self.runtime[actor.index()].support_target,
+            TechniqueTarget::Ally => self.runtime[actor].support_target,
             TechniqueTarget::SelfTarget => actor,
             // An allied action can still release a spell at its owner's opponent.
-            _ if self.actors[target.index()].side == self.actors[actor.index()].side => {
-                self.runtime[actor.index()].target
+            _ if self.actors[target].side == self.actors[actor].side => {
+                self.actors[actor].opponent()
             }
             _ => target,
         }
     }
 
-    pub(crate) fn spell_aim(&self, actor: ActorId, action: crate::ActionKey) -> TechniqueTarget {
+    pub(crate) fn spell_aim(&self, actor: ActorId, action: ActionKey) -> TechniqueTarget {
         // The arte owns the aim even when its release also heals the caster or party.
         if let Some(arte) = self.prepared.technique(actor, action) {
             return arte.capabilities.target;
@@ -46,13 +47,12 @@ impl Battle {
     pub(crate) fn store_cast_requested(
         &mut self,
         actor: ActorId,
-        action: crate::ActionKey,
+        action: ActionKey,
     ) -> Result<bool> {
-        let index = actor.index();
-        if self.actors[index].stored_spell.is_some() {
+        if self.actors[actor].stored_spell.is_some() {
             return Ok(false);
         }
-        let Some(binding) = self.prepared.actor_setup[index]
+        let Some(binding) = self.prepared.actor_setup[actor]
             .spell_charge
             .as_ref()
             .filter(|binding| binding.enabled)
@@ -63,44 +63,30 @@ impl Battle {
             .prepared
             .casting(action)
             .context("stored cast is not prepared")?;
-        Ok(match self.actors[index].control {
-            crate::Control::Manual | crate::Control::SemiAuto => {
-                self.cast_inputs[self.actors[index].control_slot.index()].attack
+        Ok(match self.actors[actor].control {
+            Control::Manual | Control::SemiAuto => {
+                self.cast_inputs[self.actors[actor].control_slot.index()].attack
             }
-            crate::Control::Auto => {
+            Control::Auto => {
                 cast.threat.is_some_and(|threat| threat.offensive)
                     && binding.automatic
                     && self.random.next_u16() & 1 != 0
             }
-            crate::Control::Enemy => false,
+            Control::Enemy => false,
         })
     }
 
-    pub(crate) fn store_committed_cast(
-        &mut self,
-        actor: ActorId,
-        action: crate::ActionKey,
-        cues: &mut Vec<Cue>,
-    ) {
-        let index = actor.index();
-        cues.push(Cue::Casting {
-            source: None,
-            actor,
-            action,
-            phase: crate::CastPhase::Stored,
-        });
-        self.actors[index].casting_state.previous_spell = Some(action);
-        self.actors[index].stored_spell = Some(action);
-        let owner = &self.actors[index];
-        cues.push(Cue::ExSkillLabel {
+    pub(crate) fn store_committed_cast(&mut self, actor: ActorId, action: ActionKey) {
+        self.cues.push(CastPhase::Stored.cue(actor, action, None));
+        let owner = &mut self.actors[actor];
+        owner.casting_state.previous_spell = Some(action);
+        owner.stored_spell = Some(action);
+        self.cues.push(Cue::ExSkillLabel {
             actor,
             position: owner.condition_label_origin(),
         });
-        self.stop_voice(actor, crate::VoicePriority::Action, cues);
-        if self.has_pending_item(actor)
-            || self.cast_command_changed(actor, action)
-            || self.special_guard_threat_pending(actor)
-        {
+        self.stop_voice(actor, VoicePriority::Action);
+        if self.cast_interrupted(actor, action) {
             self.clear_cast_memory(actor);
         }
     }
@@ -110,32 +96,30 @@ impl Battle {
         &mut self,
         parent: ActionId,
         actor: ActorId,
-        cues: &mut Vec<Cue>,
     ) -> Result<()> {
-        let index = actor.index();
-        let Some(action) = self.actors[index].stored_spell else {
+        let Some(action) = self.actors[actor].stored_spell else {
             return Ok(());
         };
         if self.phase() == crate::BattlePhase::Combat
             && !self.spell_active(actor, SpellSlot::Primary)
-            && self.dispatch_spell(actor, action, SpellSlot::Primary, Some(parent), cues)?
+            && self.dispatch_spell(actor, action, SpellSlot::Primary, Some(parent))?
         {
-            self.actors[index].casting_state.power_percent = 100;
-            self.actors[index].stored_spell = None;
+            self.actors[actor].casting_state.power_percent = 100;
+            self.actors[actor].stored_spell = None;
         }
         Ok(())
     }
 
     /// Aerial Spell and Spell Revenge skip the chant and admit a new cast here.
     /// Spirit entry needs the primary slot, even for a basic spell.
-    pub(crate) fn secondary_spell_ready(&self, actor: ActorId, action: crate::ActionKey) -> bool {
+    pub(crate) fn secondary_spell_ready(&self, actor: ActorId, action: ActionKey) -> bool {
         !self.spell_active(actor, SpellSlot::Secondary)
             && !self.prepared.is_spirit_summon(action)
             && self
                 .learned_technique(actor, action)
                 .is_some_and(|command| {
                     self.prepared
-                        .meets_activation_requirements(&self.actors[actor.index()], command)
+                        .meets_activation_requirements(&self.actors[actor], command)
                 })
     }
 
@@ -143,10 +127,9 @@ impl Battle {
     pub(crate) fn dispatch_spell(
         &mut self,
         actor: ActorId,
-        action: crate::ActionKey,
+        action: ActionKey,
         slot: SpellSlot,
         parent: Option<ActionId>,
-        cues: &mut Vec<Cue>,
     ) -> Result<bool> {
         let casting = self
             .prepared
@@ -154,44 +137,32 @@ impl Battle {
             .context("spell release requires a casting action")?;
         let release = casting.release.clone();
         let phase = if release.transition_ticks > 0 {
-            crate::CastPhase::SceneOpening
+            CastPhase::SceneOpening
         } else {
-            crate::CastPhase::Released
+            CastPhase::Released
         };
         let release_pose = casting.release_pose;
         let release_voice = casting.release_voice;
         let target = self.spell_target(actor, action);
         if let Some(summon) = &release.summon {
+            let entry = crate::SummonEntryDefinition {
+                effect: summon.timeline.entry_effect,
+                sound: summon.timeline.entry_sound,
+            };
             if slot != SpellSlot::Primary
-                || !self.begin_summon_entry(summon.entry, release, actor, target, parent, cues)?
+                || !self.begin_summon_entry(entry, release, actor, target, parent)?
             {
                 return Ok(false);
             }
         } else {
-            let Some(id) = self.release_volley(release, actor, target, slot, parent, cues)? else {
+            let Some(id) = self.release_volley(release, actor, target, slot, parent)? else {
                 return Ok(false);
             };
             let volley = self.volleys.get_mut(&id).unwrap();
-            if let (
-                Some(parent),
-                crate::CastReleasePose::Scene {
-                    opening,
-                    release,
-                    release_loop_start,
-                    at,
-                },
-            ) = (parent, release_pose)
-            {
-                volley.cast_pose = Some(crate::release::CastPoseTransition {
-                    parent,
-                    action,
-                    opening: opening.map(|pose| pose.motion),
-                    release,
-                    release_loop_start,
-                    at,
-                });
+            if matches!(release_pose, CastReleasePose::Scene { .. }) {
+                volley.cast_pose = parent.map(|id| (id, action));
             }
-            if phase == crate::CastPhase::SceneOpening {
+            if phase == CastPhase::SceneOpening {
                 volley.scene_action = Some(crate::release::SceneAction {
                     key: action,
                     emit_release: volley.cast_pose.is_none(),
@@ -201,44 +172,31 @@ impl Battle {
         if slot == SpellSlot::Secondary {
             self.spend_cast_overlimit(actor, action)?;
         }
-        cues.push(Cue::Casting {
-            source: parent,
-            actor,
-            action,
-            phase,
-        });
+        self.cues.push(phase.cue(actor, action, parent));
         if let Some(sound) = release_voice {
-            cues.push(Cue::Voice {
-                timing: Default::default(),
+            self.cues.push(self.actors[actor].voice(
                 actor,
-                action: parent,
                 sound,
-                priority: crate::VoicePriority::Action,
-                position: self.actors[actor.index()].audio_position(),
-                centered: false,
-            });
+                VoicePriority::Action,
+                parent,
+                false,
+                Default::default(),
+            ));
         }
         Ok(true)
     }
 
-    pub(crate) fn try_spell_revenge(
-        &mut self,
-        actor: ActorId,
-        inputs: &[crate::ControlInput],
-        cues: &mut Vec<Cue>,
-    ) -> Result<()> {
-        let index = actor.index();
-        let reaction = &self.actors[index].reaction;
-        if !self.actors[index].equipment.spell_revenge
+    pub(crate) fn try_spell_revenge(&mut self, input: crate::ControlInput) -> Result<()> {
+        let actor = input.actor;
+        let reaction = &self.actors[actor].reaction;
+        if !self.actors[actor].has_ex(Ex::SpellRevenge)
             || reaction.spell_revenge_used
             || reaction.recoil.kind == crate::RecoilKind::Normal
         {
             return Ok(());
         }
-        let Some(command) = inputs
-            .iter()
-            .find(|input| input.actor == actor)
-            .and_then(|input| input.assigned_arte)
+        let Some(command) = input
+            .assigned_arte
             .and_then(|id| self.prepared_technique(actor, id))
         else {
             return Ok(());
@@ -250,9 +208,9 @@ impl Battle {
         {
             return Ok(());
         }
-        if self.dispatch_spell(actor, action, SpellSlot::Secondary, None, cues)? {
-            self.actors[index].casting_state.power_percent = 100;
-            self.actors[index].reaction.spell_revenge_used = true;
+        if self.dispatch_spell(actor, action, SpellSlot::Secondary, None)? {
+            self.actors[actor].casting_state.power_percent = 100;
+            self.actors[actor].reaction.spell_revenge_used = true;
         }
         Ok(())
     }

@@ -178,22 +178,20 @@ impl GameWorld {
         self.reap_cancelled_door_exit();
         self.resource_requests
             .retain(|request| request.operation.is_pending());
-        self.authored_actors.retain(|handle, id| {
-            self.actors
-                .get(id)
-                .is_some_and(|actor| actor.authored_handle == Some(*handle))
-        });
         self.actors
             .retain(|_, actor| actor.operation.as_ref().is_none_or(Operation::is_pending));
         self.fog_effects
             .retain(|_, effect| effect.operation.is_pending());
         self.station_transfers
             .retain(|transfer| transfer.operation.is_pending());
-        self.model_particles
+        self.effects
+            .model_particles
             .retain(|_, p| p.operation.as_ref().is_none_or(Operation::is_pending));
-        self.billboards
+        self.effects
+            .billboards
             .retain(|_, p| p.operation.as_ref().is_none_or(|op| !cancelled(op)));
-        self.refractions
+        self.effects
+            .refractions
             .retain(|_, p| p.operation.as_ref().is_none_or(|op| !cancelled(op)));
         for actor in self.actors.values_mut() {
             if actor

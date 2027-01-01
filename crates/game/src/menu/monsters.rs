@@ -9,13 +9,14 @@ impl Menu {
         let book = self
             .resources
             .as_ref()
-            .and_then(|resources| resources.data.presentation.monsters.as_ref());
+            .map(|r| &r.session.rules)
+            .filter(|data| data.presentation.monsters.is_some());
         self.checkpoint
             .iter()
             .flat_map(|_| &self.party().monsters)
             .filter(|(_, knowledge)| knowledge.seen)
             .filter_map(move |(key, knowledge)| {
-                let record = book?.records.get(key)?;
+                let record = book?.monsters.get(key).ok()?;
                 assert!(
                     usize::from(knowledge.variant) < record.statistics.len(),
                     "monster knowledge references an uncooked variant"
@@ -24,14 +25,15 @@ impl Menu {
             })
     }
 
-    pub(super) fn monster_entries(&self) -> Vec<(&Key, &Monster, &MonsterKnowledge)> {
-        let mut entries: Vec<_> = self.seen_monsters().collect();
-        entries.sort_by_key(|(key, record, _)| (record.number, *key));
-        entries
+    pub(super) fn monster_entries(
+        &self,
+    ) -> impl Iterator<Item = (&Key, &Monster, &MonsterKnowledge)> {
+        ordered(self.seen_monsters(), |(key, record, _)| {
+            (record.number, *key)
+        })
     }
     pub fn monster_records(&self) -> Vec<(&Monster, &MonsterKnowledge)> {
         self.monster_entries()
-            .into_iter()
             .map(|(_, record, knowledge)| (record, knowledge))
             .collect()
     }

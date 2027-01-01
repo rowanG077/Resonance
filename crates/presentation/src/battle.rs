@@ -1,48 +1,49 @@
 //! The battle scene borrows presentation while retaining the complete field owner.
+use crate::prelude::*;
 #[cfg(test)]
-use resonance_battle::TechniqueId;
-use symphonia_constants::CommonEffect;
-use symphonia_constants::{GlobalId, StoryFlag};
-use symphonia_script::scenario::known_global_address;
-pub(crate) mod appearance;
+use resonance_battle::{BattlePhase, TechniqueId};
 mod capture;
-mod event_models;
-mod feedback;
+#[cfg(test)]
+pub(crate) mod fixtures;
 pub(crate) mod input;
 mod interpolation;
 #[cfg(test)]
 pub(crate) mod menu_script;
 pub(crate) use interpolation::{continuous_camera, nearby};
-#[cfg(test)]
-mod oracle;
 pub(crate) mod prediction;
 mod rumble;
 mod transition;
-use anyhow::{Context as ContextExt, Result, ensure};
+use super::diagnostics::policy as diagnostics;
+use crate::{
+    battle_audio, battle_view, display, field_audio, field_ui, field_view, loading, materials,
+    new_game, transition_metrics,
+};
+use anyhow::{Context as ContextExt, Result};
 use bevy::{
     camera::{
-        RenderTarget, ScalingMode,
+        RenderTarget,
         visibility::{NoFrustumCulling, RenderLayers},
     },
     prelude::*,
 };
-use resonance_battle::{ActorId, Battle, BattleFrame, Side};
-use resonance_content::prepared::Files;
-use resonance_content::{menu_data::MenuData, session::SessionData};
+use field_ui::{BattleHud, HudTime};
+#[cfg(test)]
+use resonance_battle::Battle;
+use resonance_battle::{ActorId, BattleFrame, BattleResult, CameraPose, Side, VoiceActivity};
+use resonance_content::characters::Key as CharacterKey;
+use resonance_events::battle::DefeatPolicy;
 use resonance_events::{battle::Request, party::Party};
-use resonance_game::battle::{encounter, lifecycle, results};
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, atomic::Ordering},
-};
+use resonance_game::battle::feedback::Feedback as FeedbackResources;
+use resonance_game::battle::{Entry, Output, Simulation, command, encounter, lifecycle, results};
+use std::sync::atomic::Ordering;
 pub(crate) use transition::State as Shatter;
 
-pub(crate) fn camera_transform(camera: resonance_battle::CameraPose) -> Transform {
+pub(crate) fn camera_transform(camera: CameraPose) -> Transform {
     Transform::from_translation(camera.eye.into()).looking_at(camera.focus.into(), Vec3::Y)
 }
 
 /// Projection shared by battle HUD elements and positioned audio, in 640 × 480 pixels.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct ScreenProjection {
     view_from_world: bevy::math::Affine3A,
     focal_length: f32,
@@ -61,7 +62,7 @@ impl ScreenProjection {
     pub fn point_and_scale(&self, anchor: [f32; 3]) -> Option<([f32; 2], f32)> {
         let view = self.view_from_world.transform_point3(anchor.into());
         let depth = -view.z;
-        if !(super::battle_view::NEAR..=super::battle_view::FAR).contains(&depth) {
+        if !(battle_view::NEAR..=battle_view::FAR).contains(&depth) {
             return None;
         }
         let scale = self.focal_length / depth;
@@ -81,133 +82,84 @@ fn audio_camera(frame: &BattleFrame) -> Result<ScreenProjection> {
     ScreenProjection::new(frame).context("battle audio frame has no camera")
 }
 
-/// Field-owned inputs captured together before the preparation worker starts.
-pub(super) struct Entry {
-    pub snapshot: resonance_content::library::Snapshot,
-    pub party: Party,
-    pub setup: resonance_events::battle::Setup,
-    pub options: encounter::PrepareOptions,
-    pub data: Arc<SessionData>,
-    pub menus: Arc<MenuData>,
-    pub gameplay_random: resonance_events::GameplayRandom,
+fn capture_entry(
+    session: &new_game::Session,
+    request: &Request,
+    resident: &loading::Resident,
+) -> Result<Entry> {
+    let library = &session.data().namespace;
+    let (common, snapshot) = resident
+        .common
+        .snapshot(library.prepare(resident.diagnostics.clone(), &|| false))?;
+    Entry::capture(
+        &session.events,
+        request,
+        session.field_key().cloned(),
+        session.data().clone(),
+        snapshot,
+        common.and_then(|startup| startup.battle.clone()),
+    )
 }
 
-impl Entry {
-    /// Seed the private candidate. Only a completed battle publishes its draw.
-    fn capture(
-        session: &super::new_game::Session,
-        request: &resonance_events::battle::Request,
-        resident: &super::loading::Resident,
-    ) -> Result<Self> {
-        let events = session.events();
-        let party =
-            request.battle_party(events.world.party.as_ref().context("battle has no party")?);
-        let mut gameplay_random = events.world.gameplay_random;
-        let files = session.files();
-        let library = files
-            .library()
-            .context("battle requires a named content library")?;
-        let mut snapshot = match resident.common.get() {
-            Some(common) => library.snapshot_with(&common.files)?,
-            None => library.snapshot(),
-        };
-        use resonance_events::battle::Encounter;
-        let mut setup = request.setup.clone();
-        let mut selected = Vec::new();
-        for encounter in std::iter::once(&setup.encounter).chain(&request.additional_encounters) {
-            match encounter {
-                Encounter::Formation(id) => selected.push(id.clone()),
-                Encounter::Combined(ids) => selected.extend(ids.iter().cloned()),
-                Encounter::Pool(pool) => selected.push(
-                    snapshot
-                        .resource(pool)?
-                        .select(gameplay_random.next_u32())?,
-                ),
-            }
-        }
-        setup.encounter = if selected.len() == 1 {
-            Encounter::Formation(selected.remove(0))
-        } else {
-            Encounter::Combined(selected)
-        };
-        let options = encounter::PrepareOptions {
-            hunting_symbol: request.hunting_symbol.clone(),
-            event_flags: events.world.event_flags.clone(),
-            random_seed: gameplay_random.next_u64(),
-            field: session.field_key().cloned(),
-            world_music: events.memory().read(
-                known_global_address(GlobalId::WorldMusicBank),
-                symphonia_script::Width::S32,
-            )?,
-            story: events.memory().read(
-                known_global_address(GlobalId::Story),
-                symphonia_script::Width::S32,
-            )?,
-            colette_state: events.memory().read(
-                known_global_address(GlobalId::ColetteAngelProgress),
-                symphonia_script::Width::S32,
-            )?,
-            devils_arms_unlocked: events.world.event_flags.contains(&0x3fa),
-            victory_story_flags: [
-                StoryFlag::RegalFullNameRevealed,
-                StoryFlag::PreseaDefaultCostumeEnabled,
-            ]
-            .map(|flag| events.world.event_flags.contains(&flag.raw())),
-            overlimit_boost: party
-                .new_game_plus
-                .benefits
-                .contains(&resonance_content::grade::Benefit::IncreasedTension),
-        };
-        Ok(Self {
-            snapshot,
-            party,
-            setup,
-            options,
-            data: session.data().clone(),
-            menus: events
-                .resources()
-                .menu_data
-                .clone()
-                .context("battle has no menu data")?,
-            gameplay_random,
-        })
-    }
-}
+type Package =
+    Box<resonance_game::battle::Ready<battle_audio::Assets, Vec<field_ui::BattleEnemyHud>>>;
 
-pub(super) struct Package {
-    pub assets: Arc<encounter::Assets>,
-    pub scenery_models: BTreeMap<u8, resonance_game::battle::stage::Model>,
-    pub prepared: encounter::Prepared,
-    pub audio: Arc<super::battle_audio::Assets>,
-    pub party: Party,
-    pub menus: Arc<MenuData>,
-    pub data: Arc<SessionData>,
-    pub catalogue: Arc<resonance_content::arte::Catalogue>,
-    pub gameplay_random: resonance_events::GameplayRandom,
-    pub entry_seed: u64,
+fn prepare_entry(entry: Entry, resident: &loading::Resident) -> Result<loading::Task<Package>> {
+    loading::Task::cached(
+        format!(
+            "battle {:?}; field {:?}; seed {}",
+            entry.setup(),
+            entry.options().field,
+            entry.options().random_seed
+        ),
+        resident,
+        move |cache, diagnostics, stop| {
+            entry.prepare(diagnostics, stop, &mut cache.audio, enemy_hud)
+        },
+    )
 }
 
 #[derive(Resource)]
 pub(super) struct Owner {
     request: Request,
     phase: Phase,
-    input_tick: u32,
     publish_field: bool,
 }
 impl Owner {
+    fn failed_request(request: Request) -> Self {
+        Self {
+            request,
+            phase: Phase::Failed,
+            publish_field: false,
+        }
+    }
+
+    fn scene(&self) -> Option<&Scene> {
+        match &self.phase {
+            Phase::Scene(scene) => Some(scene),
+            _ => None,
+        }
+    }
+
+    fn scene_mut(&mut self) -> Option<&mut Scene> {
+        match &mut self.phase {
+            Phase::Scene(scene) => Some(scene),
+            _ => None,
+        }
+    }
+
     pub(super) fn capturing_arte_binding(&self) -> bool {
-        matches!(&self.phase, Phase::Scene(scene)
-            if scene.candidate.as_ref().is_some_and(results::Candidate::capturing_arte_binding))
+        self.scene()
+            .and_then(|scene| scene.sim.lifecycle.candidate())
+            .is_some_and(results::Candidate::capturing_arte_binding)
     }
 
     pub(crate) fn benchmark_counts(&self) -> Option<[u64; 8]> {
-        let Phase::Scene(scene) = &self.phase else {
-            return None;
-        };
-        let frame = scene.frame.as_ref()?;
+        let scene = self.scene().filter(|scene| scene.cameras.is_some())?;
+        let frame = &scene.frame;
         Some([
             frame.update,
-            u64::from(scene.core.ledger().combat_ticks),
+            u64::from(scene.sim.core.ledger().combat_ticks),
             frame
                 .actors
                 .iter()
@@ -215,7 +167,7 @@ impl Owner {
                 .count() as u64,
             frame.actors.iter().filter(|a| a.cast_releasing).count() as u64,
             frame.spell_origins.len() as u64,
-            scene.particles.len() as u64,
+            frame.particles.len() as u64,
             frame.projectiles.len() as u64,
             frame.actions.len() as u64,
         ])
@@ -236,7 +188,9 @@ impl Owner {
                 write!(
                     out,
                     "scene; state={:?}; published tick={:?}; seed={}",
-                    scene.state, scene.published_tick, scene.entry_seed
+                    scene.state,
+                    scene.published_tick(),
+                    scene.entry_seed
                 )?;
                 if let Some(error) = &scene.failure {
                     write!(out, "; failure={error:#}")?;
@@ -246,43 +200,40 @@ impl Owner {
         writeln!(
             out,
             "; input tick={}; setup={:?}",
-            self.input_tick, self.request.setup
+            self.scene().map_or(0, |scene| scene.source.tick),
+            self.request.setup
         )
     }
     pub(super) fn prompt_party(&self) -> Option<&resonance_events::party::Party> {
-        let Phase::Scene(scene) = &self.phase else {
-            return None;
-        };
-        scene
-            .candidate
-            .as_ref()
-            .map(|candidate| candidate.persistent_party())
+        Some(self.scene()?.sim.lifecycle.candidate()?.persistent_party())
     }
 
     /// The menu borrows its draft only while running the script. Presentation
     /// reads it from the candidate and animates on the same clock as the HUD.
     pub(super) fn menu_editor(&self) -> Option<(&resonance_game::menu::Menu, &Party, u32)> {
-        let Phase::Scene(scene) = &self.phase else {
-            return None;
-        };
-        if !self.presenting() || scene.lifecycle.event().is_some() || !uses_menu_canvas(scene) {
+        let scene = self.active_scene()?;
+        let page = scene.sim.lifecycle.command_page()?;
+        if scene.sim.lifecycle.event().is_some() || !page.frame.shared() {
             return None;
         }
-        let candidate = scene.candidate.as_ref()?;
-        let menu = candidate.editor()?;
-        let script = candidate.command_script()?;
+        let menu = page.candidate.editor()?;
+        let script = page.script;
         // A replacement strip can take over the entire display. A child
         // opened directly by the strip can itself be that replacement.
         if !script.themed() && script.instance != menu.script_instance() {
             return None;
         }
-        Some((menu, candidate.menu_party(), self.input_tick))
+        Some((menu, page.candidate.menu_party(), scene.source.tick))
     }
 
     pub(super) fn republish(&mut self) {
-        if let Phase::Scene(scene) = &mut self.phase {
-            scene.published_tick = None;
+        if let Some(scene) = self.scene_mut() {
+            scene.submitted = None;
         }
+    }
+
+    pub(super) fn preparing(&self) -> bool {
+        matches!(&self.phase, Phase::Loading(worker) if worker.is_running())
     }
 
     pub(super) fn failed(&self) -> bool {
@@ -290,53 +241,57 @@ impl Owner {
     }
 
     /// The submitted battle view can be shown while the opening camera is still held.
+    fn visible_scene(&self) -> Option<&Scene> {
+        self.scene().filter(|scene| {
+            matches!(scene.state, SceneState::Revealing | SceneState::Active)
+                && scene.menu_ready
+                && scene.failure.is_none()
+        })
+    }
+
+    fn active_scene(&self) -> Option<&Scene> {
+        self.scene().filter(|scene| scene.active())
+    }
+
     pub(crate) fn view_ready(&self) -> bool {
-        matches!(&self.phase, Phase::Scene(scene)
-            if matches!(scene.state, SceneState::Revealing | SceneState::Active)
-                && scene.menu_ready && scene.failure.is_none())
+        self.visible_scene().is_some()
     }
 
     pub(super) fn presenting(&self) -> bool {
-        matches!(&self.phase, Phase::Scene(scene) if scene.state == SceneState::Active
-            && scene.menu_ready && scene.failure.is_none())
+        self.active_scene().is_some()
     }
 
     pub(crate) fn event(&self) -> Option<&resonance_game::battle::event::Playback> {
-        match &self.phase {
-            Phase::Scene(scene) => scene.lifecycle.event(),
-            _ => None,
-        }
+        self.scene()?.sim.lifecycle.event()
     }
 
     #[cfg(all(test, feature = "preparation-trace"))]
     pub(crate) fn frame_update(&self) -> Option<u64> {
-        match &self.phase {
-            Phase::Scene(scene) => scene.frame.as_ref().map(|frame| frame.update),
-            _ => None,
-        }
+        let scene = self.scene()?;
+        (scene.cameras.is_some()).then_some(scene.frame.update)
     }
 
-    pub(super) fn model_particle_stats(&self) -> Option<super::battle_view::ModelParticleStats> {
-        match &self.phase {
-            Phase::Scene(scene) => Some(scene.view.model_particle_stats()),
-            _ => None,
-        }
+    pub(super) fn model_particle_stats(&self) -> Option<battle_view::ModelParticleStats> {
+        Some(self.scene()?.view.model_particle_stats())
     }
 }
 enum Phase {
-    Loading(super::loading::BattlePending),
+    Loading(loading::Task<Package>),
     Scene(Box<Scene>),
     Failed,
 }
 
-fn diagnostics(world: &World) -> resonance_content::diagnostics::Diagnostics {
-    super::diagnostics::policy(world)
+fn preparation_failed(world: &mut World, stage: &'static str, error: anyhow::Error) -> Phase {
+    if let Err(error) = diagnostics(world).report(stage, error) {
+        super::diagnostics::fatal(world, stage, error);
+    }
+    Phase::Failed
 }
 
 /// A missing mandatory battle input cannot produce a meaningful outcome. Keep
 /// the application usable without completing its caller or saving guessed state.
 fn finish_failed(world: &mut World, owner: Owner) {
-    super::transition_metrics::failed(world);
+    transition_metrics::failed(world);
     // manage() has removed this owner from the world. Preserve it before
     // recording the world or retiring the scene, including when logs are off.
     let context = owner.crash_context();
@@ -346,12 +301,7 @@ fn finish_failed(world: &mut World, owner: Owner) {
     if diagnostics(world).paranoid() {
         let request = owner.request.clone();
         retire(world, owner, false);
-        world.insert_resource(Owner {
-            request,
-            phase: Phase::Failed,
-            input_tick: 0,
-            publish_field: false,
-        });
+        world.insert_resource(Owner::failed_request(request));
         super::diagnostics::fatal(world, "battle", anyhow::anyhow!(context));
     } else {
         retire(world, owner, false);
@@ -361,58 +311,74 @@ fn finish_failed(world: &mut World, owner: Owner) {
     }
 }
 
+/// Menu visits can advance while a shared page holds BattleFrame::update.
+/// A recorder or a failed page can also change the candidate between visits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Source {
+    tick: u32,
+    edits: u64,
+}
+impl Source {
+    fn edit(&mut self) {
+        self.edits = self.edits.wrapping_add(1);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Submission {
+    source: Source,
+    interpolated: bool,
+}
+
 struct Scene {
-    view: super::battle_view::View,
-    hud: super::field_ui::BattleHud,
-    dialogue: Option<super::field_ui::DialogueOverlay>,
-    event_models: Option<event_models::State>,
-    game_over: Option<super::field_ui::GameOverArt>,
-    audio: Arc<super::battle_audio::Assets>,
-    settings: resonance_content::menu_data::CustomizeSettings,
-    core: Battle,
-    feedback: feedback::Feedback,
-    effects: resonance_battle::Effects,
-    particles: Vec<resonance_battle::ParticleFrame>,
-    lifecycle: lifecycle::Lifecycle,
-    candidate: Option<results::Candidate>,
-    characters: Vec<resonance_content::characters::Key>,
-    action_names: BTreeMap<resonance_battle::ActionKey, String>,
+    view: battle_view::View,
+    hud: BattleHud,
+    markers: Vec<field_ui::ActorMarkers>,
+    dialogue: Option<field_ui::DialogueOverlay>,
+    game_over: Option<field_ui::GameOverArt>,
+    audio: Arc<battle_audio::Assets>,
+    sim: Simulation,
+    characters: Vec<CharacterKey>,
     music: resonance_content::music::Key,
-    frame: Option<BattleFrame>,
-    published_tick: Option<u32>,
-    prediction_revision: u64,
-    smoothing: interpolation::Cache,
-    camera: Option<Entity>,
+    frame: BattleFrame,
+    source: Source,
+    submitted: Option<Submission>,
+    cameras: Option<[Entity; 2]>,
     target: RenderTarget,
     state: SceneState,
     menu_ready: bool,
     failure: Option<anyhow::Error>,
-    completed: Option<results::Completed>,
     entry_seed: u64,
     preparing_since: std::time::Instant,
-    diagnostics: resonance_content::diagnostics::Diagnostics,
+    diagnostics: Diagnostics,
 }
 
 impl Scene {
-    fn feedback_paused(&self) -> bool {
-        self.frame
-            .as_ref()
-            .is_none_or(|frame| frame.clock.feedback_paused())
+    fn active(&self) -> bool {
+        self.state == SceneState::Active && self.menu_ready && self.failure.is_none()
+    }
+
+    fn published_tick(&self) -> Option<u32> {
+        self.submitted.map(|draw| draw.source.tick)
     }
 }
 
 /// Each state waits for a real render submission, then simulation owns the scene.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 enum SceneState {
     Warming,
+    AwaitingCapture,
     Activating,
     Revealing,
     Active,
 }
 
 /// Title, field, world and battle share session preferences independently of saves.
-#[derive(Resource, Default, Deref, DerefMut)]
-pub(super) struct MenuMemory(resonance_game::battle::command::Memory);
+#[derive(Resource, Default)]
+pub(super) struct MenuMemory {
+    pub(super) ui: resonance_game::menu::script::UiState,
+}
 
 impl MenuMemory {
     pub(super) fn retained(world: &World) -> resonance_game::menu::script::UiState {
@@ -426,10 +392,10 @@ impl MenuMemory {
 /// Used by every field simulation and rendering pass, including standalone
 /// captures which do not install the live scene owner.
 pub(super) fn field_running(
-    session: Option<Res<super::new_game::Session>>,
-    resident: Option<Res<super::loading::Resident>>,
+    session: Option<Res<new_game::Session>>,
+    resident: Option<Res<loading::Resident>>,
 ) -> bool {
-    !session.is_some_and(|session| session.events().battle_pending())
+    !session.is_some_and(|session| session.events.battle_pending())
         && !resident.is_some_and(|resident| resident.battle.load(Ordering::Acquire))
 }
 
@@ -437,7 +403,7 @@ pub(super) fn field_running(
 /// Simulation keeps using field_running; this gate admits only publication.
 pub(super) fn field_presenting(
     owner: Option<Res<Owner>>,
-    resident: Option<Res<super::loading::Resident>>,
+    resident: Option<Res<loading::Resident>>,
 ) -> bool {
     owner.as_ref().is_some_and(|owner| owner.publish_field)
         || !resident.is_some_and(|resident| resident.battle.load(Ordering::Acquire))
@@ -460,7 +426,7 @@ pub(super) fn configure_publication(app: &mut App) {
             // Cache the lens selected for this frame before drawing the world and HUD.
             .before(bevy::camera::CameraUpdateSystems)
             .before(bevy::asset::AssetEventSystems)
-            // Layer::show queues Visibility changes. CheckVisibility consumes
+            // UI publication queues Visibility changes. CheckVisibility consumes
             // InheritedVisibility, so these must reach propagation in this
             // same composed frame, including a newly opened menu.
             .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate)
@@ -470,143 +436,124 @@ pub(super) fn configure_publication(app: &mut App) {
     );
 }
 
-pub(super) fn install(app: &mut App) {
-    configure_publication(app);
-    app.init_resource::<input::Controls>()
-        .init_resource::<MenuMemory>()
-        .init_resource::<rumble::State>()
-        .add_systems(
-            PreUpdate,
-            input::gather
-                .after(bevy::input::InputSystems)
-                .after(crate::input::HostActions)
-                .run_if(not(resource_exists::<super::saves::ScenarioInput>)),
-        )
-        .add_systems(
-            FixedPreUpdate,
-            input::gather
-                .after(bevy::input::InputSystems)
-                .run_if(resource_exists::<super::saves::ScenarioInput>),
-        )
-        .add_systems(
-            Update,
-            manage
-                .after(super::field_view::FieldPreparation)
-                .after(super::loading::party::update),
-        )
-        .add_systems(Update, prepare.after(manage))
-        .add_systems(PostUpdate, publish_field.after(super::field_audit::check))
-        .add_systems(
-            FixedUpdate,
-            advance
-                .after(super::field_view::advance_live)
-                .after(super::timing::advance_clock),
-        )
-        .add_systems(Update, prediction::update.after(prepare))
-        .add_systems(PostUpdate, render.in_set(PublishBattle))
-        .add_systems(PostUpdate, rumble::present.after(PublishBattle));
-    super::battle_view::install(app);
-    transition::install(app);
+// A fixed visit belongs to the scene visible at its start. The shatter
+// may release the camera for the next visit, including a catch-up tick.
+fn fixed_visits() -> bevy::ecs::schedule::ScheduleConfigs<bevy::ecs::system::ScheduleSystem> {
+    (advance, transition::advance)
+        .chain()
+        .in_set(crate::timing::Tick::Battle)
 }
 
-/// Move the exact request only after the worker is owned. Neither preparation
-/// failure nor cancellation retires the retained event VM or its party state.
-fn manage(world: &mut World) {
-    retry_audio(world);
-    if !world.contains_resource::<Owner>() {
-        if world.contains_resource::<super::battle_audio::Playback>() {
-            return;
-        }
-        let Some(mut request) = world
-            .get_resource::<super::new_game::Session>()
-            .and_then(|session| session.events().world.battle_request.clone())
-        else {
-            return;
-        };
-        if !request.is_pending() {
-            return;
-        }
-        // The pending battle suppresses the ordinary audio update. Reconcile
-        // its mixer and drain outgoing commands before transferring ownership.
-        match super::field_audio::prepare_handoff(world) {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(error) => {
-                super::diagnostics::fatal(world, "battle entry audio", error);
-                return;
-            }
-        }
-        if let Some(from) = super::transition_metrics::Place::current(world) {
-            super::transition_metrics::begin(world, from, super::transition_metrics::Place::Battle);
-        }
-        let assets_ready = super::loading::party::battle_ready(world);
-        if matches!(assets_ready, Ok(false)) {
-            return;
-        }
-        info!(
-            "Battle requested: id={}, setup={:?}",
-            request.id(),
-            request.setup
-        );
-        super::diagnostics::record(world, true);
-        let _audio_owner = debug_span!(
-            "battle_audio_owner",
-            request = request.id(),
-            phase = "entry"
+pub(super) fn install(app: &mut App) {
+    configure_publication(app);
+    app.init_resource::<MenuMemory>()
+        .init_resource::<rumble::State>()
+        .add_systems(FixedUpdate, fixed_visits())
+        .add_systems(
+            Update,
+            (manage, prepare)
+                .chain()
+                .after(field_view::FieldPreparation)
+                .after(loading::party::update),
         )
-        .entered();
-        let result = assets_ready.and_then(|_| {
-            Entry::capture(
-                world.resource::<super::new_game::Session>(),
-                &request,
-                world.resource::<super::loading::Resident>(),
-            )
-        });
-        let result = result.and_then(|entry| {
-            request.setup = entry.setup.clone();
-            let seed = entry.options.random_seed;
-            let pending = super::loading::BattlePending::battle(
-                entry,
-                world.resource::<super::loading::Resident>(),
-            )?;
-            transition::begin(world, seed, &request)?;
-            Ok(pending)
-        });
-        let phase = match result {
-            Ok(task) => Phase::Loading(task),
-            Err(error) => {
-                if let Err(error) = diagnostics(world).report("battle preparation", error) {
-                    super::diagnostics::fatal(world, "battle preparation", error);
-                }
-                Phase::Failed
-            }
-        };
-        let resident = world.resource::<super::loading::Resident>();
-        resident.battle.store(true, Ordering::Release);
-        resident
-            .active
-            .store(matches!(phase, Phase::Failed), Ordering::Release);
-        world
-            .resource_mut::<super::field_view::Controls>()
-            .clear_actions();
-        world.resource_mut::<input::Controls>().reset();
-        if let Some(mut controls) = world.get_resource_mut::<super::overworld::Controls>() {
-            *controls = Default::default();
-        }
-        world
-            .resource_mut::<super::new_game::Session>()
-            .events_mut()
-            .world
-            .battle_request
-            .take();
-        world.insert_resource(Owner {
-            request,
-            phase,
-            input_tick: 0,
-            publish_field: true,
-        });
+        .add_systems(PostUpdate, publish_field.after(super::field_audit::check))
+        // Publish the underlay first. The shatter observes the menu fence
+        // and any failure from this submission before retiring its cover.
+        .add_systems(
+            PostUpdate,
+            (render, transition::render).chain().in_set(PublishBattle),
+        )
+        .add_systems(
+            PostUpdate,
+            rumble::present
+                .after(PublishBattle)
+                .before(bevy::gilrs::RumbleSystems),
+        );
+    battle_view::install(app);
+}
+
+/// Take the request only when audio and party assets are ready. Neither preparation
+/// failure nor cancellation retires the retained event VM or its party state.
+fn start_pending(world: &mut World) -> Option<Owner> {
+    if world.contains_resource::<battle_audio::Playback>() {
+        return None;
     }
-    let Some(mut owner) = world.remove_resource::<Owner>() else {
+    let request = world
+        .get_resource::<new_game::Session>()?
+        .events
+        .world
+        .battle_request
+        .as_ref()?;
+    if !request.is_pending() {
+        return None;
+    }
+    // The pending battle suppresses the ordinary audio update. Reconcile
+    // its mixer and drain outgoing commands before transferring ownership.
+    match field_audio::prepare_handoff(world) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(error) => {
+            super::diagnostics::fatal(world, "battle entry audio", error);
+            return None;
+        }
+    }
+    if let Some(from) = transition_metrics::Place::current(world) {
+        transition_metrics::begin(world, from, transition_metrics::Place::Battle);
+    }
+    let assets_ready = loading::party::battle_ready(world);
+    if matches!(assets_ready, Ok(false)) {
+        return None;
+    }
+    let mut request = world
+        .resource_mut::<new_game::Session>()
+        .events
+        .world
+        .battle_request
+        .take()?;
+    info!(
+        "Battle requested: id={}, setup={:?}",
+        request.id(),
+        request.setup
+    );
+    super::diagnostics::record(world, true);
+    let _audio_owner = debug_span!(
+        "battle_audio_owner",
+        request = request.id(),
+        phase = "entry"
+    )
+    .entered();
+    let result = assets_ready.and_then(|_| {
+        let resident = world.resource::<loading::Resident>();
+        let entry = capture_entry(world.resource::<new_game::Session>(), &request, resident)?;
+        request.setup = entry.setup().clone();
+        let seed = entry.options().random_seed;
+        let pending = prepare_entry(entry, resident)?;
+        transition::begin(world, seed, &request)?;
+        Ok(pending)
+    });
+    let phase = result
+        .map(Phase::Loading)
+        .unwrap_or_else(|error| preparation_failed(world, "battle preparation", error));
+    let resident = world.resource::<loading::Resident>();
+    resident.battle.store(true, Ordering::Release);
+    resident
+        .active
+        .store(matches!(phase, Phase::Failed), Ordering::Release);
+    let mut controls = world.resource_mut::<crate::input::Controls>();
+    controls.suspend();
+    controls.battle.reset();
+    Some(Owner {
+        request,
+        phase,
+        publish_field: true,
+    })
+}
+
+fn manage(world: &mut World) {
+    let Some(mut owner) = world
+        .remove_resource::<Owner>()
+        .or_else(|| start_pending(world))
+    else {
         return;
     };
     let _audio_owner = debug_span!(
@@ -615,113 +562,74 @@ fn manage(world: &mut World) {
         phase = "manage"
     )
     .entered();
-    if matches!(owner.phase, Phase::Failed) {
-        finish_failed(world, owner);
-        return;
-    }
-    if !owner.request.is_pending() || !world.contains_resource::<super::new_game::Session>() {
-        retire(world, owner, false);
-        return;
-    }
-    if let Phase::Scene(scene) = &mut owner.phase {
-        if scene.failure.is_none() {
-            scene.failure = scene.view.check().err();
+    match &mut owner.phase {
+        Phase::Failed => return finish_failed(world, owner),
+        _ if !owner.request.is_pending() || !world.contains_resource::<new_game::Session>() => {
+            return retire(world, owner, false);
         }
-        if let Some(error) = scene.failure.take() {
-            if let Err(error) = scene.diagnostics.report("battle", error) {
-                super::diagnostics::fatal(world, "battle", error);
+        Phase::Loading(task) => {
+            if let Some(result) = task.result() {
+                owner.phase = match result.and_then(|package| scene(world, package, &owner.request))
+                {
+                    Ok(mut scene) => {
+                        scene.failure = begin_audio(world, &scene).err();
+                        Phase::Scene(Box::new(scene))
+                    }
+                    Err(error) => {
+                        let failed = preparation_failed(world, "battle preparation", error);
+                        world
+                            .resource::<loading::Resident>()
+                            .active
+                            .store(false, Ordering::Release);
+                        failed
+                    }
+                };
             }
-            finish_failed(world, owner);
-            return;
         }
-    }
-
-    let completed = match &mut owner.phase {
-        Phase::Scene(scene) => scene.completed.take(),
-        _ => None,
-    };
-    if let Some(completed) = completed {
-        if matches!(&owner.phase, Phase::Scene(scene) if scene.core.is_diagnostic()) {
-            let _ = diagnostics(world).report(
-                "battle result",
-                anyhow::anyhow!("diagnostic battle finished; persistent result discarded"),
-            );
-            finish_failed(world, owner);
-            return;
-        }
-        if completed.result == resonance_battle::BattleResult::Defeat
-            && owner.request.setup.defeat == resonance_events::battle::DefeatPolicy::GameOver
-        {
-            let Phase::Scene(scene) = &mut owner.phase else {
-                unreachable!()
+        Phase::Scene(scene) => {
+            if let Some(error) = scene.failure.take().or_else(|| scene.view.check().err()) {
+                if let Err(error) = scene.diagnostics.report("battle", error) {
+                    super::diagnostics::fatal(world, "battle", error);
+                }
+                return finish_failed(world, owner);
+            }
+            let Some(completed) = scene.sim.lifecycle.take_completed() else {
+                return world.insert_resource(owner);
             };
-            let Some(art) = scene.game_over.take() else {
-                scene.failure = Some(anyhow::anyhow!(
-                    "fatal defeat has no prepared game-over artwork"
-                ));
-                world.insert_resource(owner);
-                return;
-            };
-            if !art.ready(world.resource::<Assets<Image>>()) {
-                scene.game_over = Some(art);
-                scene.failure = Some(anyhow::anyhow!(
+            if scene.sim.core.is_diagnostic() {
+                let _ = diagnostics(world).report(
+                    "battle result",
+                    anyhow::anyhow!("diagnostic battle finished; persistent result discarded"),
+                );
+                return finish_failed(world, owner);
+            }
+            if completed.result == BattleResult::Defeat
+                && owner.request.setup.defeat == DefeatPolicy::GameOver
+            {
+                if let Some(art) = scene
+                    .game_over
+                    .take_if(|art| art.ready(world.resource::<Assets<Image>>()))
+                {
+                    let request = owner.request.clone();
+                    // Defeat music and the retained pending caller pass to Game Over;
+                    // no successful field callback or battle-audio End is issued.
+                    dispose(world, owner, None);
+                    if let Err(error) = super::game_over::enter(world, art) {
+                        preparation_failed(world, "Game-over entry", error);
+                        world.insert_resource(Owner::failed_request(request));
+                    }
+                    return;
+                }
+                let message = if scene.game_over.is_some() {
                     "game-over artwork lost its prepared resources"
-                ));
-                world.insert_resource(owner);
-                return;
-            }
-            let request = owner.request.clone();
-            // Defeat music and the retained pending caller pass to Game Over;
-            // no successful field callback or battle-audio End is issued.
-            dispose(world, owner, None);
-            if let Err(error) = super::game_over::enter(world, art) {
-                if let Err(error) = diagnostics(world).report("Game-over entry", error) {
-                    super::diagnostics::fatal(world, "Game-over entry", error);
-                }
-                world.insert_resource(Owner {
-                    request,
-                    phase: Phase::Failed,
-                    input_tick: 0,
-                    publish_field: false,
-                });
-            }
-            return;
-        }
-        if let Err(error) = commit(world, &owner.request, completed) {
-            if let Phase::Scene(scene) = &mut owner.phase {
+                } else {
+                    "fatal defeat has no prepared game-over artwork"
+                };
+                scene.failure = Some(anyhow::anyhow!(message));
+            } else if let Err(error) = commit(world, &owner.request, completed) {
                 scene.failure = Some(error);
-            }
-            world.insert_resource(owner);
-        } else {
-            retire(world, owner, true);
-        }
-        return;
-    }
-    let result = match &owner.phase {
-        Phase::Loading(task) => match task.poll() {
-            Ok(None) => None,
-            Ok(Some(result)) => Some(result),
-            Err(error) => Some(Err(error)),
-        },
-        _ => None,
-    };
-    if let Some(result) = result {
-        match result.and_then(|package| scene(world, package)) {
-            Ok(mut scene) => {
-                if let Err(error) = begin_audio(world, &scene) {
-                    scene.failure = Some(error);
-                }
-                owner.phase = Phase::Scene(Box::new(scene));
-            }
-            Err(error) => {
-                if let Err(error) = diagnostics(world).report("battle preparation", error) {
-                    super::diagnostics::fatal(world, "battle preparation", error);
-                }
-                owner.phase = Phase::Failed;
-                world
-                    .resource::<super::loading::Resident>()
-                    .active
-                    .store(false, Ordering::Release);
+            } else {
+                return retire(world, owner, true);
             }
         }
     }
@@ -729,48 +637,26 @@ fn manage(world: &mut World) {
 }
 
 fn begin_audio(world: &mut World, scene: &Scene) -> Result<()> {
-    ensure!(
-        !world.contains_resource::<super::battle_audio::Playback>(),
-        "battle audio already owned"
-    );
+    (!world.contains_resource::<battle_audio::Playback>()).require("battle audio already owned")?;
     let mut control = world
-        .get_resource_mut::<super::field_audio::Control>()
+        .get_resource_mut::<field_audio::Control>()
         .context("battle needs the retained audio mixer")?;
-    let playback = super::battle_audio::Playback::begin(
+    let playback = battle_audio::Playback::begin(
         &mut control,
         scene.audio.clone(),
-        (&scene.settings).into(),
+        (&scene.hud.settings).into(),
         Some(scene.music.clone()),
     )?;
     world.insert_resource(playback);
     Ok(())
 }
 
-pub(super) fn retry_audio(world: &mut World) {
-    handoff_audio(world, None);
-}
-
-fn handoff_audio(world: &mut World, resume_field: Option<bool>) {
-    use super::field_audio::{Control, recover_handoff};
-    let Some(mut playback) = world.remove_resource::<super::battle_audio::Playback>() else {
-        return;
-    };
-    let Some(mut control) = world.get_resource_mut::<Control>() else {
-        return;
-    };
-    let result = match resume_field {
-        Some(resume) => playback.finish(&mut control, resume),
-        None => playback.retry(&mut control),
-    };
-    // A timed-out or retired mixer can be replaced once the field owns audio again.
-    let result = match result {
-        Err(error) if playback.returning() => recover_handoff(world, error),
-        result => result,
-    };
-    if !matches!(result, Ok(true)) {
-        world.insert_resource(playback);
-    }
-    if let Err(error) = result {
+fn finish_audio(world: &mut World, resume_field: bool) {
+    if let Some(playback) = world.remove_resource::<battle_audio::Playback>()
+        && let Some(mut control) = world.get_resource_mut::<field_audio::Control>()
+        && let Err(error) = playback.finish(&mut control, resume_field)
+        && let Err(error) = field_audio::recover_handoff(world, error)
+    {
         crate::diagnostics::fatal(world, "Battle audio handoff failed", error);
     }
 }
@@ -779,9 +665,16 @@ fn handoff_audio(world: &mut World, resume_field: Option<bool>) {
 fn enemy_hud(
     assets: &encounter::Assets,
     prepared: &encounter::Prepared,
-) -> Result<Vec<super::field_ui::BattleEnemyHud>> {
-    let mut groups = Vec::new();
-    for (index, resource) in assets.enemies.resources.iter().enumerate() {
+) -> Result<Vec<field_ui::BattleEnemyHud>> {
+    let enemies = &assets.enemies;
+    // Number active groups in resource order. Multiple skins can share a monster key.
+    let mut groups = BTreeMap::new();
+    let mut roster = Vec::with_capacity(enemies.resources.len());
+    for (index, input) in enemies.resources.iter().enumerate() {
+        let resource = &input.resource;
+        let active = enemies.spawns.iter().any(|spawn| spawn.resource == index);
+        let id = groups.len();
+        let group = active.then(|| *groups.entry(&resource.key).or_insert(id));
         let enemy = &resource.monster;
         let name = if resource.hidden_name {
             assets.ui.captions.unknown_enemy.clone()
@@ -789,9 +682,9 @@ fn enemy_hud(
             enemy.name.clone()
         };
         // Enemy portraits share the effect bank's icon atlas.
-        let icon = assets
-            .enemy_effects
-            .get(&u8::try_from(index)?)
+        let icon = input
+            .effects
+            .as_ref()
             .and_then(|bank| bank.art.as_ref())
             .and_then(|art| art.textures.get(&14))
             .and_then(|textures| textures.first())
@@ -800,7 +693,7 @@ fn enemy_hud(
                 let checked = assets
                     .files
                     .read(&icon.path)
-                    .and_then(|bytes| super::field_ui::EnemyIcon::prepare(icon, &bytes));
+                    .and_then(|bytes| field_ui::EnemyIcon::prepare(icon, &bytes));
                 assets
                     .files
                     .diagnostics()
@@ -808,38 +701,22 @@ fn enemy_hud(
             })
             .transpose()?
             .flatten();
-        groups.push((name, icon));
-    }
-    let mut active_groups = BTreeMap::new();
-    for resource in assets
-        .enemies
-        .spawns
-        .iter()
-        .map(|spawn| spawn.resource)
-        .collect::<std::collections::BTreeSet<_>>()
-    {
-        let group = active_groups.len();
-        active_groups
-            .entry(assets.enemies.resources[resource].key.clone())
-            .or_insert(group);
+        roster.push((group, name, icon));
     }
     let party_count = prepared.characters.len();
-    ensure!(
-        prepared.core.actors().len() == party_count + assets.enemies.spawns.len(),
-        "enemy HUD roster differs from prepared battle"
-    );
-    assets
-        .enemies
+    (prepared.core.actors().len() == party_count + enemies.spawns.len())
+        .require("enemy HUD roster differs from prepared battle")?;
+    enemies
         .spawns
         .iter()
         .enumerate()
         .map(|(index, spawn)| {
-            let (name, icon) = groups
+            let (group, name, icon) = roster
                 .get(spawn.resource)
                 .context("enemy HUD group is not prepared")?;
-            Ok(super::field_ui::BattleEnemyHud {
+            Ok(field_ui::BattleEnemyHud {
                 actor: ActorId::from_index(party_count + index)?,
-                group: u8::try_from(active_groups[&assets.enemies.resources[spawn.resource].key])?,
+                group: u8::try_from(group.context("inactive enemy HUD group")?)?,
                 name: name.clone(),
                 icon: icon.clone(),
             })
@@ -847,294 +724,148 @@ fn enemy_hud(
         .collect()
 }
 
-fn action_names(
-    battle: &Battle,
-    actors: &[(ActorId, resonance_content::characters::Key)],
-    menus: &MenuData,
-    files: &Files,
-    feedback: &resonance_game::battle::feedback::Feedback,
-) -> BTreeMap<resonance_battle::ActionKey, String> {
-    actors
-        .iter()
-        .flat_map(|(actor, _)| battle.prepared_techniques(*actor))
-        .map(|prepared| (prepared.action, prepared.catalogue))
-        .chain(
-            feedback
-                .action_catalogues
-                .iter()
-                .map(|(&action, &catalogue)| (action, catalogue)),
-        )
-        .chain(
-            feedback
-                .casting
-                .iter()
-                .map(|(&action, cast)| (action, cast.catalogue)),
-        )
-        .filter_map(|(action, catalogue)| {
-            // Missing optional text is reported if this action emits a notice.
-            files
-                .catalogue::<resonance_content::arte::document::Entry>()
-                .ok()
-                .and_then(|entries| entries.key(usize::from(catalogue.0)).ok())
-                .and_then(|key| menus.technique_text(key).ok())
-                .map(|text| (action, text.name.clone()))
-        })
-        .collect()
-}
-
-/// Battle shading owns this dependency even when the suspended scene is the
-/// overworld, which does not prepare or load the field's toon ramp.
-pub(super) fn capture_view_files(
-    snapshot: &mut resonance_content::library::Snapshot,
-) -> Result<()> {
-    snapshot.read(
-        resonance_content::model_preview::document::TOON_RAMP,
-        resonance_content::preparation::ASSET_LIMIT,
-    )?;
-    Ok(())
-}
-
-fn scene(world: &mut World, package: Package) -> Result<Scene> {
+fn scene(world: &mut World, package: Package, request: &Request) -> Result<Scene> {
     let target = world
         .query_filtered::<&RenderTarget, With<super::FieldCamera>>()
         .single(world)?
         .clone();
-    construct_scene(world, package, target)
+    construct_scene(world, package, target, request)
 }
 
-fn construct_scene(world: &mut World, package: Package, target: RenderTarget) -> Result<Scene> {
+fn construct_scene(
+    world: &mut World,
+    package: Package,
+    target: RenderTarget,
+    request: &Request,
+) -> Result<Scene> {
     let diagnostics = diagnostics(world);
-    let Package {
-        assets,
-        scenery_models,
-        mut prepared,
-        audio,
-        party,
-        menus,
-        data,
-        catalogue,
-        gameplay_random,
-        entry_seed,
-    } = package;
-    let enemies = enemy_hud(&assets, &prepared)?;
-    let action_names = action_names(
-        &prepared.core,
-        &prepared.results.actors,
-        &menus,
-        &assets.files,
-        &prepared.feedback,
-    );
-    *world
-        .resource::<super::loading::Resident>()
-        .files
-        .write()
-        .unwrap() = Some(Arc::new(assets.files.clone()));
-    let server = world.resource::<AssetServer>().clone();
+    let (mut sim, assets) =
+        package.enter(&world.resource::<new_game::Session>().events.world, request)?;
+    let files = &assets.graphics.files;
+
     // Install the battle snapshot before any asynchronous asset-server reads.
-    let toon = server
-        .load_builder()
-        .with_settings(|settings: &mut bevy::image::ImageLoaderSettings| {
-            settings.sampler = bevy::image::ImageSampler::linear();
-        })
-        .load(resonance_content::model_preview::document::TOON_RAMP);
+    world
+        .resource::<loading::Resident>()
+        .files
+        .install(files.clone());
+    let server = world.resource::<AssetServer>().clone();
     let texture_formats = world
         .get_resource::<bevy::image::CompressedImageFormatSupport>()
         .map_or(bevy::image::CompressedImageFormats::NONE, |formats| {
             formats.0
         });
-    let ui_resident = world.resource::<super::field_ui::Resident>().clone();
-    let (mut hud, game_over, dialogue) = world.resource_scope(
-        |world, mut materials: Mut<Assets<super::field_ui::Surface>>| {
-            let mut images = world.resource_mut::<Assets<Image>>();
-
-            let mut hud = super::field_ui::BattleHud::load(
-                assets.ui.clone(),
-                menus.clone(),
-                data.clone(),
-                |path| Ok(assets.files.read(path)?.to_vec()),
-                &enemies,
-                prepared.results.formation_count > 1,
-                &server,
-                &mut materials,
-                &mut images,
-                &diagnostics,
-                &ui_resident,
-            )?;
-
-            let game_over = assets
-                .game_over
-                .as_ref()
-                .map(|art| match ui_resident.game_over() {
-                    Some(common) => Ok(common),
-                    None => super::field_ui::GameOverArt::load(
-                        art,
-                        &mut materials,
-                        &mut images,
-                        texture_formats,
-                    ),
-                })
-                .transpose()?;
-            let dialogue = prepared
-                .lifecycle
-                .has_events()
-                .then(|| {
-                    hud.load_event_dialogue(
-                        &assets.files,
-                        &mut materials,
-                        &mut images,
-                        texture_formats,
-                    )
-                })
-                .transpose()?;
-
-            hud.load_cutins(assets.cutins(), &mut materials, &server)?;
-
-            for (&scene, portrait) in &assets.authored_cutins {
-                hud.add_cutin((scene, 0), portrait, &mut materials, &server, true);
-            }
-
-            Ok::<_, anyhow::Error>((hud, game_over, dialogue))
-        },
-    )?;
-
-    let event_models = prepared
+    let ui_resident = world.resource::<field_ui::Resident>().clone();
+    let has_events = sim.lifecycle.has_events();
+    let candidate = sim
         .lifecycle
-        .has_events()
-        .then(|| event_models::State::new(&assets.files, &mut prepared))
-        .transpose()?;
+        .candidate_mut()
+        .context("missing battle candidate at admission")?;
+    let (mut hud, game_over, dialogue) = {
+        let mut images = world.resource_mut::<Assets<Image>>();
 
-    let common = world.resource::<super::loading::Resident>().common.get();
-    let view = super::battle_view::View::load_with_diagnostics(
-        assets.stage.clone(),
-        scenery_models,
-        prepared.models,
-        prepared.accessories,
-        toon,
-        prepared.effects,
-        prepared.trails,
-        &assets.files,
+        let mut hud = BattleHud::load(
+            assets.ui,
+            candidate.session().clone(),
+            |path| Ok(files.read(path)?.to_vec()),
+            &assets.enemies,
+            candidate.setup().formation_count > 1,
+            &server,
+            &mut images,
+            &diagnostics,
+            &ui_resident,
+        )?;
+
+        let game_over = assets
+            .game_over
+            .as_ref()
+            .map(|art| match ui_resident.game_over() {
+                Some(common) => Ok(common),
+                None => field_ui::GameOverArt::load(art, &mut images, texture_formats),
+            })
+            .transpose()?;
+        let dialogue = has_events
+            .then(|| hud.load_event_dialogue(files, &mut images, texture_formats))
+            .transpose()?;
+
+        hud.load_cutins(assets.cutins.iter().map(|(id, art)| (*id, art)), &server)?;
+
+        for (&scene, portrait) in &assets.authored_cutins {
+            hud.add_cutin((scene, 0), portrait, &server, true);
+        }
+
+        (hud, game_over, dialogue)
+    };
+
+    let view = battle_view::View::load(
+        assets.graphics,
         &server,
-        common.as_ref().and_then(|c| c.battle.as_deref()),
+        world.resource::<loading::Resident>(),
         diagnostics.clone(),
         world.resource::<super::scene::SampledImages>().clone(),
     )?;
 
-    let settings = party.settings.preferences.clone();
-    hud.settings(settings.clone());
+    hud.settings = candidate.persistent_party().settings.preferences.clone();
     hud.configure_unison_names(&assets.unison)?;
-    let mut candidate = results::Candidate::new(
-        prepared.results,
-        prepared.core.actors(),
-        party,
-        gameplay_random,
-        data,
-        menus,
-        catalogue,
-    )?;
-
-    let core = prepared.core;
-    let session = world.resource::<super::new_game::Session>();
-    candidate.set_menu_scripts(match &session.scene {
-        super::new_game::Scene::Field(field) => field.package.menu_scripts.clone(),
-        super::new_game::Scene::World(world, _) => world
-            .package
-            .menu_scripts
+    let session = world.resource::<new_game::Session>();
+    candidate.set_menu_scripts(
+        session
+            .menu_resources()
+            .scripts
             .clone()
             .context("missing battle menu scripts in world package")?,
-    });
-    let mut lifecycle = if world.contains_resource::<transition::State>() {
-        prepared.lifecycle.without_entry_fade()
+    );
+    sim.lifecycle = if world.contains_resource::<transition::State>() {
+        sim.lifecycle.without_entry_fade()
     } else {
-        prepared.lifecycle.with_entry_color(transition::entry_color(
-            session.is_field().then_some(&session.events().world),
+        sim.lifecycle.with_entry_color(transition::entry_color(
+            session.is_field().then_some(&session.events.world),
         ))
     };
-    lifecycle.restore_menu_memory(world.resource::<MenuMemory>().0.clone());
-    let overlimit_anchors = prepared
-        .feedback
-        .actors
-        .iter()
-        .map(|actor| {
-            actor
-                .overlimit
-                .as_ref()
-                .map(|effect| (effect.bone, effect.scale))
-        })
-        .collect();
-    let scene = Scene {
+    sim.lifecycle
+        .restore_menu_memory(world.resource::<MenuMemory>().ui.clone());
+    let frame = sim.opening()?;
+    Ok(Scene {
         view,
         hud,
+        markers: Vec::new(),
         dialogue,
-        event_models,
         game_over,
-        audio,
-        settings,
-        core,
-        feedback: feedback::Feedback::new(prepared.feedback, !entry_seed),
-        effects: resonance_battle::Effects::new(
-            prepared.effect_banks,
-            Some(prepared.poison_effect),
-            !entry_seed,
-            diagnostics.clone(),
-        )?
-        .with_stun_particle(prepared.stun_particle)?
-        .with_head_anchors(prepared.head_anchors)
-        .with_holy_song(prepared.holy_song_effect)?
-        .with_overlimit_aura(
-            resonance_battle::EffectAppearance {
-                member: CommonEffect::OverLimitAura.raw(),
-                ..prepared.holy_song_effect
-            },
-            overlimit_anchors,
-        )?
-        .with_ambient(prepared.ambient_effect)?
-        .with_passive(prepared.passive_effects)?,
-        particles: Vec::new(),
-        lifecycle,
-        candidate: Some(candidate),
-        characters: prepared.characters,
-        action_names,
-        music: prepared.music,
-        frame: None,
-        published_tick: None,
-        prediction_revision: 0,
-        smoothing: Default::default(),
-        camera: None,
+        audio: assets.audio,
+        sim,
+        characters: assets.characters,
+        music: assets.music,
+        frame,
+        source: Source::default(),
+        submitted: None,
+        cameras: None,
         target,
         state: SceneState::Warming,
         menu_ready: true,
         failure: None,
-        completed: None,
-        entry_seed,
+        entry_seed: assets.entry_seed,
         preparing_since: std::time::Instant::now(),
         diagnostics,
-    };
-
-    Ok(scene)
+    })
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)] // Shared renderer assets and the retained camera/audio owners.
 fn prepare(
     mut commands: Commands,
-    owner: Option<ResMut<Owner>>,
+    mut owner: Option<ResMut<Owner>>,
     server: Res<AssetServer>,
-    display: Res<super::display::Display>,
-    mut assets: super::battle_view::AssetsForView,
-    mut ui_surfaces: ResMut<Assets<super::field_ui::Surface>>,
-    warmup: Res<super::battle_view::Warmup>,
-    resident: Res<super::loading::Resident>,
+    display: Res<display::Display>,
+    mut assets: battle_view::AssetsForView,
+
+    warmup: Res<battle_view::Warmup>,
+    resident: Res<loading::Resident>,
     mut transition: Option<ResMut<transition::State>>,
     mut cameras: Query<
         &mut Camera,
         Or<(With<super::FieldCamera>, With<super::FieldOverlayCamera>)>,
     >,
-    mut outputs: ResMut<Assets<super::materials::TitleOutput>>,
+    mut outputs: ResMut<Assets<materials::TitleOutput>>,
 ) {
-    let Some(mut owner) = owner else {
-        return;
-    };
-    let Owner { phase, .. } = &mut *owner;
-    let Phase::Scene(scene) = phase else {
+    let Some(scene) = owner.as_deref_mut().and_then(Owner::scene_mut) else {
         return;
     };
     if matches!(scene.state, SceneState::Revealing | SceneState::Active) || scene.failure.is_some()
@@ -1142,69 +873,53 @@ fn prepare(
         return;
     }
     let result = (|| -> Result<()> {
-        ensure!(
-            scene.preparing_since.elapsed().as_secs() <= 120,
-            "battle GPU preparation timed out"
-        );
-        if !scene.hud.images_ready(
-            &server,
-            &mut assets.images,
-            &mut ui_surfaces,
-            &scene.diagnostics,
-        )? {
-            return Ok(());
-        }
-        scene.hud.prepare(&mut commands, display.0);
-        if let Some(dialogue) = &mut scene.dialogue {
-            dialogue.prepare(&mut commands, &mut ui_surfaces);
-        }
-        if let Some(art) = &mut scene.game_over {
-            art.prepare(&mut commands);
-        }
-        if scene.camera.is_none() {
-            scene.camera = Some(
-                commands
-                    .spawn((
-                        Camera2d,
-                        Msaa::Off,
-                        Camera {
-                            order: -3,
-                            is_active: false,
-                            clear_color: ClearColorConfig::None,
-                            ..default()
-                        },
-                        scene.target.clone(),
-                        RenderLayers::layer(super::battle_view::LAYER),
-                        super::camera::overlay_alignment(),
-                        overlay_projection(display.0),
-                    ))
-                    .id(),
-            );
-        }
-        if !scene
-            .view
-            .prepare(&mut commands, &server, &mut assets, &warmup, &scene.target)?
-        {
-            return Ok(());
-        }
+        (scene.preparing_since.elapsed().as_secs() <= 120)
+            .require("battle GPU preparation timed out")?;
         if scene.state == SceneState::Warming {
+            if !scene
+                .hud
+                .images_ready(&server, &mut assets.images, &scene.diagnostics)?
+                || !scene
+                    .view
+                    .prepare(&mut commands, &server, &mut assets, &warmup)?
+            {
+                return Ok(());
+            }
+            scene.state = SceneState::AwaitingCapture;
+        }
+        if scene.state == SceneState::AwaitingCapture {
             if let Some(transition) = &transition
                 && !transition.ready()?
             {
                 return Ok(());
             }
-            super::materials::TitleOutput::update(&mut outputs, |brightness| {
+            materials::TitleOutput::update(&mut outputs, |brightness| {
                 brightness.x = 1.;
                 brightness.y = 0.;
             });
-            scene.view.activate(&mut commands, scene.target.clone())?;
-            super::battle_view::activate_camera(
-                &mut commands,
-                scene.camera.context("battle HUD camera missing")?,
-                scene.target.clone(),
-                overlay_projection(display.0),
-                -3,
-            );
+            scene.hud.prepare(&mut commands, display.0);
+            if let Some(dialogue) = &mut scene.dialogue {
+                dialogue.prepare(&mut commands);
+            }
+            if let Some(art) = &mut scene.game_over {
+                art.prepare(&mut commands);
+            }
+            scene.cameras = Some([
+                battle_view::spawn_camera(&mut commands, scene.target.clone()),
+                commands
+                    .spawn((
+                        crate::display::layer_camera(
+                            scene.target.clone(),
+                            battle_view::LAYER,
+                            -3,
+                            true,
+                            ClearColorConfig::None,
+                        ),
+                        display.0.ui_projection(),
+                        super::camera::overlay_alignment(),
+                    ))
+                    .id(),
+            ]);
             for entity in scene
                 .hud
                 .entities()
@@ -1216,28 +931,13 @@ fn prepare(
                 )
                 .chain(scene.game_over.iter().flat_map(|art| art.entities()))
             {
-                commands.entity(entity).insert((
-                    RenderLayers::layer(super::battle_view::LAYER),
-                    Visibility::Hidden,
-                ));
+                commands
+                    .entity(entity)
+                    .insert((RenderLayers::layer(battle_view::LAYER), Visibility::Hidden));
             }
             for mut camera in &mut cameras {
                 camera.is_active = false;
             }
-            // Keep startup feedback queued for the first visible update.
-            let mut frame = scene.core.snapshot();
-            scene
-                .core
-                .advance_models(&mut frame, resonance_battle::BattleClock::Held, false)?;
-            scene.lifecycle.apply_view(&mut frame)?;
-            if let Some(event) = scene.lifecycle.event() {
-                scene
-                    .event_models
-                    .as_mut()
-                    .context("battle event models are not prepared")?
-                    .apply(event, &mut frame)?;
-            }
-            scene.frame = Some(frame);
             scene.state = SceneState::Activating;
             return Ok(());
         }
@@ -1252,7 +952,7 @@ fn prepare(
         info!(
             "Battle ready; seed={}; tick={:?}; preparation={:.3}s",
             scene.entry_seed,
-            scene.published_tick,
+            scene.published_tick(),
             scene.preparing_since.elapsed().as_secs_f64()
         );
         resident.active.store(true, Ordering::Release);
@@ -1267,36 +967,25 @@ fn prepare(
     }
 }
 
-pub(super) fn overlay_projection(resolution: super::Resolution) -> Projection {
-    let size = resolution.ui_size();
-    Projection::Orthographic(OrthographicProjection {
-        scaling_mode: ScalingMode::Fixed {
-            width: size.x,
-            height: size.y,
-        },
-        ..OrthographicProjection::default_2d()
-    })
-}
-
 fn restore_reader(world: &mut World) {
     let files = world
-        .get_resource::<super::new_game::Session>()
+        .get_resource::<new_game::Session>()
         .map(|session| session.files());
-    let resident = world.resource::<super::loading::Resident>();
-    *resident.files.write().unwrap() = files;
+    let resident = world.resource::<loading::Resident>();
+    resident.files.install(files);
     resident.active.store(true, Ordering::Release);
 }
 
 fn retire(world: &mut World, owner: Owner, resume: bool) {
     if matches!(&owner.phase, Phase::Scene(scene) if scene.state == SceneState::Active)
-        && let Some(to) = super::transition_metrics::Place::current(world)
+        && let Some(to) = transition_metrics::Place::current(world)
     {
-        super::transition_metrics::begin(world, super::transition_metrics::Place::Battle, to);
+        transition_metrics::begin(world, transition_metrics::Place::Battle, to);
     }
     dispose(world, owner, Some(resume));
     restore_reader(world);
     world
-        .resource::<super::loading::Resident>()
+        .resource::<loading::Resident>()
         .battle
         .store(false, Ordering::Release);
 }
@@ -1305,8 +994,7 @@ fn dispose(world: &mut World, mut owner: Owner, audio_return: Option<bool>) {
     super::sparse_animation::affine::reset(world);
     transition::dispose(world);
     if let Phase::Scene(scene) = &mut owner.phase {
-        world.resource_mut::<MenuMemory>().0 =
-            scene.lifecycle.take_menu_memory(scene.candidate.as_mut());
+        world.resource_mut::<MenuMemory>().ui = scene.sim.lifecycle.take_menu_memory();
     }
     let _audio_owner = debug_span!(
         "battle_audio_owner",
@@ -1314,31 +1002,24 @@ fn dispose(world: &mut World, mut owner: Owner, audio_return: Option<bool>) {
         phase = "dispose"
     )
     .entered();
-    if audio_return.is_some() {
-        handoff_audio(world, audio_return);
+    if let Some(resume) = audio_return {
+        finish_audio(world, resume);
     }
     if let Phase::Scene(scene) = owner.phase {
-        let Scene {
-            view,
-            hud,
-            dialogue,
-            camera,
-            game_over,
-            ..
-        } = *scene;
-        let mut view = view;
-        view.reset_model_bindings(
-            &mut world.resource_mut::<Assets<super::materials::TitleSurface>>(),
+        let view = scene.view;
+        world.resource_scope(
+            |world, mut surfaces: Mut<Assets<materials::TitleSurface>>| {
+                view.despawn(&mut world.commands(), &mut surfaces);
+            },
         );
-        view.despawn(&mut world.commands());
-        hud.despawn(world);
-        if let Some(dialogue) = dialogue {
+        scene.hud.despawn(world);
+        if let Some(dialogue) = scene.dialogue {
             dialogue.despawn(world);
         }
-        if let Some(art) = game_over {
+        if let Some(art) = scene.game_over {
             art.despawn(world);
         }
-        if let Some(camera) = camera {
+        for camera in scene.cameras.into_iter().flatten() {
             world.despawn(camera);
         }
     }
@@ -1346,204 +1027,120 @@ fn dispose(world: &mut World, mut owner: Owner, audio_return: Option<bool>) {
         camera.is_active = true;
     }
     let white_fade = world
-        .get_resource::<super::new_game::Session>()
+        .get_resource::<new_game::Session>()
         .and_then(|session| {
             session
-                .events()
+                .events
                 .world
                 .fade
                 .as_ref()
                 .filter(|fade| fade.white)
-                .map(|fade| fade.alpha(session.events().tick()) as u8 as f32 / 255.)
+                .map(|fade| fade.alpha(session.events.tick()) as u8 as f32 / 255.)
         })
         .unwrap_or(0.);
-    super::materials::TitleOutput::update(
-        &mut world.resource_mut::<Assets<super::materials::TitleOutput>>(),
+    materials::TitleOutput::update(
+        &mut world.resource_mut::<Assets<materials::TitleOutput>>(),
         |brightness| {
             brightness.x = 1.;
             brightness.y = white_fade;
         },
     );
-    world.resource_mut::<input::Controls>().clear();
-    if let Some(mut controls) = world.get_resource_mut::<super::overworld::Controls>() {
-        *controls = Default::default();
-    }
-    world
-        .resource_mut::<super::field_view::Controls>()
-        .clear_actions();
+    let mut controls = world.resource_mut::<crate::input::Controls>();
+    controls.battle.clear();
+    controls.suspend();
 }
 
 #[allow(clippy::too_many_arguments)] // One fixed visit joins retained session, device input and mixer acknowledgements.
 fn advance(
     owner: Option<ResMut<Owner>>,
-    mut controls: ResMut<input::Controls>,
-    playback: Option<ResMut<super::battle_audio::Playback>>,
-    mut session: Option<ResMut<super::new_game::Session>>,
-    scenario: Option<ResMut<super::saves::ScenarioInput>>,
+    mut controls: ResMut<crate::input::Controls>,
+    playback: Option<ResMut<battle_audio::Playback>>,
+    mut session: Option<ResMut<new_game::Session>>,
 ) {
     let _timer = crate::performance::smoothing_profile::Timer::start(4);
-    let Some(mut owner) = owner else {
-        controls.clear();
+    let Some(mut owner) = owner.filter(|owner| !owner.failed()) else {
+        controls.battle.clear();
         return;
     };
-    if matches!(owner.phase, Phase::Failed) {
-        controls.clear();
-        return;
-    }
-    if !owner.presenting() {
-        controls.discard();
-        return;
-    }
     let request = owner.request.id();
-    let tick = owner.input_tick;
-    owner.input_tick = owner.input_tick.wrapping_add(1);
-    let Phase::Scene(scene) = &mut owner.phase else {
-        controls.discard();
+    let Some(scene) = owner.scene_mut().filter(|scene| scene.active()) else {
+        controls.battle.discard();
         return;
     };
-    if scene.failure.is_some() || scene.completed.is_some() {
-        controls.discard();
+    let tick = scene.source.tick;
+    scene.source.tick = tick.wrapping_add(1);
+    if scene.sim.lifecycle.completed().is_some() {
+        controls.battle.discard();
         return;
     }
     let _audio_owner = debug_span!(
         "battle_audio_owner",
         request,
         input_tick = tick,
-        update_before = scene.frame.as_ref().map(|frame| frame.update),
-        g_before = scene.core.ledger().elapsed_ticks,
-        c_before = scene.core.ledger().combat_ticks
+        update_before = scene.frame.update,
+        g_before = scene.sim.core.ledger().elapsed_ticks,
+        c_before = scene.sim.core.ledger().combat_ticks
     )
     .entered();
     let result = (|| -> Result<()> {
         let mut playback = playback.context("active battle lost its audio owner")?;
-        let input = controls.sample();
-        if let Some(mut scenario) = scenario {
-            scenario.acknowledge_input();
-        }
+        let input = controls.battle.sample();
+        controls.accept();
         let session = session
             .as_mut()
             .context("battle lost its retained session")?;
-        session.advance_play_time();
-        let voice_busy = playback.busy_voices();
-        scene.feedback.occupied_voices = playback.occupied_voices();
-        let mut frame = Simulation {
-            core: &mut scene.core,
-            lifecycle: &mut scene.lifecycle,
-            candidate: scene
-                .candidate
-                .as_mut()
-                .context("battle result candidate was already consumed")?,
-            feedback: &mut scene.feedback,
-            effects: &mut scene.effects,
-            event_models: scene.event_models.as_mut(),
-            particles: &mut scene.particles,
-        }
-        .step(
-            &input,
-            scene.frame.as_ref(),
-            &mut Presentation {
+        session.play_time.advance();
+        let visit = Visit::new(scene, input, playback.voice_activity()).resolve(scene)?;
+        scene.sim.step(
+            visit,
+            &mut scene.frame,
+            &mut Host {
                 hud: &mut scene.hud,
                 audio: &mut playback,
+                view: &mut scene.view,
                 diagnostics: &scene.diagnostics,
             },
-            voice_busy,
-        )?;
-        if let Some(error) = scene.lifecycle.take_menu_failure() {
-            scene.diagnostics.report("battle menu script", error)?;
-        }
-        let paused = frame.clock.feedback_paused();
-        update_hud(
-            &mut scene.hud,
-            &frame,
-            &scene.action_names,
-            &scene.feedback.resources,
-            &scene.diagnostics,
-            paused,
-        )?;
-        let _audio_frame = debug_span!(
-            "battle_audio_frame",
-            update = frame.update,
-            g = scene.core.ledger().elapsed_ticks,
-            c = scene.core.ledger().combat_ticks
         )
-        .entered();
-        for event in scene.lifecycle.take_command_events() {
-            use resonance_game::battle::command::Event;
-            match event {
-                Event::Cue(cue) => playback.menu_cue(cue)?,
-                Event::VoiceStreamsPaused(paused) => playback.pause_voice_streams(paused)?,
-            }
-        }
-        let event_audio = scene.lifecycle.take_event_audio();
-        if !event_audio.is_empty() {
-            playback.event_audio(event_audio)?;
-        }
-        let camera = audio_camera(&frame)?;
-        playback.update_scene_mix(scene.core.scene_owners())?;
-        playback.dispatch(&frame.cues, |point| {
-            // None selects the general effects volume. Keep off-camera battle sounds centered.
-            Some(camera.point(point).map_or(320., |[x, _]| x))
-        })?;
-        scene
-            .hud
-            .update_spoken_line(&mut playback, scene.lifecycle.command_input_kind());
-        if let Some(outcome) = &frame.outcome {
-            scene.completed = Some(
-                scene
-                    .candidate
-                    .take()
-                    .unwrap()
-                    .finish(&scene.core, outcome)?,
-            );
-        }
-        // Feedback changes only the published view, after simulation and audio positioning.
-        scene.view.advance_feedback(&frame, paused)?;
-        if scene.lifecycle.event().is_none() {
-            scene
-                .feedback
-                .advance(&mut frame, paused, scene.effects.actor_effect_ticks());
-        }
-        scene.frame = Some(frame);
-        Ok(())
     })();
     if let Err(error) = result {
         scene.failure = Some(error);
     }
 }
 
-/// The committed visit and its speculative branch run exactly the same CPU work.
-struct Simulation<'a> {
-    core: &'a mut Battle,
-    lifecycle: &'a mut lifecycle::Lifecycle,
-    candidate: &'a mut results::Candidate,
-    feedback: &'a mut feedback::Feedback,
-    effects: &'a mut resonance_battle::Effects,
-    event_models: Option<&'a mut event_models::State>,
-    particles: &'a mut Vec<resonance_battle::ParticleFrame>,
+/// Everything a fixed visit reads outside the simulation. The exact same
+/// values identify the speculative branch, including mixer acknowledgements.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Visit {
+    controls: input::Frame,
+    voices: VoiceActivity,
+    last_page: bool,
 }
-impl Simulation<'_> {
-    fn input(
-        &self,
-        input: &input::Frame,
-        previous: Option<&BattleFrame>,
-        voice_busy: resonance_battle::ActorSet,
-    ) -> Result<lifecycle::Input> {
-        let command = input.command_input(self.lifecycle.command_controller(), self.core.actors());
+impl Visit {
+    fn new(scene: &Scene, controls: input::Frame, voices: VoiceActivity) -> Self {
+        Self {
+            controls,
+            voices,
+            last_page: scene.hud.results_on_last_page(),
+        }
+    }
+
+    fn resolve(&self, scene: &Scene) -> Result<lifecycle::Input> {
+        let input = &self.controls;
+        let sim = &scene.sim;
+        let candidate = sim
+            .lifecycle
+            .candidate()
+            .context("battle result candidate was already consumed")?;
+        let actors = sim.core.actors();
+        let command = input.command_input(sim.lifecycle.commands().controller(), actors);
         let battle_input = resonance_battle::BattleInput {
-            voice_busy: Some(voice_busy),
-            unison: input.unison_input(
-                self.core.actors(),
-                previous.and_then(|frame| frame.unison.as_ref()),
-            ),
+            voices: Some(self.voices),
+            unison: input.unison_input(actors, scene.frame.unison.as_ref()),
             controllers: input.actor_inputs(
-                self.core.actor_ids().map(|actor| {
-                    (
-                        actor,
-                        &self.core.actors()[actor.index()],
-                        self.core.activity(actor),
-                    )
-                }),
-                |key| self.candidate.technique_handle(key),
+                sim.core
+                    .actor_ids()
+                    .map(|id| (id, &actors[id], sim.core.activity(id))),
+                |key| candidate.technique_handle(key),
             )?,
             ..Default::default()
         };
@@ -1553,121 +1150,83 @@ impl Simulation<'_> {
             order: input.order(),
             confirm: input.confirm(),
             cook: input.cook(),
+            more_result_pages: !self.last_page,
         })
     }
-
-    fn step(
-        &mut self,
-        input: &input::Frame,
-        previous: Option<&BattleFrame>,
-        presentation: &mut impl results::Presentation,
-        voice_busy: resonance_battle::ActorSet,
-    ) -> Result<BattleFrame> {
-        let visit = self.input(input, previous, voice_busy)?;
-        let mut frame = self
-            .lifecycle
-            .step(self.core, visit, self.candidate, presentation)?;
-        let clock = frame.clock;
-        let paused = clock.feedback_paused();
-        let settle = clock == resonance_battle::BattleClock::Running
-            && matches!(
-                self.core.phase(),
-                resonance_battle::BattlePhase::Entry | resonance_battle::BattlePhase::Combat
-            );
-        if self.lifecycle.event().is_none() {
-            self.feedback
-                .resolve(&mut frame, |cues| self.core.record_voice_requests(cues));
-        }
-        self.core.advance_models(&mut frame, clock, settle)?;
-        if let Some(event) = self.lifecycle.event() {
-            self.event_models
-                .as_mut()
-                .context("battle event models are not prepared")?
-                .apply(event, &mut frame)?;
-        }
-        if self.lifecycle.event().is_none() {
-            self.feedback.resolve_model_effects(&mut frame)?;
-        }
-        let effects = self.effects.advance(&frame, paused)?;
-        frame.cues.extend(effects);
-        self.effects.write_frames(self.particles);
-        Ok(frame)
-    }
 }
 
-struct Presentation<'a> {
-    hud: &'a mut super::field_ui::BattleHud,
-    audio: &'a mut super::battle_audio::Playback,
-    diagnostics: &'a resonance_content::diagnostics::Diagnostics,
+struct Host<'a> {
+    view: &'a mut battle_view::View,
+    hud: &'a mut BattleHud,
+    audio: &'a mut battle_audio::Playback,
+    diagnostics: &'a Diagnostics,
 }
+pub(crate) enum Notice<'a> {
+    Effect(&'a str),
+    Technique(&'a str),
+    Item(u16),
+    Unison(String),
+}
+
 fn update_hud(
-    hud: &mut super::field_ui::BattleHud,
+    hud: &mut BattleHud,
     frame: &BattleFrame,
-    action_names: &BTreeMap<resonance_battle::ActionKey, String>,
-    feedback: &resonance_game::battle::feedback::Feedback,
-    diagnostics: &resonance_content::diagnostics::Diagnostics,
+    feedback: &FeedbackResources,
+    diagnostics: &Diagnostics,
     paused: bool,
 ) -> Result<()> {
     diagnostics.attempt("battle HUD update", hud.advance(frame, paused))?;
     diagnostics.attempt(
         "Unison HUD update",
-        hud.advance_unison(frame, action_names, paused),
+        hud.advance_unison(frame, feedback, paused),
     )?;
+    use resonance_battle::Cue;
     for cue in &frame.cues {
-        if let resonance_battle::Cue::EffectNotice {
-            actor,
-            text,
-            duration,
-        } = cue
-        {
-            diagnostics.attempt(
+        let (scope, result) = match *cue {
+            Cue::EffectNotice {
+                actor,
+                ref text,
+                duration,
+            } => (
                 "battle effect notice",
-                hud.notice_request(*actor, text, *duration, frame),
-            )?;
-        }
-        if let resonance_battle::Cue::ItemNotice {
-            actor,
-            item,
-            duration,
-        } = cue
-        {
-            diagnostics.attempt(
+                hud.notice(actor, Notice::Effect(text), duration, frame),
+            ),
+            Cue::ItemNotice {
+                actor,
+                item,
+                duration,
+            } => (
                 "battle item notice",
-                hud.item_notice_request(*actor, *item, *duration, frame),
-            )?;
-        }
-        if let Some((actor, text)) = feedback.notice(cue) {
-            diagnostics.attempt(
-                "battle feedback notice",
-                hud.notice_request(actor, &text, 90, frame),
-            )?;
-        }
-        if let resonance_battle::Cue::Notice {
-            actor,
-            action,
-            duration,
-        } = cue
-        {
-            let result = (|| {
-                let name = action_names
-                    .get(action)
-                    .with_context(|| format!("action {action} has no prepared notice text"))?;
-                hud.technique_notice_request(*actor, name, *duration, frame)
-            })();
-            diagnostics.attempt("battle technique notice", result)?;
-        }
+                hud.notice(actor, Notice::Item(item), duration, frame),
+            ),
+            Cue::Notice {
+                actor,
+                action,
+                duration,
+            } => (
+                "battle technique notice",
+                hud.action_name(feedback, action)
+                    .and_then(|name| hud.notice(actor, Notice::Technique(&name), duration, frame)),
+            ),
+            _ => {
+                let Some((actor, text)) = feedback.notice(cue) else {
+                    continue;
+                };
+                (
+                    "battle feedback notice",
+                    hud.notice(actor, Notice::Effect(&text), 90, frame),
+                )
+            }
+        };
+        diagnostics.attempt(scope, result)?;
     }
     Ok(())
 }
-impl results::Presentation for Presentation<'_> {
-    fn results_on_last_page(&self) -> bool {
-        self.hud.results_on_last_page()
-    }
+impl resonance_game::battle::Presentation for Host<'_> {
     fn request(
         &mut self,
         kind: lifecycle::Request,
         results: Option<&results::Results>,
-        _battle: &Battle,
     ) -> Result<()> {
         use lifecycle::Request::*;
         match kind {
@@ -1690,108 +1249,106 @@ impl results::Presentation for Presentation<'_> {
         }
         Ok(())
     }
+
+    fn play(&mut self, output: Output<'_>) -> Result<()> {
+        let frame = output.frame;
+        let playback = &mut *self.audio;
+        if let Some(error) = output.menu_failure {
+            self.diagnostics.report("battle menu script", error)?;
+        }
+        let paused = frame.clock.feedback_paused();
+        update_hud(self.hud, frame, output.feedback, self.diagnostics, paused)?;
+        let _audio_frame = debug_span!(
+            "battle_audio_frame",
+            update = frame.update,
+            g = output.core.ledger().elapsed_ticks,
+            c = output.core.ledger().combat_ticks
+        )
+        .entered();
+        for event in output.commands {
+            use command::Event;
+            match event {
+                Event::Cue(cue) => playback.menu_cue(cue)?,
+                Event::VoiceStreamsPaused(paused) => playback.pause_voice_streams(paused)?,
+            }
+        }
+        playback.event_audio(output.event_audio)?;
+        let camera = audio_camera(frame)?;
+        playback.update_scene_mix(output.core.scene_owners())?;
+        playback.dispatch(&frame.cues, |point| {
+            // None selects the general effects volume. Keep off-camera battle sounds centered.
+            Some(camera.point(point).map_or(320., |[x, _]| x))
+        })?;
+        self.hud.update_spoken_line(playback, output.input_kind);
+        self.view.advance_feedback(frame, paused)
+    }
 }
 
 /// A failed root must stop accepting invisible commands. A failed editor
 /// or target picker can return input to the working command strip.
 fn recover_menu(scene: &mut Scene, root_failed: bool) -> Result<()> {
-    scene.prediction_revision = scene.prediction_revision.wrapping_add(1);
-    let candidate = scene
-        .candidate
-        .as_mut()
-        .context("battle menu lost its result candidate")?;
-    scene
-        .lifecycle
-        .recover_command_page(&mut scene.core, candidate)?;
+    scene.source.edit();
+    let sim = &mut scene.sim;
+    sim.lifecycle.recover_command_page(&mut sim.core)?;
     if root_failed {
-        candidate.disable_command_script();
+        sim.lifecycle
+            .candidate_mut()
+            .context("battle menu lost its result candidate")?
+            .disable_command_script();
     }
     Ok(())
-}
-
-/// A strip link still accepts only its opening controller's input, but its
-/// painter uses the same windows and roster as the shared editors.
-fn uses_menu_canvas(scene: &Scene) -> bool {
-    scene.lifecycle.command_input_kind() == resonance_game::battle::command::InputKind::SharedMenu
-        || scene
-            .candidate
-            .as_ref()
-            .and_then(results::Candidate::linked_menu)
-            .is_some()
 }
 
 /// The page's drawing and command ownership share one success/failure boundary.
 fn render_menu(
     scene: &mut Scene,
-    time: crate::field_ui::HudTime,
+    time: HudTime,
     commands: &mut Commands,
     images: &Assets<Image>,
     server: &AssetServer,
 ) -> Result<bool> {
     scene.menu_ready = true;
-    let shared = uses_menu_canvas(scene);
-    let Some(candidate) = scene.candidate.as_ref() else {
+    let sim = &scene.sim;
+    let Some(page) = sim.lifecycle.command_page() else {
         return Ok(false);
     };
-    let Some(script) = candidate.command_script() else {
-        return Ok(false);
-    };
-    if !shared && script.themed() && script.commands.is_empty() {
-        return Ok(false);
-    }
-    let Some(command) = scene.lifecycle.command_frame() else {
-        return Ok(false);
-    };
-    let editor = shared && script.themed();
-    let result = if editor {
-        scene
-            .hud
-            .render_command_page(candidate, &scene.core, &command, time, script, commands)
-    } else {
-        scene.hud.render_command_script(script, time, commands)
-    }
-    .and_then(|()| scene.hud.menu_images_ready(images, server));
-    if let Ok(ready) = result {
+    let draw = scene
+        .hud
+        .render_command_page(page, &sim.core, time, commands)
+        .and_then(|()| scene.hud.windows.drawn_images_ready(images, server));
+    if let Ok(ready) = draw {
         scene.menu_ready = ready;
         return Ok(true);
     }
-    scene.hud.clear_menu(commands);
-    scene.diagnostics.attempt("battle menu page", result)?;
+    scene.hud.windows.clear_page(commands);
+    scene.diagnostics.attempt("battle menu page", draw)?;
     // A child opened by a strip link draws its own overlay. Its caller is
     // still suspended and can resume after a failed draw.
-    let linked = candidate.linked_menu().is_some();
-    recover_menu(scene, !editor && !linked)?;
+    let root_failed = !page.themed_editor() && page.candidate.linked_menu().is_none();
+    recover_menu(scene, root_failed)?;
     Ok(false)
 }
 
-fn render_command_strip(
-    scene: &mut Scene,
-    command: Option<&resonance_game::battle::command::Frame>,
-    time: crate::field_ui::HudTime,
-    commands: &mut Commands,
-) -> Result<()> {
-    let candidate = scene.candidate.as_ref();
+fn render_command_strip(scene: &mut Scene, time: HudTime) -> Result<()> {
+    let sim = &scene.sim;
+    let candidate = sim.lifecycle.candidate();
     if candidate.is_some_and(results::Candidate::replaces_command_page) {
-        scene.hud.hide_commands(commands);
+        scene.hud.hide_commands();
         return Ok(());
     }
-    let pending = scene.core.pending_item();
-    let result = scene.hud.render_commands(
+    let command = sim.lifecycle.commands().frame();
+    if let Err(error) = scene.hud.render_commands(
         command,
         candidate.and_then(results::Candidate::command_script),
-        scene.lifecycle.formation_notice(),
+        sim.lifecycle.formation_notice(),
         time,
-        pending,
+        sim.core.pending_item(),
         &scene.characters,
-        commands,
-    );
-    if result.is_err() {
-        scene.hud.hide_commands(commands);
-        scene.diagnostics.attempt("battle command strip", result)?;
-        let strip = candidate.is_none_or(|candidate| candidate.editor_frame().is_none())
-            && command.is_some_and(|command| {
-                matches!(command.view, resonance_game::battle::command::View::Strip)
-            });
+    ) {
+        scene.hud.hide_commands();
+        scene.diagnostics.report("battle command strip", error)?;
+        let strip = candidate.is_none_or(|c| c.editor_frame().is_none())
+            && command.is_some_and(|c| matches!(c.view, command::View::Strip));
         recover_menu(scene, strip)?;
     }
     Ok(())
@@ -1800,274 +1357,172 @@ fn render_command_strip(
 /// Compose the ordinary HUD, command strip and translucent pages in draw order.
 fn render_hud(
     scene: &mut Scene,
-    time: crate::field_ui::HudTime,
+    draw: prediction::Draw,
     commands: &mut Commands,
     images: &Assets<Image>,
     server: &AssetServer,
 ) -> Result<bool> {
-    if scene.lifecycle.event().is_some() {
-        scene.hud.hide_for_event(commands);
+    use field_ui::{ActorMarkers, HudInput, RibbonInput};
+    let Scene {
+        sim,
+        hud,
+        markers,
+        view,
+        characters,
+        diagnostics,
+        ..
+    } = scene;
+    if sim.lifecycle.event().is_some() {
+        hud.hide_for_event(commands);
         return Ok(false);
     }
-    let committed = scene
-        .frame
-        .as_ref()
-        .context("active battle has no held frame")?;
-    let frame = if scene.smoothing.active {
-        scene.smoothing.frame()
-    } else {
-        committed
-    };
-    let command = scene.lifecycle.command_frame();
-    let candidate = scene.candidate.as_ref();
+    let committed = &scene.frame;
+    let time = draw.time;
+    let frame = draw.frame(committed);
+    let command = sim.lifecycle.commands().frame();
+    let candidate = sim.lifecycle.candidate();
     // Shared windows also draw scan and result panels. Clear an old
     // submenu before the HUD, while retaining an active page's draw fence.
-    if !uses_menu_canvas(scene)
-        && candidate
-            .and_then(results::Candidate::command_script)
-            .is_none_or(|frame| frame.themed() && frame.commands.is_empty())
-    {
-        scene.hud.clear_menu(commands);
+    if !command.is_some_and(command::Frame::shared) && sim.lifecycle.command_page().is_none() {
+        hud.windows.clear_page(commands);
     }
-    let queued_techniques = frame
-        .actors
-        .iter()
-        .enumerate()
-        .filter(|(_, actor)| actor.side == Side::Party)
-        .map(|(index, _)| {
-            ActorId::from_index(index)
-                .ok()
-                .and_then(|actor| scene.core.pending_technique(actor))
-                .is_some()
-        })
-        .collect::<Vec<_>>();
-    let names = scene
-        .characters
-        .iter()
-        .map(|character| {
-            candidate
-                .and_then(|candidate| candidate.persistent_party().member(character))
-                .and_then(|member| member.name.as_deref())
-        })
-        .collect::<Vec<_>>();
-    let marker_anchors = (0..frame.actors.len())
-        .map(|index| {
-            let actor = resonance_battle::ActorId::from_index(index)?;
-            Ok(super::field_ui::ActorMarkers {
-                target: scene.view.target_anchor(committed, actor),
-                presented_target: if scene.smoothing.active {
-                    scene.view.target_anchor(frame, actor)
-                } else {
-                    None
-                },
-                head: scene.effects.head_position(actor, frame)?,
-                effect_tick: scene
-                    .effects
-                    .actor_effect_ticks()
-                    .get(index)
-                    .copied()
-                    .unwrap_or(0),
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let visible_command = command
-        .as_ref()
-        .filter(|_| !candidate.is_some_and(results::Candidate::replaces_command_page));
-    let target = scene.hud.inspection_target(frame, visible_command);
-    scene.diagnostics.attempt(
-        "battle HUD",
-        scene.hud.render(
-            (committed, frame),
-            super::field_ui::PartyHudInput {
-                characters: &scene.characters,
-                queued_techniques: &queued_techniques,
-                names: &names,
-            },
-            visible_command,
-            target.and_then(|target| {
-                scene
-                    .view
-                    .body_center(frame, target)
-                    .map(|center| (target, center))
-            }),
-            &marker_anchors,
-            time,
-            commands,
-        ),
-    )?;
-    let order = scene.lifecycle.order_selection();
-    let preset_name = match candidate {
-        Some(candidate) => candidate.preset_name(order)?,
-        None => None,
+    markers.clear();
+    let ticks = sim.effects().actor_effect_ticks();
+    for (index, state) in frame.actors.iter().enumerate() {
+        let actor = ActorId::from_index(index)?;
+        markers.push(ActorMarkers {
+            queued: state.side == Side::Party && sim.core.pending_technique(actor).is_some(),
+            target: view.target_anchor(committed, actor),
+            presented_target: time.next.and_then(|_| view.target_anchor(frame, actor)),
+            head: sim.effects().head_position(actor, frame)?,
+            effect_tick: ticks.get(index).copied().unwrap_or(0),
+        });
+    }
+    let input = HudInput {
+        committed,
+        characters,
+        markers,
+        time,
+        command: command
+            .filter(|_| !candidate.is_some_and(results::Candidate::replaces_command_page)),
+        ..HudInput::new(frame)
     };
-    scene.diagnostics.attempt(
-        "battle information ribbons",
-        scene.hud.render_ribbons(
-            frame,
-            super::field_ui::RibbonInput {
-                tick: time.tick,
-                fraction: time.visit,
-                opening_fraction: time.update,
-                menu_open: command.is_some() || frame.target_selector.is_some(),
-                target,
-                order,
-                order_revision: scene.lifecycle.order_revision(),
-            },
-            preset_name.as_deref(),
-            commands,
-        ),
-    )?;
+    let target = input.inspection_target();
+    let inspection = target.and_then(|id| Some((id, view.body_center(frame, id)?)));
+    let drawn = hud.render(input, inspection, commands);
+    diagnostics.attempt("battle HUD", drawn)?;
+    let order = sim.lifecycle.commands().order();
+    let preset = candidate
+        .map(|c| c.preset_name(order))
+        .transpose()?
+        .flatten();
+    let ribbon = RibbonInput {
+        tick: time.tick,
+        fraction: time.visit,
+        opening_fraction: time.update,
+        menu_open: command.is_some() || frame.target_selector.is_some(),
+        target,
+        order,
+        order_revision: sim.lifecycle.commands().revision(),
+    };
+    let drawn = hud.render_ribbons(frame, ribbon, preset.as_deref());
+    diagnostics.attempt("battle information ribbons", drawn)?;
     // A closed menu supplies None; target selection hides the strip.
     if !frame.summon.as_ref().is_some_and(|summon| summon.hide_hud) {
-        render_command_strip(scene, command.as_ref(), time, commands)?;
+        render_command_strip(scene, time)?;
     }
     // The battle clock holds the scene while a submenu draws above its HUD.
     render_menu(scene, time, commands, images, server)
 }
 
-fn scene_cover(frame: &BattleFrame) -> Option<resonance_battle::TransitionFrame> {
-    frame
-        .event_fade
-        .clone()
-        .or_else(|| {
-            frame.summon.as_ref().filter(|s| s.flash_active).map(|s| {
-                resonance_battle::TransitionFrame {
-                    color: [255; 3],
-                    alpha: s.flash,
-                    wipe: None,
-                }
-            })
-        })
-        .or_else(|| {
-            frame
-                .enemy_presentation
-                .as_ref()
-                .and_then(|p| p.flash.clone())
-        })
-}
-
 #[allow(clippy::too_many_arguments)] // Apply held poses after propagation without another animation clock.
 fn render(
     mut commands: Commands,
-    owner: Option<ResMut<Owner>>,
+    mut owner: Option<ResMut<Owner>>,
     viewer: Option<Res<crate::menu_scene::Viewer>>,
-    prediction: Res<crate::field_view::Prediction>,
-    mut globals: Query<&mut GlobalTransform>,
-    mut transforms: Query<&mut Transform>,
-    mut projections: Query<&mut Projection>,
-    mut ui_surfaces: ResMut<Assets<super::field_ui::Surface>>,
-    display: Res<super::display::Display>,
-    mut surfaces: ResMut<Assets<super::materials::TitleSurface>>,
+    mut prediction: ResMut<field_view::Prediction>,
+    controls: Res<crate::input::Controls>,
+    playback: Option<Res<battle_audio::Playback>>,
+    mut batches: Query<&mut crate::model_asset::Batch>,
+    mut camera_poses: Query<(&mut Transform, &mut GlobalTransform, &mut Projection)>,
+
+    display: Res<display::Display>,
+    mut surfaces: ResMut<Assets<materials::TitleSurface>>,
     images: Res<Assets<Image>>,
     server: Res<AssetServer>,
     prompt_device: Res<crate::input_icons::DeviceTracker>,
 ) {
-    let _timer = crate::performance::smoothing_profile::Timer::start(5);
-    let Some(mut owner) = owner else {
+    let Some(owner) = owner.as_deref_mut() else {
         return;
     };
-    // `frame.update` is intentionally frozen while a shared menu owns the
-    // command visit. Keep menu animation on the presentation input clock so
-    // the Tech cursor and popup continue to animate during that pause.
-    let Owner {
-        phase, input_tick, ..
-    } = &mut *owner;
-    let Phase::Scene(scene) = phase else {
+    let request = owner.request.id();
+    let Some(scene) = owner.scene_mut() else {
         return;
     };
     if scene.hud.set_prompt_device(prompt_device.device()) {
-        scene.published_tick = None;
+        scene.submitted = None;
     }
-    if scene.state == SceneState::Warming || scene.failure.is_some() {
+    let Some([camera, _]) = scene.cameras else {
+        return;
+    };
+    if scene.failure.is_some() {
+        return;
+    }
+    let draw = prediction::Draw::sample(
+        &mut prediction,
+        request,
+        scene,
+        &controls.battle,
+        playback.as_deref(),
+        viewer.as_deref(),
+    );
+    let _timer = crate::performance::smoothing_profile::Timer::start(5);
+    // Keep the source that we actually drew. A menu recovery can edit the
+    // scene during this very pass and must cause a fresh submission.
+    let submitted = Submission {
+        source: scene.source,
+        interpolated: draw.time.next.is_some(),
+    };
+    if scene.menu_ready && !submitted.interpolated && scene.submitted == Some(submitted) {
         return;
     }
     let result = (|| -> Result<()> {
-        let next = prediction.battle();
-        if scene.published_tick == Some(*input_tick)
-            && scene.menu_ready
-            && next.is_none()
-            && !scene.smoothing.active
-        {
-            return scene.view.restore_pose(&mut globals);
-        }
-        let frame = scene
-            .frame
-            .as_ref()
-            .context("active battle has no held frame")?;
-        let visual = match next {
-            Some(next) => scene.smoothing.sample(
-                (*input_tick, prediction.counts()[0]),
-                frame,
-                &scene.particles,
-                next,
-                prediction.alpha,
-            ),
-            None => (frame, scene.particles.as_slice()),
-        };
+        let frame = &scene.frame;
         scene.diagnostics.attempt(
             "battle rendering",
             scene.view.apply(
-                visual,
-                crate::battle_view::interpolation::Input {
-                    source: frame,
-                    next: next.map(|next| &next.frame),
-                    revision: (*input_tick, prediction.counts()[0]),
-                    alpha: if next.is_some() { prediction.alpha } else { 0. },
-                },
+                camera,
+                draw.frame(frame),
+                draw.view(frame),
                 &mut commands,
-                &mut globals,
-                &mut transforms,
-                &mut projections,
+                &mut batches,
+                &mut camera_poses,
                 &mut surfaces,
             ),
         )?;
-        scene.smoothing.active = next.is_some();
-        // Feedback ages on the next fixed visit only if that visit runs its clock.
-        let visit = next.map_or(0., |_| prediction.alpha);
-        let time = crate::field_ui::HudTime {
-            tick: *input_tick,
-            viewer: viewer.as_deref(),
-            next,
-            visit,
-            update: if next.is_some_and(|n| n.frame.update != frame.update) {
-                visit
-            } else {
-                0.
-            },
-            feedback: if next.is_some_and(|n| !n.frame.clock.feedback_paused()) {
-                visit
-            } else {
-                0.
-            },
-        };
-        render_hud(scene, time, &mut commands, &images, &server)?;
+        render_hud(scene, draw, &mut commands, &images, &server)?;
+        let frame = &scene.frame;
+        let forecast: Option<field_ui::TransitionPrediction> =
+            draw.time.next.map(|endpoint| (endpoint, draw.time.visit));
         if let Some(dialogue) = &mut scene.dialogue {
-            if let Some(event) = scene.lifecycle.event() {
+            if let Some(event) = scene.sim.lifecycle.event() {
                 scene.hud.render_event_dialogue(
                     dialogue,
                     &event.events.world,
                     &event.dialogue,
-                    scene
-                        .frame
-                        .as_ref()
-                        .context("battle dialogue has no held frame")?,
-                    next.map(|endpoint| (endpoint, prediction.alpha)),
+                    frame,
+                    forecast,
                     display.0,
                     &mut commands,
-                    &mut ui_surfaces,
                 )?;
             } else {
                 dialogue.hide(&mut commands);
             }
         }
-        let frame = scene
-            .frame
-            .as_ref()
-            .context("battle transition has no held frame")?;
-        let scene_cover = scene_cover(frame);
-        let transition = scene.core.transition();
+        let scene_cover = frame.scene_cover();
+        let transition = scene.sim.core.transition();
         let victory_fade = scene_cover.is_none()
-            && frame.recognized_result == Some(resonance_battle::BattleResult::Victory)
+            && frame.recognized_result == Some(BattleResult::Victory)
             && transition.is_some_and(|fade| fade.wipe.is_none());
         scene.diagnostics.attempt(
             "battle transition",
@@ -2078,21 +1533,12 @@ fn render(
                     .enemy_presentation
                     .as_ref()
                     .map_or(0, |opening| opening.letterbox),
-                next.map(|next| crate::field_ui::TransitionPrediction {
-                    cover: next.cover.as_ref(),
-                    letterbox: next
-                        .frame
-                        .enemy_presentation
-                        .as_ref()
-                        .map_or(0, |opening| opening.letterbox),
-                    hourglass_remaining: next.frame.hourglass_remaining,
-                    alpha: prediction.alpha,
-                }),
-                &mut commands,
+                forecast,
             ),
         )?;
+        scene.hud.publish(&mut commands)?;
         scene.view.submit_frame();
-        scene.published_tick = Some(*input_tick);
+        scene.submitted = Some(submitted);
         Ok(())
     })();
     if let Err(error) = result {
@@ -2105,9 +1551,9 @@ fn render(
 fn commit(world: &mut World, request: &Request, completed: results::Completed) -> Result<()> {
     let outcome = completed.result;
     let mut session = world
-        .get_resource_mut::<super::new_game::Session>()
+        .get_resource_mut::<new_game::Session>()
         .context("battle return lost its retained field")?;
-    completed.commit(&mut session.events_mut().world, request)?;
+    completed.commit(&mut session.events.world, request)?;
     info!(
         "Battle request {} completed once with {:?}",
         request.id(),
@@ -2142,14 +1588,11 @@ fn native_technique(
 fn owned_key<T: resonance_content::resources::Resource>(
     library: &resonance_content::library::Library,
     path: &str,
-    owner: &resonance_content::characters::Key,
+    owner: &CharacterKey,
     original: u32,
 ) -> Result<resonance_content::resources::Key<T>> {
     library
-        .document::<BTreeMap<
-            resonance_content::characters::Key,
-            resonance_content::resources::NativeBindings<T>,
-        >>(path)?
+        .document::<BTreeMap<CharacterKey, resonance_content::resources::NativeBindings<T>>>(path)?
         .get(owner)
         .context("fixture owner has no native bindings")?
         .target(original)
@@ -2174,114 +1617,56 @@ pub(crate) fn skip_shatter_duration_for_benchmark(app: &mut App) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::test_support::TestApp;
     use resonance_game::battle::encounter::fixtures::native_formation;
 
-    pub(crate) fn regal_encounter() -> Result<Package> {
-        let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
-            Into::into,
-        );
-        let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
-        let library = resonance_content::library::Library::open(&root, &[])?;
-        let mut snapshot = library.snapshot();
-        resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
-        let files = Files::from_snapshot(snapshot, || false, diagnostics)?;
-        let data = SessionData::load(&files)?;
-        let menus = data
-            .rules
-            .as_ref()
-            .context("missing prepared menu rules")?
-            .clone();
-        let mut party = Party::new(&data, Default::default())?;
-        let regal = library.native_key::<resonance_content::characters::Entry>(8)?;
-        party.formation = vec![regal.clone()];
-        party.field_leader = Some(regal.clone());
+    fn regal_encounter() -> Result<(
+        Simulation,
+        resonance_game::battle::Media<battle_audio::Assets, Vec<field_ui::BattleEnemyHud>>,
+    )> {
+        let game = crate::test_support::gameplay(&crate::test_support::installed_library()?)?;
+        let library = &game.session.namespace;
+        let mut party = fixtures::party(&game.session, &[8])?;
         party.settings.battle_controls = [2; 4];
-        let member = party
-            .members
-            .iter_mut()
-            .find(|member| member.character == regal)
-            .context("missing Regal fixture member")?;
-        member.techniques.clear();
+        let index = party
+            .member_index(&party.formation[0])
+            .map_err(anyhow::Error::msg)?;
+        let member = &mut party.members[index];
+        member.training.techniques.clear();
         member.disabled_techniques.clear();
-        member.arte_bindings.clear();
+        member.training.arte_bindings.clear();
         member
+            .training
             .technique_uses
             .remove(&library.native_key::<resonance_content::arte::document::Entry>(201)?);
-        party.validate(&data)?;
-        let (assets, prepared, audio) = {
-            let mut snapshot = files
-                .library()
-                .context("named library is required")?
-                .snapshot();
-            let catalogue = resonance_content::battle_audio::document::Catalogue::capture(
-                &mut snapshot,
-                &(|| false),
-            )?;
-            let inputs = resonance_game::battle::encounter::Assets::capture(
-                &mut snapshot,
-                &menus,
-                &data,
-                &party,
-                native_formation(
-                    &library,
-                    2,
-                    13,
-                    resonance_events::battle::DefeatPolicy::GameOver,
-                )?,
-                files.diagnostics().clone(),
-                &(|| false),
-            )?;
-            let (mut assets, prepared, selected) = inputs.prepare_named(
-                &menus,
-                encounter::PrepareOptions {
-                    hunting_symbol: None,
-                    event_flags: Default::default(),
-                    devils_arms_unlocked: false,
-                    victory_story_flags: [false; 2],
-                    random_seed: 1,
-                    field: Some(
-                        library
-                            .native_key::<resonance_content::field::document::Definition>(332)?,
-                    ),
-                    world_music: 0,
-                    story: 2500,
-                    colette_state: 0,
-                    overlimit_boost: false,
-                },
-                &catalogue,
-            )?;
-            let audio = crate::battle_audio::Assets::capture_named(
-                &catalogue,
-                &selected,
-                &mut snapshot,
-                files.diagnostics().clone(),
-                &mut Default::default(),
-                &|| false,
-            )?;
-            capture_view_files(&mut snapshot)?;
-            assets.files = Files::from_snapshot(snapshot, || false, files.diagnostics().clone())?;
-            Ok::<_, anyhow::Error>((assets, prepared, audio))
-        }?;
-        let catalogue = assets.catalogue.clone();
-        // View retains its diagnostic and skip policy for an invalid stage.
-        let scenery_models = if assets.stage.validate().is_ok() {
-            resonance_game::battle::stage::Model::load(&assets.files, &assets.stage)?
-        } else {
-            Default::default()
-        };
-        Ok(Package {
-            assets: Arc::new(assets),
-            scenery_models,
-            prepared,
-            audio,
-            party,
-            menus,
-            data: Arc::new(data),
-            catalogue,
-            gameplay_random: resonance_events::GameplayRandom::new(1),
-            entry_seed: 1,
-        })
+        party.validate(&game.session)?;
+        let mut world = resonance_events::GameWorld::default();
+        world.party = Some(party);
+        world.gameplay_random = resonance_events::GameplayRandom::new(1);
+        let request = world
+            .request_battle(native_formation(
+                library,
+                2,
+                13,
+                resonance_events::battle::DefeatPolicy::GameOver,
+            )?)
+            .map_err(anyhow::Error::msg)?
+            .clone();
+        let entry = Entry::fixture(
+            &world,
+            &request,
+            game.session.clone(),
+            encounter::PrepareOptions {
+                random_seed: 1,
+                field: Some(library.native_key(332)?),
+                story: 2500,
+                ..default()
+            },
+        )?;
+        let mut resident = loading::Resident::default();
+        resident.diagnostics = game.files.diagnostics().clone();
+        crate::test_support::await_preparation(&prepare_entry(entry, &resident)?)?
+            .enter(&world, &request)
     }
 
     #[test]
@@ -2289,14 +1674,10 @@ pub(crate) mod tests {
     fn newly_learned_technique_reaches_the_live_notice_consumer() -> Result<()> {
         use resonance_battle::{ActionRequest, Activity, BattleInput, Cue};
         use resonance_content::diagnostics::Diagnostics;
-        let Package {
-            assets,
-            prepared,
-            menus,
-            data,
-            ..
-        } = regal_encounter()?;
-        let mut menus = (*menus).clone();
+        let (sim, assets) = regal_encounter()?;
+        let candidate = sim.lifecycle.candidate().unwrap();
+        let mut data = candidate.session().clone();
+        let menus = Arc::make_mut(&mut Arc::make_mut(&mut data).rules);
         for key in ["strategy_title", "unison_title"] {
             menus.presentation.labels.remove(key);
         }
@@ -2306,17 +1687,12 @@ pub(crate) mod tests {
             .description[0]
             .push('\u{e000}');
         menus.validate_gameplay()?;
-        // Construct the same notice lookup before learning occurs.
-        let names = action_names(
-            &prepared.core,
-            &prepared.results.actors,
-            &menus,
-            &assets.files,
-            &prepared.feedback,
-        );
-        let technique = native_technique(&assets.files, symphonia_constants::TechniqueId::Mirage)?;
-        let owner = prepared.results.actors[0].0;
-        let mut battle = prepared.core;
+        let technique = native_technique(
+            &assets.graphics.files,
+            symphonia_constants::TechniqueId::Mirage,
+        )?;
+        let owner = candidate.setup().actors[0].0;
+        let mut battle = sim.core;
         assert_eq!(battle.technique_is_current(owner, technique), Some(false));
         let mut ready = false;
         for _ in 0..300 {
@@ -2328,7 +1704,7 @@ pub(crate) mod tests {
                 break;
             }
         }
-        ensure!(ready, "Regal did not finish entry");
+        ready.require("Regal did not finish entry")?;
         let action = battle.record_technique_acquisition(owner, technique)?;
         assert_eq!(battle.technique_is_current(owner, technique), Some(true));
         let target = battle
@@ -2337,19 +1713,16 @@ pub(crate) mod tests {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, AssetPlugin::default()))
             .init_asset::<Image>();
-        let server = app.world().resource::<AssetServer>().clone();
-        let mut materials = Assets::default();
+        let server = app.read_resource::<AssetServer>().clone();
         let mut hud = crate::field_ui::BattleHud::load(
-            assets.ui.clone(),
-            Arc::new(menus),
+            assets.ui,
             data,
-            |path| Ok(assets.files.read(path)?.to_vec()),
+            |path| Ok(assets.graphics.files.read(path)?.to_vec()),
             &[],
             false,
             &server,
-            &mut materials,
-            &mut app.world_mut().resource_mut::<Assets<Image>>(),
-            assets.files.diagnostics(),
+            &mut app.edit_resource::<Assets<Image>>(),
+            assets.graphics.files.diagnostics(),
             &crate::field_ui::Resident::default(),
         )?;
         let diagnostics = Diagnostics::new(true);
@@ -2368,8 +1741,7 @@ pub(crate) mod tests {
             update_hud(
                 &mut hud,
                 &frame,
-                &names,
-                &prepared.feedback,
+                &sim.feedback.resources,
                 &diagnostics,
                 battle.is_paused(),
             )?;
@@ -2416,49 +1788,25 @@ pub(crate) mod tests {
         app.add_systems(PostUpdate, publish.in_set(PublishBattle));
         app.world_mut()
             .spawn((Camera::default(), Frustum::default()));
-        let user_label = app
-            .world_mut()
-            .spawn((Visibility::Visible, Transform::default(), NoFrustumCulling))
-            .id();
-        let backdrop = app
-            .world_mut()
-            .spawn((Visibility::Hidden, Transform::default(), NoFrustumCulling))
-            .id();
+        let [user_label, backdrop] = [Visibility::Visible, Visibility::Hidden]
+            .map(|state| app.spawn_node((state, Transform::default(), NoFrustumCulling)));
+        let assert_published = |app: &App, entity, visible| {
+            assert_eq!(app.component::<InheritedVisibility>(entity).get(), visible);
+            assert_eq!(app.component::<ViewVisibility>(entity).get(), visible);
+        };
         app.update();
-        assert!(
-            app.world()
-                .get::<InheritedVisibility>(user_label)
-                .unwrap()
-                .get()
-        );
-        assert!(app.world().get::<ViewVisibility>(user_label).unwrap().get());
-        assert!(
-            !app.world()
-                .get::<InheritedVisibility>(backdrop)
-                .unwrap()
-                .get()
-        );
+        assert_published(&app, user_label, true);
+        assert!(!app.component::<InheritedVisibility>(backdrop).get());
 
-        app.world_mut().resource_mut::<Publication>().0 = vec![(user_label, Visibility::Hidden)];
-        app.update();
-        assert!(
-            !app.world()
-                .get::<InheritedVisibility>(user_label)
-                .unwrap()
-                .get()
-        );
-        assert!(!app.world().get::<ViewVisibility>(user_label).unwrap().get());
-
-        app.world_mut().resource_mut::<Publication>().0 = vec![(backdrop, Visibility::Visible)];
-        app.update();
-        assert!(
-            app.world()
-                .get::<InheritedVisibility>(backdrop)
-                .unwrap()
-                .get()
-        );
-        assert!(app.world().get::<ViewVisibility>(backdrop).unwrap().get());
-        assert!(!app.world().get::<ViewVisibility>(user_label).unwrap().get());
+        for (entity, state) in [
+            (user_label, Visibility::Hidden),
+            (backdrop, Visibility::Visible),
+        ] {
+            app.edit_resource::<Publication>().0.push((entity, state));
+            app.update();
+            assert_published(&app, entity, state == Visibility::Visible);
+        }
+        assert!(!app.component::<ViewVisibility>(user_label).get());
     }
 
     #[test]
@@ -2471,21 +1819,19 @@ pub(crate) mod tests {
                 (|mut visits: ResMut<Visits>| visits.0 += 1).run_if(field_running),
             );
         app.update();
-        assert_eq!(app.world().resource::<Visits>().0, 1);
-        app.world()
-            .resource::<super::super::loading::Resident>()
+        assert_eq!(app.read_resource::<Visits>().0, 1);
+        app.read_resource::<super::super::loading::Resident>()
             .battle
             .store(true, Ordering::Release);
         for _ in 0..3 {
             app.update();
         }
-        assert_eq!(app.world().resource::<Visits>().0, 1);
-        app.world()
-            .resource::<super::super::loading::Resident>()
+        assert_eq!(app.read_resource::<Visits>().0, 1);
+        app.read_resource::<super::super::loading::Resident>()
             .battle
             .store(false, Ordering::Release);
         app.update();
-        assert_eq!(app.world().resource::<Visits>().0, 2);
+        assert_eq!(app.read_resource::<Visits>().0, 2);
     }
 
     #[test]

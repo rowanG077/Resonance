@@ -1,24 +1,57 @@
-use crate::{message::TextEncoding, scenario};
+use crate::{authored, message::TextEncoding, scenario};
 use std::{collections::BTreeMap, sync::Arc};
 use thiserror::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The saved width is the number of bytes occupied in scenario memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
 pub enum Width {
-    S8,
-    S16,
-    S32,
+    S8 = 1,
+    S16 = 2,
+    S32 = 4,
 }
-impl Width {
-    pub const fn bytes(self) -> usize {
-        match self {
-            Self::S8 => 1,
-            Self::S16 => 2,
-            Self::S32 => 4,
+impl TryFrom<u8> for Width {
+    type Error = String;
+    fn try_from(bytes: u8) -> Result<Self, String> {
+        match bytes {
+            1 => Ok(Self::S8),
+            2 => Ok(Self::S16),
+            4 => Ok(Self::S32),
+            _ => Err(format!("invalid script resource cell width {bytes}")),
         }
     }
 }
+impl From<Width> for u8 {
+    fn from(width: Width) -> Self {
+        width as u8
+    }
+}
+impl Width {
+    pub const fn bytes(self) -> usize {
+        self as usize
+    }
+    /// Indexed event addresses count signed elements, not bytes.
+    pub(crate) fn indexed(self, base: u16, index: i32) -> Option<u16> {
+        u16::try_from(i64::from(base) + i64::from(index) * self.bytes() as i64).ok()
+    }
+}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Address an entire authored value. Indices are evaluated once, before the
+/// right-hand side, and remain live across nested calls or suspension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    Local,
+    State,
+    /// The local holds the already scaled displacement inside the array.
+    Indexed {
+        offset: u16,
+        bound: u16,
+        state: bool,
+    },
+    Path(Arc<[crate::managed::PathStep]>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
     Managed(crate::managed::Instruction),
     Push(i32),
@@ -32,26 +65,51 @@ pub enum Op {
     BranchFalse(u32),
     Native(u8),
     AuthoredNative(u16),
-    CallScreen { opcode: u16, interface: u16 },
+    CallScreen {
+        opcode: u16,
+        interface: Arc<authored::ScreenInterface>,
+    },
     End,
-    LoadState(u16),
-    StoreState(u16),
-    LoadStateIndexed { base: u16, len: u16 },
-    StoreStateIndexed { base: u16, len: u16 },
-    LoadLocal(u16),
-    StoreLocal(u16),
-    LoadLocalIndexed { base: u16, len: u16 },
-    StoreLocalIndexed { base: u16, len: u16 },
+    /// Storage, base slot and flattened width.
+    Read(Place, u16, u16),
+    Write(Place, u16, u16),
     Pop,
     ArgumentValues(u16),
     BranchFalseStack(u32),
     CallFunction(u16),
     SpawnFunction(u16),
-    JoinTask { results: u16 },
+    JoinTask {
+        results: u16,
+    },
     ReturnValues(u16),
-    Unary(crate::authored::UnaryOp),
-    Binary(crate::authored::BinaryOp),
-    Convert(crate::authored::Conversion),
+    Unary(authored::UnaryOp),
+    Binary(authored::BinaryOp),
+    Convert(authored::Conversion),
+}
+
+/// Adjacent scenario operations at a native call. Matching observes the
+/// original linked program, even when several calls are specialized together.
+pub struct NativeSite<'a> {
+    program: &'a Program,
+    call: &'a scenario::Instruction,
+}
+impl NativeSite<'_> {
+    pub fn follows(&self, ops: &[Op]) -> bool {
+        let mut pc = self.call.pc;
+        for op in ops.iter().rev() {
+            let Some(i) = self.program.code.previous(pc) else {
+                return false;
+            };
+            if i.executable() != *op {
+                return false;
+            }
+            pc = i.pc;
+        }
+        true
+    }
+    pub fn precedes(&self, ops: &[Op]) -> bool {
+        self.program.code.after(self.call.end_pc(), ops).is_some()
+    }
 }
 
 /// Immutable, validated code shared by all instances of an event resource.
@@ -59,9 +117,9 @@ pub enum Op {
 pub struct Program {
     entry: u32,
     events: BTreeMap<(u32, u32), u32>,
-    code: Arc<BTreeMap<u32, scenario::Instruction>>,
-    authored: Option<crate::authored::Module>,
-    scenario_assets: Vec<crate::authored::AssetDeclaration>,
+    code: Arc<scenario::Words<scenario::Instruction>>,
+    authored: Option<Arc<authored::Module>>,
+    scenario_assets: Vec<authored::AssetDeclaration>,
     messages: Arc<[crate::message::Message]>,
 }
 
@@ -73,29 +131,34 @@ pub enum ProgramError {
     Invalid(String),
 }
 
+type Link<T = ()> = Result<T, ProgramError>;
+
+fn invalid<T>(message: impl Into<String>) -> Link<T> {
+    Err(ProgramError::Invalid(message.into()))
+}
+
 impl scenario::Analysis {
     /// Admit the same executable instructions as the VM without materializing a Program.
-    pub fn decode(bytes: &[u8]) -> Result<Self, ProgramError> {
+    pub fn decode(bytes: &[u8]) -> Link<Self> {
         // Header/code PCs are 16-bit word offsets; bound analysis allocations.
         if bytes.len() > scenario::BINARY_LIMIT {
-            return Err(ProgramError::Invalid("resource exceeds 4 MiB".into()));
+            return invalid("resource exceeds 4 MiB");
         }
         let analysis = scenario::analyze(bytes)?;
         analysis.check_instructions()?;
         Ok(analysis)
     }
 
-    pub(crate) fn check_instructions(&self) -> Result<(), ProgramError> {
-        let invalid = |message: String| ProgramError::Invalid(message);
+    pub(crate) fn check_instructions(&self) -> Link {
         if self.has_errors() {
-            return Err(invalid(
+            return invalid(
                 self.diagnostics
                     .iter()
                     .filter(|d| d.severity == scenario::Severity::Error)
                     .map(|d| d.message.as_str())
                     .collect::<Vec<_>>()
                     .join("; "),
-            ));
+            );
         }
         let header = self.header;
         // The registry is an overlay, not a prefix defining code boundaries.
@@ -104,91 +167,76 @@ impl scenario::Analysis {
             && (header.auxiliary_offset() < header.code_base()
                 || header.auxiliary_offset() > self.data.len())
         {
-            return Err(invalid("invalid auxiliary offset".into()));
+            return invalid("invalid auxiliary offset");
         }
-        for (&pc, instruction) in self.instructions.iter() {
+        for instruction in self.instructions() {
+            let pc = instruction.pc;
             instruction.operation()?;
             if instruction
                 .successors()
-                .any(|target| !self.instructions.contains_key(&target))
+                .any(|target| self.instruction(target).is_none())
             {
-                return Err(invalid(format!(
-                    "instruction at PC {pc:#x} targets operand data"
-                )));
+                return invalid(format!("instruction at PC {pc:#x} targets operand data"));
             }
         }
         for record in self.records.iter().filter(|r| r.active()) {
-            if !self.instructions.contains_key(&record.pc) {
-                return Err(invalid("invalid event entry".into()));
+            if self.instruction(record.pc).is_none() {
+                return invalid("invalid event entry");
             }
         }
-        if !self
-            .instructions
-            .contains_key(&u32::from(header.default_pc))
-        {
-            return Err(invalid("invalid default entry".into()));
+        if self.instruction(u32::from(header.default_pc)).is_none() {
+            return invalid("invalid default entry");
         }
         Ok(())
     }
 }
 
 impl Program {
-    pub fn decode(bytes: &[u8]) -> Result<Self, ProgramError> {
+    pub fn decode(bytes: &[u8]) -> Link<Self> {
         Self::decode_with_analysis(bytes).map(|(program, _)| program)
     }
 
     /// Decode an imported scenario whose auxiliary text has already been normalized.
-    pub fn decode_utf8(bytes: &[u8]) -> Result<Self, ProgramError> {
+    pub fn decode_utf8(bytes: &[u8]) -> Link<Self> {
         Self::decode_with_analysis_utf8(bytes).map(|(program, _)| program)
     }
 
-    pub fn decode_with_analysis_utf8(
-        bytes: &[u8],
-    ) -> Result<(Self, scenario::Analysis), ProgramError> {
+    pub fn decode_with_analysis_utf8(bytes: &[u8]) -> Link<(Self, scenario::Analysis)> {
         Self::link_scenario_with_encoding(bytes, Vec::new(), &[], TextEncoding::Utf8)
     }
 
     /// Decode a runtime program and retain the same instruction analysis for source tools.
-    pub fn decode_with_analysis(bytes: &[u8]) -> Result<(Self, scenario::Analysis), ProgramError> {
-        Self::link_scenario(bytes, Vec::new(), &[])
+    pub fn decode_with_analysis(bytes: &[u8]) -> Link<(Self, scenario::Analysis)> {
+        Self::link_scenario_with_encoding(bytes, Vec::new(), &[], TextEncoding::ShiftJis)
     }
 
     /// Relocate asset operands before sharing the instruction graph with the VM
     /// and dependency analysis. An index is local to this program, never a selector.
-    pub fn link_scenario(
-        bytes: &[u8],
-        assets: Vec<crate::authored::AssetDeclaration>,
-        offsets: &[usize],
-    ) -> Result<(Self, scenario::Analysis), ProgramError> {
-        Self::link_scenario_with_encoding(bytes, assets, offsets, TextEncoding::ShiftJis)
-    }
-
     /// Resolve a source table's encoding once, while linking its dialogue and assets.
     pub fn link_scenario_with_encoding(
         bytes: &[u8],
-        assets: Vec<crate::authored::AssetDeclaration>,
+        assets: Vec<authored::AssetDeclaration>,
         offsets: &[usize],
         encoding: TextEncoding,
-    ) -> Result<(Self, scenario::Analysis), ProgramError> {
+    ) -> Link<(Self, scenario::Analysis)> {
         let mut analysis = scenario::Analysis::decode(bytes)?;
         analysis.text_encoding = encoding;
         for &offset in offsets {
             let instruction = analysis.at_offset(offset).copied().ok_or_else(|| {
                 ProgramError::Invalid(format!("asset outside executable code at {offset:#x}"))
             })?;
-            if instruction.encoding.mnemonic != "push.u16"
+            if instruction.encoding != scenario::Encoding::PushU16
                 || !assets
                     .get(instruction.operand as usize)
                     .is_some_and(|a| a.index == instruction.operand as u32)
             {
-                return Err(ProgramError::Invalid(format!(
-                    "invalid asset operand at {offset:#x}"
-                )));
+                return invalid(format!("invalid asset operand at {offset:#x}"));
             }
-            Arc::make_mut(&mut analysis.instructions)
-                .get_mut(&instruction.pc)
+            Arc::make_mut(&mut analysis.code)
+                .slot(instruction.pc)
+                .as_mut()
                 .unwrap()
-                .encoding = &scenario::ASSET;
+                .encoding = scenario::Encoding::Asset;
         }
         let header = analysis.header;
         let mut events = BTreeMap::new();
@@ -201,260 +249,34 @@ impl Program {
         let program = Self {
             entry,
             events,
-            code: Arc::clone(&analysis.instructions),
+            code: Arc::clone(&analysis.code),
             authored: None,
             scenario_assets: assets,
             messages: match analysis.messages() {
                 Ok(messages) => messages.into(),
                 // A raw auxiliary section may hold data other than a string table.
                 Err(crate::message::MessageError::Table) => Arc::default(),
-                Err(error) => return Err(ProgramError::Invalid(format!("message table: {error}"))),
+                Err(error) => return invalid(format!("message table: {error}")),
             },
         };
         Ok((program, analysis))
     }
 
-    /// PCs in authored modules are instruction indices, independent of scenario byte offsets.
-    pub fn from_authored(module: crate::authored::Module) -> Result<Self, ProgramError> {
-        let invalid = |message: &str| ProgramError::Invalid(message.into());
-        if module.functions.is_empty() && !module.code.is_empty() {
-            return Err(invalid(
-                "authored module has instructions without functions",
-            ));
-        }
-        let entry = module.functions.first().map_or(0, |first| first.entry);
-        if let Some(managed) = &module.managed {
-            managed.graph.check().map_err(ProgramError::Invalid)?;
-            if !managed.graph.contains(managed.result) {
-                return Err(invalid("managed result references a missing type"));
-            }
-        }
-        if module.assets.iter().enumerate().any(|(index, asset)| {
-            asset.index as usize != index
-                || asset.kind.is_empty()
-                || asset.path.is_empty()
-                || asset.path.starts_with('/')
-                || asset
-                    .path
-                    .split('/')
-                    .any(|part| part.is_empty() || matches!(part, "." | ".."))
-        }) {
-            return Err(invalid("invalid authored asset bank"));
-        }
-        if module.strings.len() > i32::MAX as usize
-            || module
-                .strings
-                .iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                != module.strings.len()
-        {
-            return Err(invalid(
-                "authored strings must have unique, representable indices",
-            ));
-        }
-        let mut state_names = std::collections::BTreeSet::new();
-        let mut menu_slots = 0;
-        for state in &module.states {
-            if state.scope != crate::authored::StateScope::Persistent {
-                menu_slots += 1;
-                if menu_slots > crate::authored::VALUE_SLOT_LIMIT {
-                    return Err(invalid("too many menu state slots"));
-                }
-            }
-            if state.name.is_empty()
-                || !state_names.insert(&state.name)
-                || !state.accepts(state.initial)
-            {
-                return Err(invalid("invalid or duplicate state declaration"));
-            }
-            if let crate::authored::ValueLayout::Scalar(crate::authored::Type::Asset(kind)) =
-                state.layout
-                && !module
-                    .assets
-                    .get(state.initial as usize)
-                    .is_some_and(|asset| asset.kind == kind)
-            {
-                return Err(invalid(
-                    "persistent asset default is absent from the program bank",
-                ));
-            }
-        }
-        if let Some(screen) = &module.screen {
-            screen.validate().map_err(ProgramError::Invalid)?;
-            if !module.functions.first().is_some_and(|entry| {
-                entry.is_task
-                    && matches!(&entry.parameter_layout,
-                    crate::authored::ValueLayout::Sequence(args)
-                        if args.as_slice() == std::slice::from_ref(&screen.request.layout))
-                    && screen.result.layout.slots() == Some(usize::from(entry.results))
-            }) {
-                return Err(invalid("screen contract does not match the entry task"));
-            }
-        }
-        for (&index, interface) in &module.screen_assets {
-            if !module
-                .assets
-                .get(index as usize)
-                .is_some_and(|asset| asset.kind == crate::authored::SCREEN_KIND)
-            {
-                return Err(invalid("screen contract requires a screen asset"));
-            }
-            interface.validate().map_err(ProgramError::Invalid)?;
-        }
-        for interface in &module.screen_calls {
-            interface.validate().map_err(ProgramError::Invalid)?;
-        }
-        let valid_pc = |pc: u32| (pc as usize) < module.code.len();
-        let graph = module.managed.as_ref().map(|m| m.graph.as_ref());
-        let mut entries = std::collections::BTreeSet::new();
-        let mut names = std::collections::BTreeSet::new();
-        for function in &module.functions {
-            let slots = function
-                .parameter_layout
-                .validated_slots(graph)
-                .map_err(ProgramError::Invalid)?;
-            if !valid_pc(function.entry)
-                || function.parameters > function.locals
-                || slots != Some(usize::from(function.parameters))
-                || usize::from(function.locals) > crate::authored::LOCAL_SLOT_LIMIT
-                || usize::from(function.results) > crate::authored::VALUE_SLOT_LIMIT
-                || function.parameters > 64
-                || !entries.insert(function.entry)
-                || !names.insert(&function.name)
-            {
-                return Err(invalid(
-                    "invalid, duplicate, or oversized authored function",
-                ));
-            }
-        }
-        crate::authored::validate_natives(&module.natives).map_err(ProgramError::Invalid)?;
-        let natives: std::collections::BTreeSet<_> =
-            module.natives.iter().map(|native| native.opcode).collect();
-        for (&index, template) in &module.templates {
-            use crate::authored::{MAX_MESSAGE_ARGUMENTS, MessagePart, Type};
-            let mut parameters = std::collections::BTreeSet::new();
-            if index as usize >= module.texts.len()
-                || template.parameters.len() > MAX_MESSAGE_ARGUMENTS
-                || template.parameters.iter().any(|parameter| {
-                    !matches!(parameter.ty, Type::I32 | Type::TextReference { .. })
-                        || !parameters.insert(&parameter.name)
-                })
-                || template.parts.iter().any(|part| matches!(part, MessagePart::Argument(index) if usize::from(*index) >= template.parameters.len()))
-            {
-                return Err(invalid("invalid authored message template"));
-            }
-        }
-        for (pc, op) in module.code.iter().enumerate() {
-            match *op {
-                Op::Asset(index) if (index as usize) >= module.assets.len() => {
-                    return Err(invalid("authored asset references a missing declaration"));
-                }
-                Op::Managed(op) => {
-                    use crate::managed::Instruction::*;
-                    let managed = module
-                        .managed
-                        .as_ref()
-                        .ok_or_else(|| invalid("managed instruction lacks its type graph"))?;
-                    let valid = match op {
-                        Literal(index) => (index as usize) < managed.literals.len(),
-                        Record(index) => (index as usize) < managed.records.len(),
-                        ReadPath { local, path } | WritePath { local, path } => {
-                            usize::from(local) < crate::authored::LOCAL_SLOT_LIMIT
-                                && managed.paths.get(path as usize).is_some_and(|path| {
-                                    use crate::managed::{PathStep, Selector};
-                                    path.iter().all(|step| match step {
-                                        PathStep::Project(ty) => managed.graph.contains(*ty),
-                                        PathStep::Member(Selector::Index(slot)) => {
-                                            usize::from(*slot) < crate::authored::LOCAL_SLOT_LIMIT
-                                        }
-                                        PathStep::Member(Selector::Field(_)) => true,
-                                    })
-                                })
-                        }
-                        NumericUnary { ty, .. }
-                        | NumericBinary { ty, .. }
-                        | Project(ty)
-                        | Construct(ty)
-                        | Check(ty)
-                        | Keys(ty)
-                        | VariantTag(ty) => managed.graph.contains(ty),
-                        _ => true,
-                    };
-                    if !valid {
-                        return Err(invalid("managed instruction references missing metadata"));
-                    }
-                }
-                Op::Jump(target) | Op::BranchFalseStack(target) if !valid_pc(target) => {
-                    return Err(invalid("authored jump targets missing instruction"));
-                }
-                Op::CallFunction(index) | Op::SpawnFunction(index)
-                    if usize::from(index) >= module.functions.len() =>
-                {
-                    return Err(invalid("authored call targets missing function"));
-                }
-                Op::SpawnFunction(index) if !module.functions[usize::from(index)].is_task => {
-                    return Err(invalid("spawn targets a synchronous function"));
-                }
-                Op::LoadState(index) | Op::StoreState(index)
-                    if usize::from(index) >= module.states.len() =>
-                {
-                    return Err(invalid("state instruction targets missing declaration"));
-                }
-                Op::LoadStateIndexed { base, len } | Op::StoreStateIndexed { base, len }
-                    if len == 0 || usize::from(base) + usize::from(len) > module.states.len() =>
-                {
-                    return Err(invalid("invalid indexed state range"));
-                }
-                Op::End if module.screen.is_some() => {
-                    return Err(invalid("typed screens must return a reply"));
-                }
-                Op::CallScreen { opcode, interface } => {
-                    if usize::from(interface) >= module.screen_calls.len()
-                        || !module
-                            .natives
-                            .iter()
-                            .any(|d| d.opcode == opcode && d.is_screen_call())
-                    {
-                        return Err(invalid(
-                            "screen call requires a valid interface and suspending screen native",
-                        ));
-                    }
-                }
-                Op::AuthoredNative(opcode) if !natives.contains(&opcode) => {
-                    return Err(invalid("authored native lacks declaration"));
-                }
-                Op::Native(_)
-                | Op::Load(..)
-                | Op::Argument
-                | Op::Calculate(_)
-                | Op::Call(_)
-                | Op::Return
-                | Op::BranchFalse(_) => {
-                    return Err(invalid("scenario instruction in authored module"));
-                }
-                _ => {}
-            }
-            if pc + 1 == module.code.len()
-                && !matches!(op, Op::End | Op::ReturnValues(_) | Op::Jump(_))
-            {
-                return Err(invalid("authored code falls past module end"));
-            }
-        }
-        if module.locations.keys().any(|pc| !valid_pc(*pc)) {
-            return Err(invalid("source location targets missing instruction"));
-        }
-        Ok(Self {
-            entry,
+    /// Only the compiler can publish authored programs. Its instruction
+    /// indices start at zero and the entry function is always emitted first.
+    #[cfg(feature = "compiler")]
+    pub(crate) fn compiled(module: authored::Module) -> Self {
+        Self {
+            entry: 0,
             events: BTreeMap::new(),
             code: Arc::default(),
-            authored: Some(module),
+            authored: Some(Arc::new(module)),
             scenario_assets: Vec::new(),
             messages: Arc::default(),
-        })
+        }
     }
 
-    pub fn assets(&self) -> &[crate::authored::AssetDeclaration] {
+    pub fn assets(&self) -> &[authored::AssetDeclaration] {
         self.authored
             .as_ref()
             .map_or(&self.scenario_assets, |m| &m.assets)
@@ -477,8 +299,8 @@ impl Program {
             && self.messages.len() == other.messages.len()
     }
 
-    pub fn authored(&self) -> Option<&crate::authored::Module> {
-        self.authored.as_ref()
+    pub fn authored(&self) -> Option<&authored::Module> {
+        self.authored.as_deref()
     }
     pub fn entry(&self) -> u32 {
         self.entry
@@ -489,49 +311,36 @@ impl Program {
     #[inline]
     pub fn instruction(&self, pc: u32) -> Option<(Op, u32)> {
         if let Some(module) = &self.authored {
-            return module.code.get(pc as usize).copied().map(|op| (op, pc + 1));
+            return module.code.get(pc as usize).cloned().map(|op| (op, pc + 1));
         }
-        let i = self.code.get(&pc)?;
+        let i = self.code.get(pc)?;
         Some((i.executable(), i.end_pc()))
     }
-    /// Specialize a native call with a known result consumer, preserving all PCs.
-    pub fn specialize_native(&mut self, from: u8, to: u8, suffix: &[Op]) {
-        self.specialize_native_in(from, to, &[], suffix);
-    }
-
-    /// Match adjacent operations on either side of the call, regardless of literal width.
-    pub fn specialize_native_in(&mut self, from: u8, to: u8, prefix: &[Op], suffix: &[Op]) {
-        let sites: Vec<_> = self
+    /// Change selected native calls, preserving all instruction addresses.
+    pub fn specialize_natives(&mut self, select: impl Fn(u8, NativeSite<'_>) -> Option<u8>) {
+        let changes: Vec<_> = self
             .code
             .iter()
-            .filter_map(|(&pc, i)| {
-                if i.executable() != Op::Native(from) {
+            .filter_map(|call| {
+                let Op::Native(id) = call.executable() else {
                     return None;
-                }
-                if !prefix.is_empty() {
-                    let mut before = self.code.range(..pc).rev();
-                    let mut end = pc;
-                    for expected in prefix.iter().rev() {
-                        let (_, op) = before.next()?;
-                        if op.end_pc() != end || op.executable() != *expected {
-                            return None;
-                        }
-                        end = op.pc;
-                    }
-                }
-                let mut next = i.end_pc();
-                for expected in suffix {
-                    let (actual, after) = self.instruction(next)?;
-                    if actual != *expected {
-                        return None;
-                    }
-                    next = after;
-                }
-                Some(pc)
+                };
+                let new = select(
+                    id,
+                    NativeSite {
+                        program: self,
+                        call,
+                    },
+                )?;
+                Some((call.pc, new))
             })
             .collect();
-        for pc in sites {
-            Arc::make_mut(&mut self.code).get_mut(&pc).unwrap().operand = i32::from(to);
+        for (pc, id) in changes {
+            Arc::make_mut(&mut self.code)
+                .slot(pc)
+                .as_mut()
+                .unwrap()
+                .operand = id.into();
         }
     }
     /// Identifiers are decoded once when the program is linked.

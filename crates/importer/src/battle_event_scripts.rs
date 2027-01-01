@@ -1,8 +1,6 @@
 //! Original battle programs retain distinct native source owners.
-use crate::output;
-use anyhow::{Context, Result};
-use resonance_content::{battle_event::document, resources::NativeBindings};
-use std::path::Path;
+use crate::prelude::*;
+use resonance_content::battle_event::document;
 use symphonia_constants::BattleEventId;
 
 pub fn owner(event: BattleEventId) -> Result<String> {
@@ -19,13 +17,10 @@ pub fn owner(event: BattleEventId) -> Result<String> {
 }
 
 pub fn write_bindings(library: &Path) -> Result<()> {
-    let playable = [BattleEventId::VidarrOpening, BattleEventId::VidarrRescue]
-        .into_iter()
-        .map(|event| Ok((u32::from(event.raw()), document::Key::new(owner(event)?)?)))
-        .collect::<Result<Vec<_>>>()?;
-    output::json(
-        &library.join(document::MAPPINGS),
-        &NativeBindings::new(playable)?,
+    let playable = read_rows(
+        [BattleEventId::VidarrOpening, BattleEventId::VidarrRescue],
+        |event| Ok((u32::from(event.raw()), document::Key::new(owner(event)?)?)),
     )?;
+    library.save(document::MAPPINGS, &NativeBindings::new(playable)?)?;
     Ok(())
 }

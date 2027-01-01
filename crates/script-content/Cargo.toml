@@ -8,4 +8,4 @@ license.workspace = true
 symphonia-constants.workspace = true
 
 [dev-dependencies]
-symphonia-script-compiler.workspace = true
+symphonia-script = { workspace = true, features = ["compiler"] }

@@ -1,12 +1,11 @@
 //! A mechanical encounter shares deployment, attachments, repair and core defeat.
 #[cfg(test)]
 use crate::ResourceId;
-use crate::{
-    ActorId, Battle, Cue, MeleeAnchor, ModelRequest, MotionBinding, Pose, PreparedBattle, Side,
-};
-use anyhow::{Context, Result, ensure};
-use resonance_content::battle_defense_system::{Messages, RepairCycle};
-use std::collections::BTreeSet;
+use crate::prelude::*;
+use crate::{MeleeAnchor, ModelRequest, MotionBinding, Pose, PreparedBattle};
+use resonance_content::battle_defense_system::Definition;
+#[cfg(test)]
+use resonance_content::battle_defense_system::FixedMember;
 
 #[cfg(test)]
 mod repair_tests;
@@ -17,25 +16,15 @@ pub struct DefenseArm {
     pub anchor: MeleeAnchor,
 }
 
+pub type DefenseSystemDefinition = Definition<ActorId, crate::Sound, DefenseParts>;
+
 #[derive(Debug, Clone)]
-pub struct DefenseSystemDefinition {
-    pub core: ActorId,
-    pub core_position: [f32; 3],
-    pub core_heading: f32,
-    /// Repair unit and its fixed arena position.
-    pub repair: (ActorId, [f32; 3]),
-    pub repair_heading: f32,
-    pub orbits: Vec<ActorId>,
-    pub repair_cycle: RepairCycle,
-    pub repair_sound: crate::Sound,
-    pub repair_sound_priority: u8,
-    pub messages: Messages,
+pub struct DefenseParts {
+    pub body: crate::ResourceId,
+    /// Non-core actors in formation order for cancellation on defeat.
     pub components: Vec<ActorId>,
     pub arms: [DefenseArm; 4],
-    pub deployment: MotionBinding,
-    pub deployment_ticks: u16,
-    pub deployment_hp_percent: u8,
-    pub deployment_pose: Pose,
+    pub orbits: Vec<ActorId>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -59,88 +48,57 @@ impl State {
 }
 
 impl PreparedBattle {
-    pub fn with_defense_system(mut self, definition: DefenseSystemDefinition) -> Result<Self> {
-        ensure!(
-            self.resources.defense_system.is_none(),
-            "duplicate Defense System group"
-        );
-        definition.repair_cycle.validate()?;
-        definition.messages.validate()?;
-        ensure!(
-            definition.deployment_ticks > 0
-                && (1..=100).contains(&definition.deployment_hp_percent)
-                && definition.deployment_pose.rate.is_finite()
-                && definition.deployment_pose.rate > 0.,
-            "empty Defense System deployment"
-        );
+    pub fn with_defense_system(mut self, group: DefenseSystemDefinition) -> Result<Self> {
+        self.resources
+            .defense_system
+            .is_none()
+            .require("duplicate Defense System group")?;
+        group.validate_controller()?;
+        let core = group.core.enemy;
+        let repair = group.repair.enemy;
+        let parts = &group.parts;
         let mut actors = BTreeSet::new();
-        for id in std::iter::once(definition.core).chain(definition.components.iter().copied()) {
-            ensure!(actors.insert(id), "duplicate Defense System component");
+        for id in std::iter::once(core).chain(parts.components.iter().copied()) {
+            actors
+                .insert(id)
+                .require("duplicate Defense System component")?;
             let actor = self
                 .actors
                 .get(id.index())
                 .context("missing Defense System actor")?;
-            ensure!(
-                actor.side == Side::Enemy,
-                "Defense System component is not an enemy"
-            );
+            (actor.side == Side::Enemy).require("Defense System component is not an enemy")?;
         }
-        ensure!(
-            definition
-                .core_position
-                .iter()
-                .all(|value| value.is_finite())
-                && definition.core_heading.is_finite(),
-            "invalid Defense System core anchor"
-        );
-        let mut arms = BTreeSet::new();
-        for arm in &definition.arms {
-            ensure!(
-                arms.insert(arm.actor) && definition.components.contains(&arm.actor),
-                "invalid Defense System arm membership"
-            );
-            ensure!(
-                arm.anchor.resource == definition.deployment.model,
-                "Defense System arm belongs to another body"
-            );
+        // Claim each component once. The set cannot contain duplicate roles or orphans.
+        actors.remove(&core);
+        for arm in &parts.arms {
+            actors
+                .remove(&arm.actor)
+                .require("invalid Defense System arm membership")?;
+            (arm.anchor.resource == parts.body)
+                .require("Defense System arm belongs to another body")?;
         }
-        let (repair, position) = definition.repair;
-        ensure!(
-            definition.components.contains(&repair)
-                && !arms.contains(&repair)
-                && position.iter().all(|value| value.is_finite())
-                && definition.repair_heading.is_finite(),
-            "invalid Defense System repair anchor"
-        );
-        let mut orbits = BTreeSet::new();
-        ensure!(
-            (1..=2).contains(&definition.orbits.len())
-                && definition.components.len() == 5 + definition.orbits.len()
-                && definition.orbits.iter().all(|&actor| {
-                    orbits.insert(actor)
-                        && definition.components.contains(&actor)
-                        && actor != repair
-                        && !arms.contains(&actor)
-                }),
-            "invalid Defense System orbit membership"
-        );
-        self.actors[definition.core.index()]
-            .movement
-            .turning_disabled = true;
-        for arm in &definition.arms {
-            self.resources.actor_setup[arm.actor.index()].target_excluded = true;
-            let actor = &mut self.actors[arm.actor.index()];
-            actor.heading = definition.core_heading;
-            actor.movement.fixed_height = true;
-            if let Some(recovery) =
-                &mut self.resources.actor_setup[arm.actor.index()].recovery_return
-            {
+        actors
+            .remove(&repair)
+            .require("invalid Defense System repair anchor")?;
+        ((1..=2).contains(&parts.orbits.len())
+            && parts.orbits.iter().all(|actor| actors.remove(actor))
+            && actors.is_empty())
+        .require("invalid Defense System orbit membership")?;
+        let arms = parts.arms.map(|arm| arm.actor);
+        self.actors[core].movement.turning_disabled = true;
+        for arm in arms {
+            let setup = &mut self.resources.actor_setup[arm];
+            self.actors[arm].target_excluded = true;
+            if let Some(recovery) = &mut setup.recovery_return {
                 recovery.disabled = true;
             }
+            let actor = &mut self.actors[arm];
+            actor.heading = group.core.heading;
+            actor.movement.fixed_height = true;
         }
-        for (actor, target) in self.actors.iter().zip(&mut self.targets) {
-            if actor.side == Side::Party && arms.contains(target) {
-                *target = definition.core;
+        for actor in &mut self.actors {
+            if actor.side == Side::Party && arms.contains(&actor.opponent()) {
+                actor.target = Some(core);
             }
         }
         if let Some(leader) = self
@@ -148,8 +106,8 @@ impl PreparedBattle {
             .iter()
             .position(|actor| actor.side == Side::Party)
         {
-            self.targets[leader] = definition.core;
-            let target = self.actors[definition.core.index()].position;
+            self.actors[leader].target = Some(core);
+            let target = self.actors[core].position;
             let actor = &mut self.actors[leader];
             let direction = crate::distance::normalize(std::array::from_fn(|axis| {
                 target[axis] - actor.position[axis]
@@ -158,14 +116,13 @@ impl PreparedBattle {
             crate::control::face(actor, direction, 0.);
         }
         // The party takes its bearing from the formation before the machinery is installed.
-        let core = &mut self.actors[definition.core.index()];
-        core.position = definition.core_position;
-        core.heading = definition.core_heading;
-        let repair_actor = &mut self.actors[repair.index()];
-        repair_actor.position = position;
-        repair_actor.heading = definition.repair_heading;
+        for fixed in [group.core, group.repair] {
+            let actor = &mut self.actors[fixed.enemy];
+            actor.position = fixed.position;
+            actor.heading = fixed.heading;
+        }
         crate::steering::return_position::initialize(&mut self.actors);
-        self.resources.defense_system = Some(definition);
+        self.resources.defense_system = Some(group);
         Ok(self)
     }
 }
@@ -175,32 +132,29 @@ impl Battle {
         let Some(definition) = &self.prepared.defense_system else {
             return false;
         };
-        definition.arms.iter().any(|arm| arm.actor == actor)
+        definition.parts.arms.iter().any(|arm| arm.actor == actor)
             && self
                 .defense_system
                 .deployment_age
-                .is_none_or(|age| age < definition.deployment_ticks)
+                .is_none_or(|age| age < definition.deployment.ticks)
     }
 
     /// Run once per ordinary update, before individual enemy decisions.
-    pub(crate) fn advance_defense_system(&mut self, cues: &mut Vec<Cue>) {
-        self.advance_defense_system_on_clock(cues, self.phase() == crate::BattlePhase::Combat)
+    pub(crate) fn advance_defense_system(&mut self) {
+        self.advance_defense_system_on_clock(self.phase() == crate::BattlePhase::Combat)
     }
 
-    fn advance_defense_system_on_clock(&mut self, cues: &mut Vec<Cue>, in_combat: bool) {
+    fn advance_defense_system_on_clock(&mut self, in_combat: bool) {
         let Some(definition) = &self.prepared.defense_system else {
             return;
         };
         if self.defense_system.cleaned_up {
             return;
         }
-        if !self.actors[definition.core.index()].available() {
-            for actor in definition.components.clone() {
-                self.release_capture_links(actor);
-                self.cancel_pending_item(actor);
-                self.clear_technique_command(actor);
-                self.interrupt_actor(actor, cues);
-                let component = &mut self.actors[actor.index()];
+        if !self.actors[definition.core.enemy].available() {
+            for actor in definition.parts.components.clone() {
+                self.cancel_actor_tasks(actor);
+                let component = &mut self.actors[actor];
                 component.hp = 0;
                 component.availability = crate::ActorAvailability::Dead;
                 component.guard.active = false;
@@ -210,8 +164,8 @@ impl Battle {
             self.defense_system.cleaned_up = true;
             return;
         }
-        let repair_active = self.actors[definition.repair.0.index()].available();
-        let core = &mut self.actors[definition.core.index()];
+        let repair_active = self.actors[definition.repair.enemy].available();
+        let core = &mut self.actors[definition.core.enemy];
         if core.time_stop == 0 {
             core.equipment.stats.defense = if repair_active {
                 self.defense_system.base_defense
@@ -223,66 +177,75 @@ impl Battle {
         }
         if core.hit_stop == 0 && core.time_stop == 0 {
             if in_combat && let Some(age) = &mut self.defense_system.deployment_age {
-                *age = age.saturating_add(1).min(definition.deployment_ticks);
+                *age = age.saturating_add(1).min(definition.deployment.ticks);
             } else if self.defense_system.deployment_age.is_none()
-                && core.hp_percent() <= i16::from(definition.deployment_hp_percent)
+                && core.hp_percent() <= i16::from(definition.deployment.hp_percent)
             {
                 self.model_requests.push(ModelRequest::Play {
-                    actor: definition.core,
-                    motion: definition.deployment,
-                    pose: definition.deployment_pose,
+                    actor: definition.core.enemy,
+                    motion: MotionBinding {
+                        model: definition.parts.body,
+                        clip: definition.deployment.clip,
+                    },
+                    pose: Pose::new(
+                        0.,
+                        definition.deployment.rate,
+                        false,
+                        definition.deployment.blend,
+                    ),
                 });
-                cues.push(Cue::EffectNotice {
-                    actor: definition.core,
+                self.cues.push(Cue::EffectNotice {
+                    actor: definition.core.enemy,
                     text: definition.messages.deployment.clone(),
                     duration: definition.messages.duration,
                 });
                 self.defense_system.deployment_age = Some(0);
             }
         }
-        if in_combat {
-            self.advance_defense_repairs(cues);
-        }
-    }
-
-    fn advance_defense_repairs(&mut self, cues: &mut Vec<Cue>) {
-        let definition = self.prepared.defense_system.as_ref().unwrap();
-        let repair = definition.repair.0;
+        let repair = definition.repair.enemy;
         // The repair actor owns these clocks, independently of core hit stop.
-        if self.actors[repair.index()].time_stop != 0 {
+        if !in_combat || self.actors[repair].time_stop != 0 {
             return;
         }
         let cycle = definition.repair_cycle;
         let state = &mut self.defense_system;
-        let mut revivals = [None; 2];
-        if self.actors[repair.index()].availability == crate::ActorAvailability::Dead {
-            state.self_age = state.self_age.saturating_add(1);
-            if state.self_age >= u32::from(cycle.self_ticks).saturating_add(state.repeat_delay) {
-                revivals[0] = Some((repair, cycle.self_percent, true));
-                state.repeat_delay = state
-                    .repeat_delay
-                    .saturating_add(u32::from(cycle.repeat_ticks));
-                state.self_age = 0;
+        let dead = |id: ActorId| self.actors[id].availability == crate::ActorAvailability::Dead;
+        let due = |age: &mut u32, ticks| {
+            *age = age.saturating_add(1);
+            if *age < ticks {
+                return false;
             }
+            *age = 0;
+            true
+        };
+        let automatic = dead(repair);
+        let mut revivals = [None; 2];
+        let percent = if automatic {
+            let delay = u32::from(cycle.self_ticks).saturating_add(state.repeat_delay);
+            if !due(&mut state.self_age, delay) {
+                return;
+            }
+            revivals[0] = Some(repair);
+            state.repeat_delay = state
+                .repeat_delay
+                .saturating_add(u32::from(cycle.repeat_ticks));
+            cycle.self_percent
         } else {
-            for (index, &orbit) in definition.orbits.iter().enumerate() {
-                if self.actors[orbit.index()].availability == crate::ActorAvailability::Dead {
-                    state.orbit_ages[index] = state.orbit_ages[index].saturating_add(1);
-                    if state.orbit_ages[index] >= u32::from(cycle.orbit_ticks) {
-                        revivals[index] = Some((orbit, cycle.orbit_percent, false));
-                        state.orbit_ages[index] = 0;
-                    }
+            for (i, &orbit) in definition.parts.orbits.iter().enumerate() {
+                if dead(orbit) && due(&mut state.orbit_ages[i], u32::from(cycle.orbit_ticks)) {
+                    revivals[i] = Some(orbit);
                 }
             }
-        }
-        for (actor, percent, automatic) in revivals.into_iter().flatten() {
+            cycle.orbit_percent
+        };
+        for actor in revivals.into_iter().flatten() {
             let definition = self.prepared.defense_system.as_ref().unwrap();
-            let sound = Cue::Sound {
+            let sound = Cue::sound(
                 actor,
-                sound: definition.repair_sound,
-                position: self.actors[actor.index()].position,
-                priority: definition.repair_sound_priority,
-            };
+                definition.repair_sound,
+                self.actors[actor].position,
+                definition.repair_sound_priority,
+            );
             let notice = Cue::EffectNotice {
                 actor: repair,
                 text: if automatic {
@@ -294,12 +257,12 @@ impl Battle {
                 duration: definition.messages.duration,
             };
             if automatic {
-                cues.extend([sound, notice]);
+                self.cues.extend([sound, notice]);
             } else {
-                cues.extend([notice, sound]);
+                self.cues.extend([notice, sound]);
             }
-            self.enter_revival(actor, cues);
-            cues.push(self.actors[actor.index()].recover_percent(
+            self.enter_revival(actor);
+            self.cues.push(self.actors[actor].recover_percent(
                 actor,
                 crate::RecoveryKind::Hp,
                 i32::from(percent),
@@ -312,17 +275,16 @@ impl Battle {
         let Some(definition) = &self.prepared.defense_system else {
             return Ok(None);
         };
-        if self.defense_system.cleaned_up || !self.actors[definition.core.index()].available() {
+        if self.defense_system.cleaned_up || !self.actors[definition.core.enemy].available() {
             return Ok(None);
         }
         let models = self
             .models
-            .as_ref()
-            .context("Defense System has no model playback")?;
+            .require("Defense System has no model playback")?;
         let mut positions = [[0.; 3]; 4];
-        for (position, arm) in positions.iter_mut().zip(definition.arms) {
-            if self.actors[arm.actor.index()].available() {
-                *position = models.anchor(definition.core, arm.anchor)?;
+        for (position, arm) in positions.iter_mut().zip(definition.parts.arms) {
+            if self.actors[arm.actor].available() {
+                *position = models.anchor(definition.core.enemy, arm.anchor)?;
             }
         }
         Ok(Some(positions))
@@ -330,10 +292,10 @@ impl Battle {
 
     /// Only arms placed by the controller share the core's draw lift.
     pub(crate) fn attached_defense_core(&self, arm: ActorId) -> Option<ActorId> {
-        let core = self.prepared.defense_system.as_ref()?.core;
+        let core = self.prepared.defense_system.as_ref()?.core.enemy;
         (self.defense_system.attached_arms.contains(arm)
-            && self.actors[arm.index()].available()
-            && self.actors[core.index()].available())
+            && self.actors[arm].available()
+            && self.actors[core].available())
         .then_some(core)
     }
 
@@ -342,21 +304,21 @@ impl Battle {
         let Some(definition) = self.prepared.defense_system.as_ref() else {
             return;
         };
-        let (repair, position) = definition.repair;
-        let actor = &mut self.actors[repair.index()];
-        actor.position = position;
-        actor.heading = definition.repair_heading;
+        let repair = definition.repair;
+        let actor = &mut self.actors[repair.enemy];
+        actor.position = repair.position;
+        actor.heading = repair.heading;
         self.defense_system.attached_arms = Default::default();
         let Some(positions) = positions else {
             return;
         };
-        let core = &mut self.actors[definition.core.index()];
+        let core = &mut self.actors[definition.core.enemy];
         core.position = core.movement.steering.home;
         core.movement.forward = 0.;
         core.movement.vertical = 0.;
-        for (arm, position) in definition.arms.into_iter().zip(positions) {
-            if self.actors[arm.actor.index()].available() {
-                let actor = &mut self.actors[arm.actor.index()];
+        for (arm, position) in definition.parts.arms.into_iter().zip(positions) {
+            if self.actors[arm.actor].available() {
+                let actor = &mut self.actors[arm.actor];
                 actor.position = position;
                 actor.movement.vertical = 0.;
                 self.defense_system.attached_arms.insert(arm.actor);
@@ -374,10 +336,9 @@ impl Battle {
             .defense_system
             .as_ref()
             .context("fixture has no Defense System")?;
-        ensure!(
-            self.actors[definition.core.index()].available(),
-            "fixture core is unavailable"
-        );
+        self.actors[definition.core.enemy]
+            .available()
+            .require("fixture core is unavailable")?;
         self.defense_system.deployment_age = None;
         Ok(())
     }
@@ -387,7 +348,8 @@ impl Battle {
         &mut self,
         frame: &mut crate::BattleFrame,
     ) -> Result<()> {
-        self.advance_defense_system_on_clock(&mut frame.cues, frame.combat_active);
+        self.advance_defense_system_on_clock(frame.combat_active);
+        frame.cues.append(&mut self.cues);
         let positions = self.defense_arm_positions()?;
         self.attach_defense_arms(positions);
         for (frame_actor, actor) in frame.actors.iter_mut().zip(&self.actors) {
@@ -401,84 +363,84 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::tests::{anchor, linear_track, secondary_chain};
+    use crate::tests::prelude::*;
+    use crate::{BattleClock, ModelDefinition};
+    use resonance_content::animation::multiply;
 
-    fn cycle() -> RepairCycle {
-        RepairCycle {
-            self_ticks: 1500,
-            repeat_ticks: 120,
-            orbit_ticks: 900,
-            self_percent: 100,
-            orbit_percent: 75,
-            defense_divisor: 4,
-            defense_multiplier: 3,
-        }
+    pub(super) fn participants() -> Vec<crate::Actor> {
+        std::iter::once(actor(Side::Party))
+            .chain((0..8).map(|_| actor(Side::Enemy)))
+            .collect()
     }
 
-    fn messages() -> Messages {
-        Messages {
-            automatic: "Auto Repair".into(),
-            orbit: "Repair".into(),
-            deployment: "Alert".into(),
-            duration: 90,
-        }
+    pub(super) fn defense() -> DefenseSystemDefinition {
+        let fixture = resonance_content::battle_defense_system::fixture();
+        let mut group = fixture
+            .try_map(
+                |id| {
+                    Ok::<_, anyhow::Error>(match id {
+                        11 => ActorId(1),
+                        14 => ActorId(6),
+                        _ => unreachable!("unknown fixed member {id}"),
+                    })
+                },
+                |sound| Ok(crate::Sound::Cue(sound)),
+                |_| {
+                    Ok(DefenseParts {
+                        body: ResourceId(7),
+                        orbits: vec![ActorId(7), ActorId(8)],
+                        components: (2..9).map(ActorId).collect(),
+                        arms: std::array::from_fn(|index| DefenseArm {
+                            actor: ActorId(index as u8 + 2),
+                            anchor: anchor(ResourceId(7), index as u16),
+                        }),
+                    })
+                },
+            )
+            .unwrap();
+        group.deployment.rate = 0.5;
+        group.deployment.blend = 0;
+        group
+    }
+
+    fn animate_anchor(model: &mut ModelDefinition, clip: u16, start: [f32; 3], end: [f32; 3]) {
+        model.skeleton.bones_mut()[0].bind.translation = start;
+        let motion = model.clip_mut(clip);
+        motion
+            .tracks
+            .push(linear_track(0, motion.duration_frames, [start, end]));
+    }
+
+    fn encounter(definition: DefenseSystemDefinition) -> Result<Battle> {
+        prepare_actors(participants(), 1)
+            .with_defense_system(definition)?
+            .finish()
     }
 
     #[test]
     fn deployment_uses_prepared_health_threshold_and_duration() -> Result<()> {
         for (threshold, ticks) in [(20, 3), (80, 7)] {
-            let core = ActorId(1);
-            let participants = std::iter::once(crate::tests::actor(Side::Party))
-                .chain((0..8).map(|_| crate::tests::actor(Side::Enemy)))
-                .map(|actor| (actor, Default::default()))
-                .collect();
-            let definition = DefenseSystemDefinition {
-                core,
-                core_position: [850., 0., 0.],
-                core_heading: -90.,
-                repair: (ActorId(6), [200., 0., 0.]),
-                repair_heading: -90.,
-                orbits: vec![ActorId(7), ActorId(8)],
-                repair_cycle: cycle(),
-                repair_sound: crate::Sound::Cue(104),
-                repair_sound_priority: 2,
-                messages: messages(),
-                components: (2..9).map(ActorId).collect(),
-                arms: std::array::from_fn(|index| DefenseArm {
-                    actor: ActorId(index as u8 + 2),
-                    anchor: MeleeAnchor {
-                        group: None,
-                        resource: ResourceId(7),
-                        bone: index as u16,
-                    },
-                }),
-                deployment: MotionBinding {
-                    model: ResourceId(7),
-                    clip: 9,
-                },
-                deployment_ticks: ticks,
-                deployment_hp_percent: threshold,
-                deployment_pose: Pose {
-                    rate: 0.75,
-                    blend: 2,
-                    ..Default::default()
-                },
-            };
-            let mut battle = PreparedBattle::new(participants, Default::default(), 1)?
-                .with_defense_system(definition)?
-                .finish()?;
-            battle.actors[core.index()].hp = i32::from(threshold) + 1;
-            let mut cues = Vec::new();
-            battle.advance_defense_system_on_clock(&mut cues, true);
+            let mut definition = defense();
+            let core = definition.core.enemy;
+            definition.deployment.clip = 9;
+            definition.deployment.ticks = ticks;
+            definition.deployment.hp_percent = threshold;
+            definition.deployment.rate = 0.75;
+            definition.deployment.blend = 2;
+            let mut battle = encounter(definition)?;
+            battle.actors[core].hp = i32::from(threshold) + 1;
+            battle.advance_defense_system_on_clock(true);
             assert!(battle.defense_system.deployment_age.is_none());
-            battle.actors[core.index()].hp = i32::from(threshold);
-            battle.advance_defense_system_on_clock(&mut cues, true);
+            battle.actors[core].hp = i32::from(threshold);
+            battle.advance_defense_system_on_clock(true);
             assert_eq!(battle.defense_system.deployment_age, Some(0));
             assert!(battle.model_requests.iter().any(|request| matches!(request,
                 ModelRequest::Play { actor, motion, pose }
                 if *actor == core && motion.clip == 9 && pose.rate == 0.75 && pose.blend == 2)));
             for age in 1..=ticks {
                 assert!(battle.defense_arm_waiting(ActorId(2)));
-                battle.advance_defense_system_on_clock(&mut cues, true);
+                battle.advance_defense_system_on_clock(true);
                 assert_eq!(battle.defense_system.deployment_age, Some(age));
             }
             assert!(!battle.defense_arm_waiting(ActorId(2)));
@@ -488,83 +450,45 @@ mod tests {
 
     #[test]
     fn fixed_components_and_deployed_arms_survive_ordinary_movement() -> Result<()> {
-        let core = ActorId(1);
-        let mut participants: Vec<_> = std::iter::once(crate::tests::actor(Side::Party))
-            .chain((0..8).map(|_| crate::tests::actor(Side::Enemy)))
-            .map(|actor| (actor, Default::default()))
-            .collect();
-        participants[core.index()].0.position = [850., 0., 0.];
-        participants[core.index()].0.heading = -90.;
-        participants[core.index()].0.hp = 67;
-        let anchor = MeleeAnchor {
-            group: None,
-            resource: ResourceId(7),
-            bone: 0,
-        };
-        let repair = ActorId(6);
-        let repair_position = [200., 0., 0.];
-        participants[repair.index()].0.position = repair_position;
-        for (actor, _) in &mut participants[7..] {
-            actor.hp = 0;
-            actor.availability = crate::ActorAvailability::Dead;
+        let mut definition = defense();
+        let core = definition.core.enemy;
+        let anchor = definition.parts.arms[0].anchor;
+        let FixedMember {
+            enemy: repair,
+            position: repair_position,
+            ..
+        } = definition.repair;
+        let mut participants = participants();
+        participants[core.index()].position = [850., 0., 0.];
+        participants[core.index()].heading = -90.;
+        participants[core.index()].hp = 67;
+        participants[repair.index()].position = repair_position;
+        for actor in &mut participants[7..] {
+            actor.mark_dead();
         }
-        let definition = DefenseSystemDefinition {
-            core,
-            core_position: [850., 0., 0.],
-            core_heading: -90.,
-            repair: (repair, repair_position),
-            repair_heading: 27.,
-            orbits: vec![ActorId(7), ActorId(8)],
-            repair_cycle: cycle(),
-            repair_sound: crate::Sound::Cue(104),
-            repair_sound_priority: 2,
-            messages: messages(),
-            components: (2..9).map(ActorId).collect(),
-            arms: std::array::from_fn(|index| DefenseArm {
-                actor: ActorId(index as u8 + 2),
-                anchor,
-            }),
-            deployment: MotionBinding {
-                model: ResourceId(7),
-                clip: 32,
-            },
-            deployment_ticks: 120,
-            deployment_hp_percent: 66,
-            deployment_pose: Pose {
-                rate: 0.5,
-                blend: 0,
-                ..Default::default()
-            },
-        };
-        let prepared = PreparedBattle::new(participants, Default::default(), 1)?
-            .with_entry_choices(
-                (0..9)
-                    .map(|actor| crate::EntryChoice {
-                        actor: ActorId(actor),
-                        strategy: crate::TargetPolicy::Nearest,
-                    })
-                    .collect(),
-            )?;
-        assert_eq!(prepared.targets[0], ActorId(2));
+        definition.repair.heading = 27.;
+        for arm in &mut definition.parts.arms {
+            arm.anchor = anchor;
+        }
+        let prepared = prepare_actors(participants, 1).with_entry_choices()?;
+        assert_eq!(prepared.actors[0].opponent(), ActorId(2));
         let seed = prepared.random_seed;
         let prepared = prepared.with_defense_system(definition)?;
-        assert_eq!(prepared.targets[0], core);
-        assert_eq!(prepared.random_seed, seed);
+        resonance_content::observe!(prepared.actors[0].opponent() => core, prepared.random_seed => seed);
         #[cfg(feature = "test-support")]
         let prepared = {
             let mut prepared = prepared.configure_fixture(|actors| {
                 actors[core.index()].0.position = [0.; 3];
                 Ok(())
             })?;
-            assert_eq!(prepared.actors[core.index()].position, [0.; 3]);
-            assert_eq!(
-                prepared.actors[core.index()].movement.steering.home,
-                [850., 0., 0.]
-            );
-            prepared.actors[core.index()].position = [850., 0., 0.];
+            assert_eq!(prepared.actors[core].position, [0.; 3]);
+            assert_eq!(prepared.actors[core].movement.steering.home, [850., 0., 0.]);
+            prepared.actors[core].position = [850., 0., 0.];
             prepared
         };
-        let mut battle = prepared.with_arena_boundary().finish()?;
+        let mut arena = prepared;
+        arena.settings.arena_boundary = true;
+        let mut battle = arena.finish()?;
         assert_eq!(battle.target(ActorId(0)), Some(core));
         for policy in [crate::TargetPolicy::Nearest, crate::TargetPolicy::Spread] {
             assert!(matches!(
@@ -572,51 +496,15 @@ mod tests {
                 Some(target) if target == core || target == repair
             ));
         }
-        let mut model = crate::tests::model_definition(7, [(0, 30.), (32, 60.)]);
-        model.skeleton.bones[0].bind.translation = [185., 0., 400.];
-        model.sole_points = Some(std::sync::Arc::from([(0, [0., 0., -405.])]));
+        let mut model = model_definition(7, [(0, 30.), (32, 60.)]);
+        model.sole_points = Some(Arc::from([(0, [0., 0., -405.])]));
         // Deployment moves the anchor; attachments retain the completed prior pose.
-        std::sync::Arc::make_mut(model.motions.get_mut(&32).unwrap())
-            .tracks
-            .push(resonance_content::animation::Track {
-                bone: 0,
-                nodes: vec![std::sync::Arc::new(
-                    resonance_content::animation::NodeTrack {
-                        visibility: None,
-                        bind: resonance_content::animation::Transform::default(),
-                        translation: Some(resonance_content::animation::Channel {
-                            times: (vec![0., 60.])
-                                .into_iter()
-                                .map(|frame| frame / 30.)
-                                .collect(),
-                            interpolation: resonance_content::animation::Interpolation::Linear,
-                            values: vec![[185., 0., 400.], [245., 0., 400.]],
-                        }),
-                        rotation: None,
-                        scale: None,
-                    },
-                )],
-            });
-        let arm = crate::tests::model_definition(8, [(0, 30.)]);
-        battle.set_models(crate::Models::new(
-            battle.actors(),
-            vec![
-                None,
-                Some(std::sync::Arc::new(model)),
-                Some(std::sync::Arc::new(arm)),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ],
-            Default::default(),
-            resonance_content::diagnostics::Diagnostics::new(true),
-        )?);
+        animate_anchor(&mut model, 32, [185., 0., 400.], [245., 0., 400.]);
+        // Both attachments sample the first two enemy models at the previous pose.
+        battle.show_models([(core, model), (ActorId(2), model_definition(8, [(0, 30.)]))])?;
         let assert_unattached = |battle: &mut Battle| -> Result<()> {
             let mut frame = battle.snapshot();
-            battle.advance_models(&mut frame, crate::BattleClock::Held, false)?;
+            battle.advance_models(&mut frame, BattleClock::Held, false)?;
             assert_eq!(frame.models[1].grounded_host, None);
             assert_eq!(frame.models[1].world[3][1], frame.actors[2].position[1]);
             Ok(())
@@ -624,34 +512,32 @@ mod tests {
         assert_unattached(&mut battle)?;
         for update in 0..123 {
             if update == 1 {
-                battle.actors[core.index()].hp = 66;
+                battle.actors[core].hp = 66;
             }
-            battle.actors[core.index()].movement.direction = [1., 0., 0.];
-            battle.actors[core.index()].movement.forward = 5.;
+            for actor in &mut battle.actors[core.index()..=repair.index()] {
+                actor.movement.direction = [1., 0., 0.];
+                actor.movement.forward = 5.;
+            }
             for arm in &mut battle.actors[2..6] {
-                arm.movement.direction = [1., 0., 0.];
-                arm.movement.forward = 5.;
                 arm.movement.vertical = -74.;
                 arm.movement.gravity = -1.;
                 arm.heading = 45.;
             }
-            let unit = &mut battle.actors[repair.index()];
-            unit.movement.direction = [1., 0., 0.];
-            unit.movement.forward = 5.;
-            unit.heading = 45.;
+            battle.actors[repair].heading = 45.;
             let expected = battle.models().unwrap().anchor(core, anchor)?;
-            let mut frame = battle.step(crate::BattleInput::default())?;
-            assert_eq!(frame.actors[core.index()].position, [850., 0., 0.]);
-            assert_eq!(frame.actors[core.index()].heading, -90.);
-            assert_eq!(frame.actors[core.index()].movement.forward, 0.);
-            assert_eq!(frame.actors[repair.index()].position, repair_position);
-            assert_eq!(frame.actors[repair.index()].heading, 27.);
+            let mut frame = battle.idle()?;
+            let fixed = &frame.actors[core];
+            assert_eq!(fixed.position, [850., 0., 0.]);
+            assert_eq!(fixed.heading, -90.);
+            assert_eq!(fixed.movement.forward, 0.);
+            let unit = &frame.actors[repair];
+            resonance_content::observe!(unit.position => repair_position, unit.heading => 27.);
             for arm in &frame.actors[2..6] {
                 assert_eq!(arm.position, expected);
                 assert_eq!(arm.heading, 45.);
                 assert_eq!(arm.movement.vertical, 0.);
             }
-            battle.advance_models(&mut frame, crate::BattleClock::Running, true)?;
+            battle.advance_models(&mut frame, BattleClock::Running, true)?;
             assert_eq!(frame.models[0].clip, if update == 0 { 0 } else { 32 });
             let lift = frame.models[0].sole_lift;
             assert!((lift - 5.).abs() < 0.001);
@@ -664,34 +550,34 @@ mod tests {
             }
         }
         for actor in [ActorId(2), core] {
-            battle.actors[actor.index()].availability = crate::ActorAvailability::Petrified;
+            battle.actors[actor].availability = ActorAvailability::Petrified;
             assert_unattached(&mut battle)?;
-            battle.actors[actor.index()].availability = crate::ActorAvailability::Active;
+            battle.actors[actor].availability = ActorAvailability::Active;
         }
         // Defeating the closest helper must not redirect the party to an arm.
-        battle.runtime[0].set_target(repair);
-        battle.actors[repair.index()].availability = crate::ActorAvailability::Dead;
+        battle.actors[0].set_target(repair);
+        battle.actors[repair].availability = ActorAvailability::Dead;
         battle.retarget_after_defeat(repair)?;
-        assert_eq!(battle.target(ActorId(0)), Some(core));
-        assert_eq!(
-            battle.decision_target(ActorId(0), crate::TargetPolicy::Spread)?,
-            Some(core)
+        resonance_content::observe!(
+            battle.target(ActorId(0)) => Some(core),
+            battle.decision_target(ActorId(0), crate::TargetPolicy::Spread)? => Some(core),
         );
 
+        check_carried_creature(core, anchor)
+    }
+
+    fn check_carried_creature(core: ActorId, anchor: MeleeAnchor) -> Result<()> {
         // A carried creature inherits its host's entire pose, then moves freely
         // after that host is hurt. Its own heading and formation position do not
         // offset the attachment.
         let child = ActorId(2);
-        let mut participants: Vec<_> = [Side::Party, Side::Enemy, Side::Enemy]
-            .into_iter()
-            .map(|side| (crate::tests::actor(side), Default::default()))
-            .collect();
-        participants[0].0.position = [-600., 0., 0.];
-        participants[1].0.position = [100., 0., 0.];
-        participants[2].0.position = [500., 0., 300.];
-        participants[2].0.heading = 65.;
-        participants[2].0.body.scale = 2.;
-        let mut battle = PreparedBattle::new(participants, Default::default(), 1)?
+        let mut participants = [Side::Party, Side::Enemy, Side::Enemy].map(actor);
+        participants[0].position = [-600., 0., 0.];
+        participants[1].position = [100., 0., 0.];
+        participants[2].position = [500., 0., 300.];
+        participants[2].heading = 65.;
+        participants[2].body.scale = 2.;
+        let mut battle = prepare_actors(participants, 1)
             .with_hosted_participants(vec![crate::HostedParticipant {
                 actor: child,
                 host: core,
@@ -708,173 +594,82 @@ mod tests {
                 }); 2],
             }])?
             .finish()?;
-        let mut host_model = crate::tests::model_definition(7, [(0, 30.)]);
-        host_model.skeleton.bones[0].bind.translation = [50., 0., 100.];
-        std::sync::Arc::make_mut(host_model.motions.get_mut(&0).unwrap())
-            .tracks
-            .push(resonance_content::animation::Track {
-                bone: 0,
-                nodes: vec![std::sync::Arc::new(
-                    resonance_content::animation::NodeTrack {
-                        visibility: None,
-                        bind: resonance_content::animation::Transform::default(),
-                        translation: Some(resonance_content::animation::Channel {
-                            times: (vec![0., 30.])
-                                .into_iter()
-                                .map(|frame| frame / 30.)
-                                .collect(),
-                            interpolation: resonance_content::animation::Interpolation::Linear,
-                            values: vec![[50., 0., 100.], [50., 0., 130.]],
-                        }),
-                        rotation: None,
-                        scale: None,
-                    },
-                )],
-            });
-        let mut child_model = crate::tests::model_definition(8, [(0, 30.), (3, 10.)]);
-        let mut guide = child_model.skeleton.bones[0].clone();
-        guide.name = "guide".into();
-        guide.parent = Some(0);
-        guide.bind.translation = [8., 0., 0.];
-        child_model.skeleton.bones.push(guide);
-        child_model
-            .secondary_motion
-            .push(resonance_content::secondary_motion::Chain {
-                joints: (0..2)
-                    .map(|node| resonance_content::secondary_motion::Joint {
-                        node,
-                        gravity: 0.,
-                        damping: 0.,
-                    })
-                    .collect(),
-                attraction: 1.,
-                preserve_rotation: true,
-                rotation_locks: [false; 2],
-                collision_plane: None,
-            });
-        battle.set_models(crate::Models::new(
-            battle.actors(),
-            vec![
-                None,
-                Some(std::sync::Arc::new(host_model)),
-                Some(std::sync::Arc::new(child_model)),
-            ],
-            Default::default(),
-            resonance_content::diagnostics::Diagnostics::new(true),
-        )?);
+        let mut host_model = model_definition(7, [(0, 30.)]);
+        animate_anchor(&mut host_model, 0, [50., 0., 100.], [50., 0., 130.]);
+        let mut child_model = model_definition(8, [(0, 30.), (3, 10.)]);
+        child_model.add_bone("guide", 0, [8., 0., 0.]);
+        let mut chain = secondary_chain(0..2, 0., 0.);
+        chain.attraction = 1.;
+        chain.preserve_rotation = true;
+        child_model.secondary_motion.push(chain);
+        battle.show_models([(core, host_model), (child, child_model)])?;
         for _ in 0..3 {
             assert!(!battle.target_available(ActorId(0), child));
             let prior_anchor = battle.models().unwrap().anchor(core, anchor)?;
-            battle.actors[core.index()].position[0] += 7.;
-            battle.actors[core.index()].heading += 15.;
-            battle.actors[core.index()].movement.vertical = 5.;
-            battle.actors[child.index()].movement.forward = 8.;
-            let mut frame = battle.step(crate::BattleInput::default())?;
-            let position = frame.actors[child.index()].position;
-            assert_eq!(
-                [position[0], position[2]],
-                [prior_anchor[0], prior_anchor[2]]
+            battle.actors[core].position[0] += 7.;
+            battle.actors[core].heading += 15.;
+            battle.actors[core].movement.vertical = 5.;
+            battle.actors[child].movement.forward = 8.;
+            let mut frame = battle.idle()?;
+            let position = frame.actors[child].position;
+            resonance_content::observe!(
+                [position[0], position[2]] => [prior_anchor[0], prior_anchor[2]],
+                (position[1] - prior_anchor[1] - 0.5).abs() < 0.0001,
             );
-            assert!((position[1] - prior_anchor[1] - 0.5).abs() < 0.0001);
-            battle.advance_models(&mut frame, crate::BattleClock::Running, true)?;
+            battle.advance_models(&mut frame, BattleClock::Running, true)?;
             let host = &frame.models[0];
-            assert_eq!(
-                frame.models[1].world,
-                resonance_content::animation::multiply(host.world, host.bones[0])
-            );
+            assert_eq!(frame.models[1].world, multiply(host.world, host.bones[0]));
             // With full attraction, the simulated root stays at the child's drawn origin.
             let root = frame.models[1].bones[0][3];
             assert!(root[..3].iter().all(|coordinate| coordinate.abs() < 0.001));
         }
-        battle.begin_hurt(core, 20, &mut Vec::new());
-        let mut frame = battle.step(crate::BattleInput::default())?;
-        assert_eq!(
-            frame.actors[child.index()].activity,
-            crate::Activity::Recovering
-        );
-        assert_eq!(frame.actors[child.index()].movement.forward, 12.);
-        assert_eq!(frame.actors[child.index()].movement.vertical, 10.);
+        battle.begin_hurt(core, 20);
+        let mut frame = battle.idle()?;
+        assert_eq!(frame.actors[child].activity, Activity::Recovering);
+        assert_eq!(frame.actors[child].movement.forward, 12.);
+        assert_eq!(frame.actors[child].movement.vertical, 10.);
         assert!(battle.target_available(ActorId(0), child));
-        battle.advance_models(&mut frame, crate::BattleClock::Running, true)?;
+        battle.advance_models(&mut frame, BattleClock::Running, true)?;
         assert_eq!(frame.models[1].clip, 3);
-        let position = frame.actors[child.index()].position;
-        let next = battle.step(crate::BattleInput::default())?;
-        assert_ne!(next.actors[child.index()].position, position);
-        assert!(next.actors[child.index()].position[1] > position[1]);
-        let hp = battle.actors[child.index()].hp;
+        let position = frame.actors[child].position;
+        let next = battle.idle()?;
+        assert_ne!(next.actors[child].position, position);
+        assert!(next.actors[child].position[1] > position[1]);
+        let hp = battle.actors[child].hp;
         for _ in 0..60 {
-            let mut frame = battle.step(crate::BattleInput::default())?;
-            battle.advance_models(&mut frame, crate::BattleClock::Running, true)?;
-            assert_eq!(frame.actors[child.index()].hp, hp);
-            assert!(!matches!(
-                frame.actors[child.index()].activity,
-                crate::Activity::KnockedDown | crate::Activity::GettingUp
-            ));
-            if frame.actors[child.index()].activity == crate::Activity::Idle {
+            let frame = battle.model_step(Tick, true)?;
+            let state = &frame.actors[child];
+            resonance_content::observe!(
+                state.hp => hp,
+                !matches!(state.activity, Activity::KnockedDown | Activity::GettingUp),
+            );
+            if state.activity == Activity::Idle {
                 break;
             }
         }
-        assert_eq!(battle.activity(child), crate::Activity::Idle);
-        assert_eq!(battle.actors[child.index()].position[1], 0.);
+        assert_eq!(battle.activity(child), Activity::Idle);
+        assert_eq!(battle.actors[child].position[1], 0.);
         Ok(())
     }
 
     #[test]
     fn core_cleanup_retires_components_without_individual_defeat_events() -> Result<()> {
-        let core = ActorId(1);
-        let participants = std::iter::once(crate::tests::actor(Side::Party))
-            .chain((0..8).map(|_| crate::tests::actor(Side::Enemy)))
-            .map(|actor| (actor, Default::default()))
-            .collect();
-        let definition = DefenseSystemDefinition {
-            core,
-            core_position: [850., 0., 0.],
-            core_heading: -90.,
-            repair: (ActorId(6), [200., 0., 0.]),
-            repair_heading: -90.,
-            orbits: vec![ActorId(7), ActorId(8)],
-            repair_cycle: cycle(),
-            repair_sound: crate::Sound::Cue(104),
-            repair_sound_priority: 2,
-            messages: messages(),
-            components: (2..9).map(ActorId).collect(),
-            arms: std::array::from_fn(|index| DefenseArm {
-                actor: ActorId(index as u8 + 2),
-                anchor: MeleeAnchor {
-                    group: None,
-                    resource: ResourceId(7),
-                    bone: index as u16,
-                },
-            }),
-            deployment: MotionBinding {
-                model: ResourceId(7),
-                clip: 32,
-            },
-            deployment_ticks: 120,
-            deployment_hp_percent: 66,
-            deployment_pose: Pose {
-                rate: 0.5,
-                blend: 0,
-                ..Default::default()
-            },
-        };
-        let mut battle = PreparedBattle::new(participants, Default::default(), 1)?
-            .with_defense_system(definition)?
-            .finish()?;
+        let definition = defense();
+        let core = definition.core.enemy;
+        let mut battle = encounter(definition)?;
         let party_hp = battle.actors[0].hp;
-        battle.actors[core.index()].availability = crate::ActorAvailability::Dead;
-        let mut cues = Vec::new();
-        battle.advance_defense_system(&mut cues);
+        battle.actors[core].availability = ActorAvailability::Dead;
+        battle.advance_defense_system();
         assert!(
             battle.actors[2..]
                 .iter()
-                .all(|actor| actor.hp == 0 && actor.availability == crate::ActorAvailability::Dead)
+                .all(|actor| actor.hp == 0 && actor.availability == ActorAvailability::Dead)
         );
-        assert!(!cues.iter().any(|cue| matches!(cue, Cue::Defeated { .. })));
+        assert_cue!(not battle.cues, Cue::Defeated { .. });
         assert_eq!(battle.actors[0].hp, party_hp);
-        let first = cues.len();
-        battle.advance_defense_system(&mut cues);
-        assert_eq!(cues.len(), first);
+        let first = battle.cues.len();
+        battle.advance_defense_system();
+        assert_eq!(battle.cues.len(), first);
         Ok(())
     }
 }

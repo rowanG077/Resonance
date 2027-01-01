@@ -10,6 +10,91 @@ use std::{
 };
 use tower::ServiceExt;
 
+const PASSWORD: &str = "correct horse battery staple";
+const FORM: &str = "application/x-www-form-urlencoded";
+
+struct Reply {
+    request: String,
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}
+impl Reply {
+    #[track_caller]
+    fn expect(&self, status: StatusCode) {
+        assert_eq!(
+            self.status,
+            status,
+            "{}: {}",
+            self.request,
+            String::from_utf8_lossy(&self.body)
+        );
+    }
+
+    #[track_caller]
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or_else(|error| {
+            panic!(
+                "{} returned invalid JSON ({error})\n{}",
+                self.request,
+                self.text()
+            )
+        })
+    }
+
+    #[track_caller]
+    fn ok_json(&self) -> Value {
+        self.expect(StatusCode::OK);
+        self.json()
+    }
+
+    #[track_caller]
+    fn upload_id(&self) -> String {
+        self.ok_json()["id"].as_str().unwrap().to_owned()
+    }
+
+    #[track_caller]
+    fn bad_request(&self, detail: &str) -> Value {
+        self.expect(StatusCode::BAD_REQUEST);
+        let body = self.json();
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|message| message.contains(detail)),
+            "{} missing {detail:?} in {body}",
+            self.request
+        );
+        body
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    #[track_caller]
+    fn expect_text(&self, part: &str) {
+        let body = self.text();
+        assert!(
+            body.contains(part),
+            "{} missing {part:?} in {body}",
+            self.request
+        );
+    }
+
+    #[track_caller]
+    fn header(&self, key: &str) -> &str {
+        self.headers[key].to_str().unwrap()
+    }
+}
+
+// Routes in each scenario run in order on the same cookie jar.
+macro_rules! expect_http {
+    ($($request:expr => $status:ident;)+) => {
+        $($request.await.expect(StatusCode::$status);)+
+    };
+}
+
+#[derive(Clone)]
 struct Browser {
     app: Router,
     cookies: BTreeMap<String, String>,
@@ -25,34 +110,44 @@ impl Browser {
             client_ip: None,
         }
     }
+
+    fn csrf(&self) -> &str {
+        self.cookies
+            .get("resonance_csrf")
+            .map(String::as_str)
+            .unwrap_or_default()
+    }
+
+    async fn account(app: &Router, username: &str) -> Self {
+        let mut client = Self::new(app.clone());
+        client.register(username).await;
+        client
+    }
+
+    async fn uploader(app: &Router, config: &Config, username: &str) -> Self {
+        let client = Self::account(app, username).await;
+        approve_uploader(config, username);
+        client
+    }
+
+    async fn admin(app: &Router, config: &Config, username: &str) -> Self {
+        let client = Self::account(app, username).await;
+        set_admin(config, username, true).unwrap();
+        client
+    }
+
     async fn request(
         &mut self,
         method: &str,
         path: &str,
         content_type: &str,
         body: Vec<u8>,
-    ) -> (StatusCode, HeaderMap, Vec<u8>) {
-        self.request_body(method, path, content_type, Body::from(body))
-            .await
-    }
-    async fn request_body(
-        &mut self,
-        method: &str,
-        path: &str,
-        content_type: &str,
-        body: Body,
-    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+    ) -> Reply {
         let mut request = Request::builder()
             .method(method)
             .uri(path)
             .header(header::CONTENT_TYPE, content_type)
-            .header(
-                "x-csrf-token",
-                self.cookies
-                    .get("resonance_csrf")
-                    .cloned()
-                    .unwrap_or_default(),
-            )
+            .header("x-csrf-token", self.csrf())
             .header(
                 header::COOKIE,
                 self.cookies
@@ -61,7 +156,7 @@ impl Browser {
                     .collect::<Vec<_>>()
                     .join("; "),
             )
-            .body(body)
+            .body(Body::from(body))
             .unwrap();
         request
             .extensions_mut()
@@ -83,46 +178,27 @@ impl Browser {
                 .unwrap();
             self.cookies.insert(name.into(), value.into());
         }
-        let status = response.status();
-        let headers = response.headers().clone();
-        let bytes = response
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec();
-        (status, headers, bytes)
+        let (parts, body) = response.into_parts();
+        Reply {
+            request: format!("{method} {path}"),
+            status: parts.status,
+            headers: parts.headers,
+            body: body.collect().await.unwrap().to_bytes().to_vec(),
+        }
     }
-    async fn get(&mut self, path: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
+
+    async fn get(&mut self, path: &str) -> Reply {
         self.request("GET", path, "", vec![]).await
     }
-    async fn post(
-        &mut self,
-        path: &str,
-        fields: &[(&str, &str)],
-    ) -> (StatusCode, HeaderMap, Vec<u8>) {
-        let csrf = self
-            .cookies
-            .get("resonance_csrf")
-            .cloned()
-            .unwrap_or_default();
+
+    async fn post(&mut self, path: &str, fields: &[(&str, &str)]) -> Reply {
         let mut form = fields.to_vec();
-        form.push(("csrf", &csrf));
-        self.request(
-            "POST",
-            path,
-            "application/x-www-form-urlencoded",
-            serde_urlencoded::to_string(form).unwrap().into_bytes(),
-        )
-        .await
+        form.push(("csrf", self.csrf()));
+        let body = serde_urlencoded::to_string(form).unwrap();
+        self.request("POST", path, FORM, body.into_bytes()).await
     }
-    async fn policy(
-        &mut self,
-        config: &Config,
-        name: &str,
-        changes: &[(&str, &str)],
-    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+
+    async fn policy(&mut self, config: &Config, name: &str, changes: &[(&str, &str)]) -> Reply {
         let id = account_id(config, name);
         let current = moderation::policy(&open_db(config).unwrap(), id).unwrap();
         let mut fields = BTreeMap::from([
@@ -136,93 +212,180 @@ impl Browser {
         let fields: Vec<_> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
         self.post(&format!("/admin/accounts/{id}"), &fields).await
     }
-    async fn register(&mut self, username: &str) {
-        assert_eq!(self.get("/account/register").await.0, StatusCode::OK);
-        let (status, _, body) = self
-            .post(
-                "/account/register",
-                &[
-                    ("username", username),
-                    ("password", "correct horse battery staple"),
-                ],
-            )
-            .await;
-        assert_eq!(
-            status,
-            StatusCode::SEE_OTHER,
-            "{}",
-            String::from_utf8_lossy(&body)
-        );
+
+    async fn limits(&mut self, config: &Config, name: &str, zip: &str, expanded: &str) {
+        let limits = [("zip_mib", zip), ("expanded_mib", expanded)];
+        self.policy(config, name, &limits)
+            .await
+            .expect(StatusCode::SEE_OTHER);
     }
+
+    async fn part(&mut self, path: &str, number: u32, bytes: Vec<u8>) -> Reply {
+        self.request("PUT", &format!("{path}/parts/{number}"), "", bytes)
+            .await
+    }
+
+    async fn credentials(&mut self, path: &str, username: &str, password: &str) -> Reply {
+        self.post(path, &[("username", username), ("password", password)])
+            .await
+    }
+
+    async fn register(&mut self, username: &str) {
+        expect_http! {
+            self.get("/account/register") => OK;
+            self.credentials("/account/register", username, PASSWORD) => SEE_OTHER;
+        }
+    }
+
     async fn start_upload(
         &mut self,
         mod_id: &str,
         version: &str,
         size: u64,
         fingerprint: String,
-    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+    ) -> Reply {
         let metadata = json!({
             "mod_id": if mod_id.is_empty() {None} else {Some(mod_id)},
             "title":"Moonlit battle", "summary":"A fresh look for the battle interface.",
             "description":"An original UI mod. <script>alert('unsafe')</script> is plain text.",
             "category":"Visuals", "version":version, "resonance_version":"0.4.0", "content_version":102, "rights":true
         });
+        self.post_metadata(metadata, size, fingerprint).await
+    }
+
+    async fn post_metadata(&mut self, metadata: Value, size: u64, fingerprint: String) -> Reply {
+        let data = json!({"metadata":metadata, "size":size, "fingerprint":fingerprint});
         self.request(
             "POST",
             "/api/v1/uploads",
             "application/json",
-            serde_json::to_vec(&json!({"metadata":metadata,"size":size,"fingerprint":fingerprint}))
-                .unwrap(),
+            serde_json::to_vec(&data).unwrap(),
         )
         .await
     }
-    async fn finish(&mut self, id: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
+
+    /// Keep a small archive in the uploading state for cancellation and recovery checks.
+    async fn begin_small_upload(&mut self, name: &str, version: &str, zip: &[u8]) -> String {
+        let size = zip.len() as u64;
+        assert!(size <= PART_BYTES);
+        self.start_upload(name, version, size, hash(zip).repeat(2))
+            .await
+            .upload_id()
+    }
+
+    async fn assert_no_mods(&mut self, path: &str) {
+        assert_eq!(self.get(path).await.ok_json()["mods"], json!([]), "{path}");
+    }
+
+    async fn finish(&mut self, id: &str) -> Reply {
         let response = self
             .post(&format!("/api/v1/uploads/{id}/complete"), &[])
             .await;
-        if response.0 != StatusCode::OK {
+        if response.status != StatusCode::OK {
             return response;
         }
         for _ in 0..1000 {
             let response = self.get(&format!("/api/v1/uploads/{id}")).await;
-            match json(&response.2)["status"].as_str().unwrap() {
+            match response.json()["status"].as_str().unwrap() {
                 "submitted" => return response,
-                "failed" => return (StatusCode::BAD_REQUEST, response.1, response.2),
+                "failed" => {
+                    return Reply {
+                        status: StatusCode::BAD_REQUEST,
+                        ..response
+                    };
+                }
                 _ => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
             }
         }
         panic!("Upload did not finish");
     }
-    async fn upload(
+
+    async fn upload(&mut self, mod_id: &str, version: &str, archive: &[u8]) -> Reply {
+        self.upload_from(mod_id, version, Cursor::new(archive))
+            .await
+    }
+
+    async fn upload_from(
         &mut self,
         mod_id: &str,
         version: &str,
-        archive: &[u8],
-    ) -> (StatusCode, HeaderMap, Vec<u8>) {
-        let parts: Vec<_> = archive.chunks(PART_BYTES as usize).collect();
-        let fingerprint = format!("{}{}", hash(parts[0]), hash(parts.last().unwrap()));
+        mut file: impl Read + Seek,
+    ) -> Reply {
+        let size = file.seek(std::io::SeekFrom::End(0)).unwrap();
+        file.rewind().unwrap();
+        let mut first = vec![0u8; PART_BYTES.min(size) as usize];
+        file.read_exact(&mut first).unwrap();
+        let last_at = ((size - 1) / PART_BYTES) * PART_BYTES;
+        file.seek(std::io::SeekFrom::Start(last_at)).unwrap();
+        let mut last = Vec::new();
+        file.read_to_end(&mut last).unwrap();
         let response = self
-            .start_upload(mod_id, version, archive.len() as u64, fingerprint)
+            .start_upload(
+                mod_id,
+                version,
+                size,
+                format!("{}{}", hash(&first), hash(&last)),
+            )
             .await;
-        if response.0 != StatusCode::OK {
+        if response.status != StatusCode::OK {
             return response;
         }
-        let id = json(&response.2)["id"].as_str().unwrap().to_owned();
-        for (i, part) in parts.into_iter().enumerate() {
+        let id = response.upload_id();
+        file.rewind().unwrap();
+        for part in 1..=size.div_ceil(PART_BYTES) as u32 {
+            let mut bytes = vec![0; crate::model::part_length(size, part).unwrap()];
+            file.read_exact(&mut bytes).unwrap();
             let response = self
                 .request(
                     "PUT",
-                    &format!("/api/v1/uploads/{id}/parts/{}", i + 1),
+                    &format!("/api/v1/uploads/{id}/parts/{part}"),
                     "application/octet-stream",
-                    part.to_vec(),
+                    bytes,
                 )
                 .await;
-            if response.0 != StatusCode::OK {
+            if response.status != StatusCode::OK {
                 return response;
             }
         }
         self.finish(&id).await
     }
+}
+
+impl Config {
+    fn upload_path(&self, id: &str) -> PathBuf {
+        self.data.join("uploads").join(format!("{id}.zip"))
+    }
+
+    #[track_caller]
+    fn assert_no_uploads(&self) {
+        let uploads = std::fs::read_dir(self.data.join("uploads")).unwrap();
+        let names: Vec<_> = uploads.map(|entry| entry.unwrap().file_name()).collect();
+        assert!(names.is_empty(), "remaining uploads {names:?}");
+    }
+}
+
+// Bypass the cookie jar for anonymous downloads and deliberately malformed requests.
+async fn raw(app: &Router, request: axum::http::request::Builder, status: StatusCode) -> Response {
+    let request = request.body(Body::empty()).unwrap();
+    let route = format!("{} {}", request.method(), request.uri());
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), status, "{route}");
+    response
+}
+
+fn download_path<'a>(release: &'a Value, origin: &str) -> &'a str {
+    release["download_url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix(origin)
+        .unwrap()
+}
+
+fn database(config: &Config) -> Connection {
+    Connection::open(config.data.join("website.sqlite3")).unwrap()
+}
+fn offline(config: &Config) -> Router {
+    router_with_releases(config.clone(), releases::ReleaseCache::offline()).unwrap()
 }
 fn setup() -> (tempfile::TempDir, Config, Router) {
     let data = tempfile::tempdir().unwrap();
@@ -233,7 +396,7 @@ fn setup() -> (tempfile::TempDir, Config, Router) {
         disk_reserve_bytes: 0,
         trusted_proxies: vec![],
     };
-    let app = router_with_releases(config.clone(), releases::ReleaseCache::offline()).unwrap();
+    let app = offline(&config);
     (data, config, app)
 }
 fn archive(files: &[(&str, &[u8])]) -> Vec<u8> {
@@ -261,70 +424,65 @@ fn release_archive(metadata: &[u8], files: &[(&str, &[u8])]) -> Vec<u8> {
     }
     writer.finish().unwrap().into_inner()
 }
-fn json(bytes: &[u8]) -> Value {
-    serde_json::from_slice(bytes).unwrap()
+
+fn single_worker() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
 }
-fn text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
+
+// Wait for the worker to block before starting any request. Await the
+// returned future to release the worker and observe its completion.
+async fn stall_worker() -> impl Future<Output = ()> {
+    let (release, wait) = std::sync::mpsc::channel();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        started.send(()).unwrap();
+        wait.recv().unwrap();
+    });
+    ready.await.unwrap();
+    async move {
+        release.send(()).unwrap();
+        worker.await.unwrap();
+    }
+}
+
+async fn pending<F: Future>(request: F) -> std::pin::Pin<Box<F>> {
+    let mut request = Box::pin(request);
+    std::future::poll_fn(|cx| {
+        assert!(request.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    request
 }
 
 #[test]
 fn cancelled_completion_still_submits_the_release() {
     // Hold the sole blocking worker so cancellation happens deterministically
     // after completion is queued, before its database transition runs.
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .max_blocking_threads(1)
-        .build()
-        .unwrap();
-    runtime.block_on(async {
+    single_worker().block_on(async {
         let (_data, config, app) = setup();
-        let mut owner = Browser::new(app);
-        owner.register("owner").await;
-        approve_uploader(&config, "owner");
+        let mut owner = Browser::uploader(&app, &config, "owner").await;
         let bytes = archive(&[("ui/settings.jsonc", b"{}")]);
-        let started = owner
-            .start_upload(
-                "",
-                "1.0.0",
-                bytes.len() as u64,
-                format!("{}{}", hash(&bytes), hash(&bytes)),
-            )
-            .await;
-        assert_eq!(started.0, StatusCode::OK);
-        let id = json(&started.2)["id"].as_str().unwrap().to_owned();
-        assert_eq!(
-            owner
-                .request("PUT", &format!("/api/v1/uploads/{id}/parts/1"), "", bytes)
-                .await
-                .0,
-            StatusCode::OK
-        );
+        let id = owner.begin_small_upload("", "1.0.0", &bytes).await;
+        expect_http! {
+            owner.request("PUT", &format!("/api/v1/uploads/{id}/parts/1"), "", bytes) => OK;
+        }
 
-        let (release_worker, wait) = std::sync::mpsc::channel();
-        let (started, ready) = tokio::sync::oneshot::channel();
-        let worker = tokio::task::spawn_blocking(move || {
-            started.send(()).unwrap();
-            wait.recv().unwrap();
-        });
-        ready.await.unwrap();
+        let release = stall_worker().await;
         let path = format!("/api/v1/uploads/{id}/complete");
-        let mut completion = Box::pin(owner.post(&path, &[]));
-        std::future::poll_fn(|cx| {
-            assert!(completion.as_mut().poll(cx).is_pending());
-            std::task::Poll::Ready(())
-        })
-        .await;
-        drop(completion);
-        release_worker.send(()).unwrap();
-        worker.await.unwrap();
+        drop(pending(owner.post(&path, &[])).await);
+        release.await;
 
         // Poll only status: a second completion request must not be needed.
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 let response = owner.get(&format!("/api/v1/uploads/{id}")).await;
-                assert_eq!(response.0, StatusCode::OK);
-                match json(&response.2)["status"].as_str().unwrap() {
+                response.expect(StatusCode::OK);
+                match response.json()["status"].as_str().unwrap() {
                     "submitted" => break,
                     "uploading" | "validating" => {
                         tokio::time::sleep(std::time::Duration::from_millis(10)).await
@@ -399,7 +557,6 @@ fn homepage_selects_three_visible_mods_with_their_latest_approved_release() {
 #[tokio::test]
 async fn complete_mod_lifecycle_with_persistence_and_owner_isolation() {
     let (_data, config, app) = setup();
-    let mut alice = Browser::new(app.clone());
     let mut public = Browser::new(app.clone());
     for path in [
         "/",
@@ -414,55 +571,52 @@ async fn complete_mod_lifecycle_with_persistence_and_owner_isolation() {
         "/api/v1/mods",
         "/manifest.json",
     ] {
-        assert_eq!(public.get(path).await.0, StatusCode::OK, "{path}");
+        expect_http! { public.get(path) => OK; }
     }
-    assert!(text(&public.get("/").await.2).contains("Resonance/releases/latest"));
-    assert_eq!(public.get("/dashboard").await.0, StatusCode::SEE_OTHER);
-    assert_eq!(public.get("/mods/new").await.0, StatusCode::SEE_OTHER);
-    assert_eq!(
-        public.upload("", "1.0.0", b"bad zip").await.0,
-        StatusCode::UNAUTHORIZED
-    );
-    alice.register("Alice").await;
-    approve_uploader(&config, "Alice");
-    assert_eq!(alice.get("/mods/new").await.0, StatusCode::OK);
-    assert_eq!(
-        alice.upload("", "1.0.0", b"bad zip").await.0,
-        StatusCode::BAD_REQUEST
-    );
-    assert!(
-        json(&public.get("/api/v1/mods").await.2)["mods"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    public
+        .get("/")
+        .await
+        .expect_text("Resonance/releases/latest");
+    expect_http! {
+        public.get("/dashboard") => SEE_OTHER;
+        public.get("/mods/new") => SEE_OTHER;
+        public.upload("", "1.0.0", b"bad zip") => UNAUTHORIZED;
+    }
+    let mut alice = Browser::uploader(&app, &config, "Alice").await;
+    expect_http! {
+        alice.get("/mods/new") => OK;
+        alice.upload("", "1.0.0", b"bad zip") => BAD_REQUEST;
+    }
+    public.assert_no_mods("/api/v1/mods").await;
     let larger_asset = vec![b' '; 20 * 1024];
     let zip = archive(&[
         ("ui/custom.jsonc", br#"{"original":true}"#),
         ("scripts/additional.sym", &larger_asset),
     ]);
-    let (status, _, body) = alice.upload("", "1.0.0", &zip).await;
-    assert_eq!(status, StatusCode::OK, "{}", text(&body));
+    let upload = alice.upload("", "1.0.0", &zip).await.ok_json();
     approve_releases(&config);
-    let page = json(&body)["page_url"].as_str().unwrap().to_owned();
+    let page = upload["page_url"].as_str().unwrap();
     let id = page.trim_start_matches("/mods/");
-    assert_eq!(alice.get("/dashboard").await.0, StatusCode::OK);
-    assert_eq!(
-        alice.get(&format!("/mods/new?mod={id}")).await.0,
-        StatusCode::OK
-    );
-    let (_, _, html) = public.get(&page).await;
-    assert!(text(&html).contains("&lt;script&gt;"));
-    assert!(!text(&html).contains("<script>"));
-    assert!(!text(&html).contains("readme-only.png"));
-    assert!(text(&html).contains("<code>moonlit-battle</code>"));
-    let search = text(&public.get("/mods?q=Moonlit-Battle").await.2);
+    expect_http! {
+        alice.get("/dashboard") => OK;
+        alice.get(&format!("/mods/new?mod={id}")) => OK;
+    }
+    let html = public.get(page).await.text();
+    assert!(html.contains("&lt;script&gt;"));
+    assert!(!html.contains("<script>"));
+    assert!(!html.contains("readme-only.png"));
+    assert!(html.contains("<code>moonlit-battle</code>"));
+    let search = public.get("/mods?q=Moonlit-Battle").await.text();
     assert!(search.contains("Moonlit battle") && search.contains("<code>moonlit-battle</code>"));
-    assert!(
-        text(&public.get("/mods?q=moonlit&category=Visuals").await.2).contains("Moonlit battle")
-    );
-    assert!(text(&public.get("/mods?q=missing").await.2).contains("No mods found"));
-    let catalogue = json(&public.get("/api/v1/mods").await.2);
+    public
+        .get("/mods?q=moonlit&category=Visuals")
+        .await
+        .expect_text("Moonlit battle");
+    public
+        .get("/mods?q=missing")
+        .await
+        .expect_text("No mods found");
+    let catalogue = public.get("/api/v1/mods").await.json();
     assert_eq!(catalogue["schema_version"], 1);
     assert_eq!(catalogue["mods"].as_array().unwrap().len(), 1);
     assert_eq!(catalogue["mods"][0]["name"], "moonlit-battle");
@@ -472,107 +626,56 @@ async fn complete_mod_lifecycle_with_persistence_and_owner_isolation() {
     assert_eq!(release["sha256"], hash(&zip));
     assert_eq!(release["size"], zip.len());
     assert_eq!(release["content_version"], 102);
-    let url = release["download_url"]
-        .as_str()
-        .unwrap()
-        .strip_prefix("https://mods.example.test")
-        .unwrap();
-    let (status, headers, downloaded) = public.get(url).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers[header::CONTENT_TYPE], "application/zip");
-    assert_eq!(downloaded, zip);
-    assert_eq!(
-        public.get(&format!("/api/v1/mods/{id}")).await.0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        alice.upload(id, "1.0.0", &zip).await.0,
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        alice.upload(id, "0.9.0", &zip).await.0,
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        alice.upload(id, "1.0.0+repacked", &zip).await.0,
-        StatusCode::BAD_REQUEST
-    );
+    let url = download_path(release, "https://mods.example.test");
+    let download = public.get(url).await;
+    download.expect(StatusCode::OK);
+    assert_eq!(download.headers[header::CONTENT_TYPE], "application/zip");
+    assert_eq!(download.body, zip);
+    expect_http! {
+        public.get(&format!("/api/v1/mods/{id}")) => OK;
+        alice.upload(id, "1.0.0", &zip) => BAD_REQUEST;
+        alice.upload(id, "0.9.0", &zip) => BAD_REQUEST;
+        alice.upload(id, "1.0.0+repacked", &zip) => BAD_REQUEST;
+    }
     let renamed = release_archive(&package("another-name", "1.1.0", "0.4"), &[]);
-    let failed = alice.upload(id, "1.1.0", &renamed).await;
-    assert_eq!(failed.0, StatusCode::BAD_REQUEST);
-    assert!(
-        json(&failed.2)["error"]
-            .as_str()
-            .unwrap()
-            .contains("moonlit-battle")
-    );
+    alice
+        .upload(id, "1.1.0", &renamed)
+        .await
+        .bad_request("moonlit-battle");
     let update = release_archive(&package("moonlit-battle", "1.1.0", ">=0.3, <0.5"), &[]);
-    assert_eq!(alice.upload(id, "1.1.0", &update).await.0, StatusCode::OK);
+    expect_http! { alice.upload(id, "1.1.0", &update) => OK; }
     approve_releases(&config);
-    let history = text(&public.get(&page).await.2);
+    let history = public.get(page).await.text();
     assert!(history.contains("Requires Resonance &gt;=0.3, &lt;0.5"));
     assert!(history.contains("Requires Resonance ^0.4"));
-    let mut bob = Browser::new(app.clone());
-    bob.register("Bob").await;
-    approve_uploader(&config, "Bob");
-    assert_eq!(bob.upload(id, "2.0.0", &zip).await.0, StatusCode::FORBIDDEN);
-    let duplicate = bob.upload("", "1.0.0", &zip).await;
-    assert_eq!(duplicate.0, StatusCode::BAD_REQUEST);
-    assert!(
-        json(&duplicate.2)["error"]
-            .as_str()
-            .unwrap()
-            .contains("already uses")
-    );
-    assert_eq!(
-        bob.post(&format!("/mods/{id}/visibility"), &[("published", "false")])
-            .await
-            .0,
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        alice
-            .post(&format!("/mods/{id}/visibility"), &[("published", "false")])
-            .await
-            .0,
-        StatusCode::SEE_OTHER
-    );
-    assert_eq!(public.get(url).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(public.get(&page).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(bob.get(&page).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(
-        public.get(&format!("/api/v1/mods/{id}")).await.0,
-        StatusCode::NOT_FOUND
-    );
-    assert!(
-        json(&public.get("/manifest.json").await.2)["mods"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(alice.get(&page).await.0, StatusCode::OK);
-    assert_eq!(
-        alice
-            .post(&format!("/mods/{id}/visibility"), &[("published", "true")])
-            .await
-            .0,
-        StatusCode::SEE_OTHER
-    );
-    alice.app = router_with_releases(config.clone(), releases::ReleaseCache::offline()).unwrap();
-    assert_eq!(alice.get("/dashboard").await.0, StatusCode::OK);
-    let catalogue = json(&alice.get("/api/v1/mods").await.2);
-    assert_eq!(catalogue["mods"][0]["releases"][0]["version"], "1.1.0");
-    assert_eq!(
-        catalogue["mods"][0]["releases"][0]["resonance"],
-        ">=0.3, <0.5"
-    );
-    assert_eq!(catalogue["mods"][0]["releases"][1]["resonance"], "^0.4");
-    assert_eq!(
-        catalogue["mods"][0]["releases"].as_array().unwrap().len(),
-        2
-    );
-    assert_eq!(public.get(url).await.2, zip);
-    let conn = Connection::open(config.data.join("website.sqlite3")).unwrap();
+    let mut bob = Browser::uploader(&app, &config, "Bob").await;
+    expect_http! { bob.upload(id, "2.0.0", &zip) => FORBIDDEN; }
+    bob.upload("", "1.0.0", &zip)
+        .await
+        .bad_request("already uses");
+    expect_http! {
+        bob.post(&format!("/mods/{id}/visibility"), &[("published", "false")]) => NOT_FOUND;
+        alice.post(&format!("/mods/{id}/visibility"), &[("published", "false")]) => SEE_OTHER;
+        public.get(url) => NOT_FOUND;
+        public.get(page) => NOT_FOUND;
+        bob.get(page) => NOT_FOUND;
+        public.get(&format!("/api/v1/mods/{id}")) => NOT_FOUND;
+    }
+    public.assert_no_mods("/manifest.json").await;
+    expect_http! {
+        alice.get(page) => OK;
+        alice.post(&format!("/mods/{id}/visibility"), &[("published", "true")]) => SEE_OTHER;
+    }
+    alice.app = offline(&config);
+    expect_http! { alice.get("/dashboard") => OK; }
+    let catalogue = alice.get("/api/v1/mods").await.json();
+    let releases = catalogue["mods"][0]["releases"].as_array().unwrap();
+    assert_eq!(releases.len(), 2);
+    assert_eq!(releases[0]["version"], "1.1.0");
+    assert_eq!(releases[0]["resonance"], ">=0.3, <0.5");
+    assert_eq!(releases[1]["resonance"], "^0.4");
+    assert_eq!(public.get(url).await.body, zip);
+    let conn = database(&config);
     let encoded: String = conn
         .query_row(
             "SELECT password_hash FROM users WHERE username = 'alice'",
@@ -582,115 +685,66 @@ async fn complete_mod_lifecycle_with_persistence_and_owner_isolation() {
         .unwrap();
     assert!(encoded.starts_with("$argon2id$"));
     let stale_session = alice.cookies.get("resonance_session").unwrap().clone();
-    assert_eq!(
-        alice.post("/account/logout", &[]).await.0,
-        StatusCode::SEE_OTHER
-    );
+    expect_http! { alice.post("/account/logout", &[]) => SEE_OTHER; }
     alice
         .cookies
         .insert("resonance_session".into(), stale_session);
-    assert_eq!(alice.get("/dashboard").await.0, StatusCode::SEE_OTHER);
-    assert_eq!(
-        alice
-            .post(
-                "/account/login",
-                &[("username", "alice"), ("password", "incorrect password")]
-            )
-            .await
-            .0,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        alice
-            .post(
-                "/account/login",
-                &[("username", "nobody"), ("password", "incorrect password")]
-            )
-            .await
-            .0,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        alice
-            .post(
-                "/account/login",
-                &[
-                    ("username", "ALICE"),
-                    ("password", "correct horse battery staple")
-                ]
-            )
-            .await
-            .0,
-        StatusCode::SEE_OTHER
-    );
+    expect_http! {
+        alice.get("/dashboard") => SEE_OTHER;
+        alice.credentials("/account/login", "alice", "incorrect password") => UNAUTHORIZED;
+        alice.credentials("/account/login", "nobody", "incorrect password") => UNAUTHORIZED;
+        alice.credentials("/account/login", "ALICE", PASSWORD) => SEE_OTHER;
+    }
     let token = alice.cookies.get("resonance_session").unwrap();
     conn.execute(
         "UPDATE sessions SET expires_at = 0 WHERE token_hash = ?1",
         [hash(token)],
     )
     .unwrap();
-    assert_eq!(alice.get("/dashboard").await.0, StatusCode::SEE_OTHER);
+    expect_http! { alice.get("/dashboard") => SEE_OTHER; }
 }
 
 #[tokio::test]
 async fn forms_require_csrf_and_responses_enforce_browser_security() {
     let (_data, _, app) = setup();
     let mut browser = Browser::new(app);
-    let (_, headers, body) = browser.get("/account/register").await;
-    assert!(text(&body).contains("Create an account"));
+    let page = browser.get("/account/register").await;
+    page.expect_text("Create an account");
+    let cookie = page.header("set-cookie");
+    assert!(cookie.contains("HttpOnly; SameSite=Lax"));
+    assert!(cookie.contains("Secure"));
+    assert_eq!(page.header("x-content-type-options"), "nosniff");
     assert!(
-        headers[header::SET_COOKIE]
-            .to_str()
-            .unwrap()
-            .contains("HttpOnly; SameSite=Lax")
-    );
-    assert!(
-        headers[header::SET_COOKIE]
-            .to_str()
-            .unwrap()
-            .contains("Secure")
-    );
-    assert_eq!(headers["x-content-type-options"], "nosniff");
-    assert!(
-        headers["content-security-policy"]
-            .to_str()
-            .unwrap()
+        page.header("content-security-policy")
             .contains("frame-ancestors 'none'")
     );
-    assert_eq!(
-        browser
-            .request(
-                "POST",
-                "/account/register",
-                "application/x-www-form-urlencoded",
-                b"username=alice&password=correct+horse+battery+staple&csrf=fake".to_vec()
-            )
-            .await
-            .0,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        browser.get("/account/unknown").await.0,
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(browser.get("/not-a-page").await.0, StatusCode::NOT_FOUND);
-    assert_eq!(
-        browser
-            .get("/api/v1/releases/../../schema.sql/download")
-            .await
-            .0,
-        StatusCode::NOT_FOUND
-    );
-    let request = Request::builder()
-        .method("POST")
-        .uri("/mods/new")
-        .header(header::CONTENT_LENGTH, PART_BYTES + 1)
-        .body(Body::empty())
+    browser
+        .request(
+            "POST",
+            "/account/register",
+            FORM,
+            b"username=alice&password=correct+horse+battery+staple&csrf=fake".to_vec(),
+        )
+        .await
+        .expect(StatusCode::FORBIDDEN);
+    expect_http! {
+        browser.get("/account/unknown") => NOT_FOUND;
+        browser.get("/not-a-page") => NOT_FOUND;
+        browser.get("/api/v1/releases/../../schema.sql/download") => NOT_FOUND;
+    }
+    let oversized = Request::post("/mods/new").header(header::CONTENT_LENGTH, PART_BYTES + 1);
+    raw(&browser.app, oversized, StatusCode::PAYLOAD_TOO_LARGE).await;
+}
+
+type StalledBody = http_body_util::channel::Sender<axum::body::Bytes, std::io::Error>;
+
+fn stalled_post(path: &str, content_type: &str) -> (StalledBody, Request) {
+    let (sender, body) = http_body_util::channel::Channel::new(1);
+    let request = Request::post(path)
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::new(body))
         .unwrap();
-    assert_eq!(
-        browser.app.oneshot(request).await.unwrap().status(),
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
+    (sender, request)
 }
 
 #[tokio::test]
@@ -699,38 +753,22 @@ async fn stalled_mutations_are_bounded_without_blocking_public_routes() {
     let mut senders = Vec::new();
     let mut requests = Vec::new();
     for _ in 0..8 {
-        let (sender, body) =
-            http_body_util::channel::Channel::<axum::body::Bytes, std::io::Error>::new(1);
-        let request = Request::builder()
-            .method("POST")
-            .uri("/account/login")
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(Body::new(body))
-            .unwrap();
-        let mut response = Box::pin(app.clone().oneshot(request));
-        std::future::poll_fn(|cx| {
-            assert!(response.as_mut().poll(cx).is_pending());
-            std::task::Poll::Ready(())
-        })
-        .await;
+        let (sender, request) = stalled_post("/account/login", FORM);
+        requests.push(pending(app.clone().oneshot(request)).await);
         senders.push(sender);
-        requests.push(response);
     }
     let mut browser = Browser::new(app);
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         for path in ["/healthz", "/", "/manifest.json", "/static/style.css"] {
-            assert_eq!(browser.get(path).await.0, StatusCode::OK, "{path}");
+            expect_http! { browser.get(path) => OK; }
         }
-        assert_eq!(
-            browser.get("/download/windows-x64").await.0,
-            StatusCode::SEE_OTHER
-        );
+        expect_http! { browser.get("/download/windows-x64") => SEE_OTHER; }
         for path in ["/account/login", "/api/v1/uploads"] {
             let response = browser.post(path, &[]).await;
-            assert_eq!(response.0, StatusCode::TOO_MANY_REQUESTS);
-            assert_eq!(response.1[header::CACHE_CONTROL], "no-store");
+            response.expect(StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
             if path.starts_with("/api/") {
-                assert!(json(&response.2)["error"].is_string());
+                assert!(response.json()["error"].is_string());
             }
         }
     })
@@ -743,107 +781,65 @@ async fn stalled_mutations_are_bounded_without_blocking_public_routes() {
         requests.remove(0).await.unwrap().status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
-    assert_eq!(
-        browser.post("/account/login", &[]).await.0,
-        StatusCode::UNPROCESSABLE_ENTITY
-    );
+    expect_http! { browser.post("/account/login", &[]) => UNPROCESSABLE_ENTITY; }
 }
 
 #[tokio::test(start_paused = true)]
 async fn stalled_form_and_json_bodies_time_out_before_entering_handlers() {
     let (_data, _config, app) = setup();
     for (path, content_type) in [
-        ("/account/login", "application/x-www-form-urlencoded"),
+        ("/account/login", FORM),
         ("/api/v1/uploads", "application/json"),
     ] {
-        let (_sender, body) =
-            http_body_util::channel::Channel::<axum::body::Bytes, std::io::Error>::new(1);
-        let request = Request::builder()
-            .method("POST")
-            .uri(path)
-            .header(header::CONTENT_TYPE, content_type)
-            .body(Body::new(body))
-            .unwrap();
+        let (_sender, request) = stalled_post(path, content_type);
         let response = app.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT, "{path}");
     }
     let mut browser = Browser::new(app);
     browser.get("/account/login").await;
-    assert_eq!(
-        browser
-            .post(
-                "/account/login",
-                &[
-                    ("username", "unknown"),
-                    ("password", "long enough password"),
-                ]
-            )
-            .await
-            .0,
-        StatusCode::UNAUTHORIZED
-    );
+    expect_http! {
+        browser.credentials("/account/login", "unknown", "long enough password") => UNAUTHORIZED;
+    }
 }
 
 #[test]
 fn cancelled_mutations_retain_capacity_until_their_work_finishes() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .max_blocking_threads(1)
-        .build()
-        .unwrap();
-    runtime.block_on(async {
+    single_worker().block_on(async {
         let (_data, config, app) = setup();
         let mut browser = Browser::new(app);
         browser.get("/account/login").await;
-        let (release_worker, wait) = std::sync::mpsc::channel();
-        let (started, ready) = tokio::sync::oneshot::channel();
-        let worker = tokio::task::spawn_blocking(move || {
-            started.send(()).unwrap();
-            wait.recv().unwrap();
-        });
-        ready.await.unwrap();
+        let release = stall_worker().await;
         let credentials = [
             ("username", "unknown"),
             ("password", "long enough password"),
         ];
         for _ in 0..8 {
-            let mut request = Box::pin(browser.post("/account/login", &credentials));
-            std::future::poll_fn(|cx| {
-                assert!(request.as_mut().poll(cx).is_pending());
-                std::task::Poll::Ready(())
-            })
-            .await;
-            drop(request);
+            drop(pending(browser.post("/account/login", &credentials)).await);
             tokio::task::yield_now().await;
         }
         // Public requests still work; cancelled mutations must still occupy all slots.
-        let health = browser.get("/healthz").await.0;
+        let health = browser.get("/healthz").await.status;
         let ninth = tokio::time::timeout(
             std::time::Duration::from_secs(1),
             browser.post("/account/login", &credentials),
         )
         .await;
         // Release the worker before asserting, so failures cannot hang runtime shutdown.
-        release_worker.send(()).unwrap();
-        worker.await.unwrap();
+        release.await;
         assert_eq!(health, StatusCode::OK);
-        assert_eq!(
-            ninth.expect("ninth mutation was queued").0,
-            StatusCode::TOO_MANY_REQUESTS
-        );
+        ninth
+            .expect("ninth mutation was queued")
+            .expect(StatusCode::TOO_MANY_REQUESTS);
 
         // The accepted operations finish despite cancellation, then release capacity.
         let response = browser.get("/account/login").await;
-        assert_eq!(response.0, StatusCode::OK);
+        response.expect(StatusCode::OK);
         let attempts: i64 = open_db(&config)
             .unwrap()
             .query_row("SELECT MAX(attempts) FROM auth_attempts", [], |r| r.get(0))
             .unwrap();
         assert_eq!(attempts, 8);
-        assert_eq!(
-            browser.post("/account/login", &credentials).await.0,
-            StatusCode::UNAUTHORIZED
-        );
+        expect_http! { browser.post("/account/login", &credentials) => UNAUTHORIZED; }
     });
 }
 
@@ -852,74 +848,38 @@ async fn account_requests_have_small_body_limits_and_persistent_throttling() {
     let (_data, mut config, app) = setup();
     let mut browser = Browser::new(app);
     browser.get("/account/login").await;
-    assert_eq!(
-        browser
-            .request(
-                "POST",
-                "/account/login",
-                "application/x-www-form-urlencoded",
-                vec![b'a'; 16 * 1024 + 1]
-            )
-            .await
-            .0,
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
+    browser
+        .request("POST", "/account/login", FORM, vec![b'a'; 16 * 1024 + 1])
+        .await
+        .expect(StatusCode::PAYLOAD_TOO_LARGE);
     for _ in 0..15 {
-        assert_eq!(
-            browser
-                .post(
-                    "/account/login",
-                    &[("username", "!"), ("password", "irrelevant password")]
-                )
-                .await
-                .0,
-            StatusCode::BAD_REQUEST
-        );
+        expect_http! {
+            browser.credentials("/account/login", "!", "irrelevant password") => BAD_REQUEST;
+        }
     }
-    browser.app = router_with_releases(config.clone(), releases::ReleaseCache::offline()).unwrap();
+    browser.app = offline(&config);
     browser.cookies.clear();
     browser.get("/account/login").await;
-    assert_eq!(
-        browser
-            .post(
-                "/account/login",
-                &[("username", "!"), ("password", "irrelevant password")]
-            )
-            .await
-            .0,
-        StatusCode::TOO_MANY_REQUESTS
-    );
+    expect_http! {
+        browser.credentials("/account/login", "!", "irrelevant password") => TOO_MANY_REQUESTS;
+    }
     // Changing usernames or spoofing a forwarded address cannot reset the
     // independent client allowance. The first 16 attempts were already charged.
     for i in 0..44 {
         browser.client_ip = Some(format!("198.51.100.{}", i + 1));
-        assert_eq!(
-            browser
-                .post(
-                    "/account/login",
-                    &[("username", &format!("user{i}")), ("password", "short")]
-                )
-                .await
-                .0,
-            StatusCode::BAD_REQUEST
-        );
+        expect_http! {
+            browser.credentials("/account/login", &format!("user{i}"), "short") => BAD_REQUEST;
+        }
     }
-    browser.app = router_with_releases(config.clone(), releases::ReleaseCache::offline()).unwrap();
+    browser.app = offline(&config);
     for path in ["/account/login", "/account/%6cogin", "/account/%72egister"] {
-        assert_eq!(
-            browser
-                .post(path, &[("username", "another"), ("password", "short")])
-                .await
-                .0,
-            StatusCode::TOO_MANY_REQUESTS,
-            "{path}"
-        );
+        expect_http! { browser.credentials(path, "another", "short") => TOO_MANY_REQUESTS; }
     }
 
     // Caddy explicitly overwrites the single client-IP header; clients behind
     // that proxy must have independent counters for the same account.
     config.trusted_proxies = vec!["127.0.0.1".parse().unwrap()];
-    let app = router_with_releases(config, releases::ReleaseCache::offline()).unwrap();
+    let app = offline(&config);
     let mut attacker = Browser::new(app.clone());
     let mut victim = Browser::new(app);
     victim.client_ip = Some("198.51.100.2".into());
@@ -932,58 +892,27 @@ async fn account_requests_have_small_body_limits_and_persistent_throttling() {
     ] {
         attacker.client_ip = value;
         for path in ["/account/login", "/account/%6cogin", "/account/%72egister"] {
-            let response = attacker
-                .post(
-                    path,
-                    &[("username", "victim"), ("password", "wrong password")],
-                )
-                .await;
-            assert_eq!(response.0, StatusCode::BAD_REQUEST);
-            assert!(text(&response.2).contains("X-Resonance-Client-IP"));
-            assert_eq!(response.1[header::CACHE_CONTROL], "no-store");
+            let response = attacker.credentials(path, "victim", "wrong password").await;
+            response.expect(StatusCode::BAD_REQUEST);
+            response.expect_text("X-Resonance-Client-IP");
+            assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
         }
     }
     attacker.client_ip = Some("198.51.100.1".into());
     for _ in 0..15 {
-        assert_eq!(
-            attacker
-                .post(
-                    "/account/login",
-                    &[("username", "victim"), ("password", "short")]
-                )
-                .await
-                .0,
-            StatusCode::BAD_REQUEST
-        );
+        expect_http! { attacker.credentials("/account/login", "victim", "short") => BAD_REQUEST; }
     }
     for path in ["/account/login", "/account/%6cogin", "/account/%72egister"] {
-        assert_eq!(
-            attacker
-                .post(path, &[("username", "victim"), ("password", "short")])
-                .await
-                .0,
-            StatusCode::TOO_MANY_REQUESTS,
-            "{path}"
-        );
+        expect_http! { attacker.credentials(path, "victim", "short") => TOO_MANY_REQUESTS; }
     }
-    assert_eq!(
-        victim
-            .post(
-                "/account/login",
-                &[
-                    ("username", "victim"),
-                    ("password", "correct horse battery staple")
-                ]
-            )
-            .await
-            .0,
-        StatusCode::SEE_OTHER
-    );
+    victim
+        .credentials("/account/login", "victim", PASSWORD)
+        .await
+        .expect(StatusCode::SEE_OTHER);
 }
 
 fn account_id(config: &Config, username: &str) -> i64 {
-    Connection::open(config.data.join("website.sqlite3"))
-        .unwrap()
+    database(config)
         .query_row(
             "SELECT id FROM users WHERE username = ?1",
             [username],
@@ -992,53 +921,36 @@ fn account_id(config: &Config, username: &str) -> i64 {
         .unwrap()
 }
 fn account_limits(config: &Config, username: &str) -> UploadLimits {
-    UploadLimits::load(
-        &Connection::open(config.data.join("website.sqlite3")).unwrap(),
-        account_id(config, username),
-    )
-    .unwrap()
+    UploadLimits::load(&database(&config), account_id(config, username)).unwrap()
 }
 #[tokio::test]
 async fn admins_set_upload_limits_directly_and_settings_persist() {
     let (_data, config, app) = setup();
-    let mut author = Browser::new(app.clone());
-    let mut admin = Browser::new(app);
-    author.register("author").await;
-    approve_uploader(&config, "author");
-    admin.register("maintainer").await;
-    set_admin(&config, "maintainer", true).unwrap();
+    let mut author = Browser::uploader(&app, &config, "author").await;
+    let mut admin = Browser::admin(&app, &config, "maintainer").await;
     let changes = [
         ("zip_mib", "512"),
         ("expanded_mib", "2048"),
         ("quota_mib", "4096"),
     ];
-    assert_eq!(
-        author.policy(&config, "author", &changes).await.0,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        admin
-            .policy(
-                &config,
-                "author",
-                &[("zip_mib", "999999"), ("quota_mib", "4096")]
-            )
-            .await
-            .0,
-        StatusCode::BAD_REQUEST
-    );
+    expect_http! { author.policy(&config, "author", &changes) => FORBIDDEN; }
+    admin
+        .policy(
+            &config,
+            "author",
+            &[("zip_mib", "999999"), ("quota_mib", "4096")],
+        )
+        .await
+        .expect(StatusCode::BAD_REQUEST);
     assert_eq!(
         moderation::policy(&open_db(&config).unwrap(), account_id(&config, "author"))
             .unwrap()
             .quota_mib,
         512
     );
-    assert_eq!(
-        admin.policy(&config, "author", &changes).await.0,
-        StatusCode::SEE_OTHER
-    );
-    author.app = router_with_releases(config.clone(), releases::ReleaseCache::offline()).unwrap();
-    assert!(text(&author.get("/mods/new").await.2).contains("Maximum 512 MiB"));
+    expect_http! { admin.policy(&config, "author", &changes) => SEE_OTHER; }
+    author.app = offline(&config);
+    author.get("/mods/new").await.expect_text("Maximum 512 MiB");
     assert_eq!(
         account_limits(&config, "author"),
         UploadLimits {
@@ -1046,135 +958,50 @@ async fn admins_set_upload_limits_directly_and_settings_persist() {
             expanded_mib: 2048
         }
     );
-    assert_eq!(
-        admin
-            .policy(
-                &config,
-                "author",
-                &[("zip_mib", "64"), ("expanded_mib", "256")]
-            )
-            .await
-            .0,
-        StatusCode::SEE_OTHER
-    );
+    admin.limits(&config, "author", "64", "256").await;
     assert_eq!(account_limits(&config, "author"), UploadLimits::default());
 }
 
-async fn upload_file(
-    browser: &mut Browser,
-    archive: &std::path::Path,
-    mod_id: &str,
-    version: &str,
-) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let mut file = std::fs::File::open(archive).unwrap();
-    let size = file.metadata().unwrap().len();
-    let mut first = vec![0u8; PART_BYTES.min(size) as usize];
-    file.read_exact(&mut first).unwrap();
-    let last_at = ((size - 1) / PART_BYTES) * PART_BYTES;
-    file.seek(std::io::SeekFrom::Start(last_at)).unwrap();
-    let mut last = Vec::new();
-    file.read_to_end(&mut last).unwrap();
-    let response = browser
-        .start_upload(
-            mod_id,
-            version,
-            size,
-            format!("{}{}", hash(&first), hash(&last)),
-        )
-        .await;
-    if response.0 != StatusCode::OK {
-        return response;
+fn large_archive(
+    path: &str,
+    byte: u8,
+    chunks: usize,
+    options: zip::write::SimpleFileOptions,
+) -> tempfile::NamedTempFile {
+    let mut archive = tempfile::NamedTempFile::new().unwrap();
+    let mut writer = zip::ZipWriter::new(archive.as_file_mut());
+    write_mod_files(&mut writer, &package("moonlit-battle", "1.0.0", "0.4"));
+    writer.start_file(path, options).unwrap();
+    let chunk = [byte; 64 * 1024];
+    for _ in 0..chunks {
+        writer.write_all(&chunk).unwrap();
     }
-    let id = json(&response.2)["id"].as_str().unwrap().to_owned();
-    file.rewind().unwrap();
-    for part in 1..=size.div_ceil(PART_BYTES) as u32 {
-        let mut bytes = vec![0; crate::model::part_length(size, part).unwrap()];
-        file.read_exact(&mut bytes).unwrap();
-        let response = browser
-            .request(
-                "PUT",
-                &format!("/api/v1/uploads/{id}/parts/{part}"),
-                "application/octet-stream",
-                bytes,
-            )
-            .await;
-        if response.0 != StatusCode::OK {
-            return response;
-        }
-    }
-    browser.finish(&id).await
+    writer.finish().unwrap();
+    archive.flush().unwrap();
+    archive
 }
 
 #[tokio::test]
 async fn archives_over_64_mib_stream_only_after_approval_and_cleanup_on_failure() {
     let (_data, config, app) = setup();
-    let mut author = Browser::new(app.clone());
-    let mut admin = Browser::new(app.clone());
-    author.register("textures").await;
-    approve_uploader(&config, "textures");
-    admin.register("maintainer").await;
-    set_admin(&config, "maintainer", true).unwrap();
-    let mut archive = tempfile::NamedTempFile::new().unwrap();
-    {
-        let mut writer = zip::ZipWriter::new(archive.as_file_mut());
-        write_mod_files(&mut writer, &package("moonlit-battle", "1.0.0", "0.4"));
-        writer
-            .start_file(
-                "ui/hd-textures.ktx2",
-                zip::write::SimpleFileOptions::default()
-                    .compression_method(zip::CompressionMethod::Stored),
-            )
-            .unwrap();
-        let chunk = [0x5au8; 64 * 1024];
-        for _ in 0..1028 {
-            writer.write_all(&chunk).unwrap();
-        }
-        writer.finish().unwrap();
-    }
-    archive.flush().unwrap();
+    let mut author = Browser::uploader(&app, &config, "textures").await;
+    let mut admin = Browser::admin(&app, &config, "maintainer").await;
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let archive = large_archive("ui/hd-textures.ktx2", 0x5a, 1028, stored);
+    let reopen = || std::fs::File::open(archive.path()).unwrap();
     assert!(archive.as_file().metadata().unwrap().len() > 64 * MIB);
-    assert_eq!(
-        upload_file(&mut author, archive.path(), "", "1.0.0")
-            .await
-            .0,
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
-    assert_eq!(
-        std::fs::read_dir(config.data.join("uploads"))
-            .unwrap()
-            .count(),
-        0
-    );
-    assert_eq!(
-        admin
-            .policy(
-                &config,
-                "textures",
-                &[("zip_mib", "128"), ("expanded_mib", "512"),]
-            )
-            .await
-            .0,
-        StatusCode::SEE_OTHER
-    );
-    let (status, _, body) = upload_file(&mut author, archive.path(), "", "1.0.0").await;
-    assert_eq!(status, StatusCode::OK, "{}", text(&body));
-    let uploaded = json(&body);
+    expect_http! { author.upload_from("", "1.0.0", reopen()) => PAYLOAD_TOO_LARGE; }
+    config.assert_no_uploads();
+    admin.limits(&config, "textures", "128", "512").await;
+    let uploaded = author.upload_from("", "1.0.0", reopen()).await.ok_json();
     let mod_id = uploaded["mod_id"].as_str().unwrap();
     approve_releases(&config);
-    let catalogue = json(&author.get("/api/v1/mods").await.2);
+    let catalogue = author.get("/api/v1/mods").await.json();
     let release = &catalogue["mods"][0]["releases"][0];
     assert_eq!(release["size"], archive.as_file().metadata().unwrap().len());
-    let path = release["download_url"]
-        .as_str()
-        .unwrap()
-        .strip_prefix(&config.public_url)
-        .unwrap();
-    let response = app
-        .clone()
-        .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let path = download_path(release, &config.public_url);
+    let response = raw(&app, Request::get(path), StatusCode::OK).await;
     let mut body = response.into_body();
     let mut digest = Sha256::new();
     while let Some(frame) = body.frame().await {
@@ -1183,50 +1010,21 @@ async fn archives_over_64_mib_stream_only_after_approval_and_cleanup_on_failure(
         }
     }
     assert_eq!(release["sha256"], hex::encode(digest.finalize()));
-    assert_eq!(
-        admin
-            .policy(
-                &config,
-                "textures",
-                &[("zip_mib", "64"), ("expanded_mib", "256"),]
-            )
-            .await
-            .0,
-        StatusCode::SEE_OTHER
-    );
-    assert_eq!(
-        upload_file(&mut author, archive.path(), mod_id, "1.1.0")
-            .await
-            .0,
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
-    let old_download = app
-        .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(old_download.status(), StatusCode::OK);
+    admin.limits(&config, "textures", "64", "256").await;
+    expect_http! { author.upload_from(mod_id, "1.1.0", reopen()) => PAYLOAD_TOO_LARGE; }
+    raw(&app, Request::get(path), StatusCode::OK).await;
 }
 
 #[test]
 fn approved_limits_cover_expanded_size_and_file_counts() {
-    let mut archive = tempfile::NamedTempFile::new().unwrap();
-    {
-        let mut writer = zip::ZipWriter::new(archive.as_file_mut());
-        write_mod_files(&mut writer, &package("moonlit-battle", "1.0.0", "0.4"));
-        writer
-            .start_file(
-                "ui/large-texture.ktx2",
-                zip::write::SimpleFileOptions::default()
-                    .compression_method(zip::CompressionMethod::Deflated)
-                    .compression_level(Some(1)),
-            )
-            .unwrap();
-        let chunk = [0u8; 64 * 1024];
-        for _ in 0..4097 {
-            writer.write_all(&chunk).unwrap();
-        }
-        writer.finish().unwrap();
-    }
+    let compressed = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .compression_level(Some(1));
+    let archive = large_archive("ui/large-texture.ktx2", 0, 4097, compressed);
+    let approved = UploadLimits {
+        zip_mib: 128,
+        expanded_mib: 512,
+    };
     assert_eq!(
         validate_archive(archive.reopen().unwrap(), UploadLimits::default())
             .err()
@@ -1234,16 +1032,7 @@ fn approved_limits_cover_expanded_size_and_file_counts() {
             .0,
         StatusCode::PAYLOAD_TOO_LARGE
     );
-    assert!(
-        validate_archive(
-            archive.reopen().unwrap(),
-            UploadLimits {
-                zip_mib: 128,
-                expanded_mib: 512
-            }
-        )
-        .is_ok()
-    );
+    assert!(validate_archive(archive.reopen().unwrap(), approved).is_ok());
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     write_mod_files(&mut writer, &package("moonlit-battle", "1.0.0", "0.4"));
     for i in 0..4097 {
@@ -1257,89 +1046,35 @@ fn approved_limits_cover_expanded_size_and_file_counts() {
     }
     let many_files = writer.finish().unwrap().into_inner();
     assert!(validate_archive(Cursor::new(&many_files), UploadLimits::default()).is_err());
-    assert!(
-        validate_archive(
-            Cursor::new(&many_files),
-            UploadLimits {
-                zip_mib: 128,
-                expanded_mib: 512
-            }
-        )
-        .is_ok()
-    );
+    assert!(validate_archive(Cursor::new(&many_files), approved).is_ok());
 }
 
 #[tokio::test]
 async fn uploads_resume_after_restart_and_enforce_part_ownership_and_order() {
     let (_data, config, app) = setup();
-    let mut owner = Browser::new(app.clone());
-    let mut other = Browser::new(app);
-    owner.register("uploader").await;
-    approve_uploader(&config, "uploader");
-    other.register("other").await;
-    approve_uploader(&config, "other");
+    let mut owner = Browser::uploader(&app, &config, "uploader").await;
+    let mut other = Browser::uploader(&app, &config, "other").await;
     let zip = archive(&[("ui/texture.ktx2", &vec![0x55; PART_BYTES as usize + 50])]);
     let parts: Vec<_> = zip.chunks(PART_BYTES as usize).collect();
     let fingerprint = format!("{}{}", hash(parts[0]), hash(parts[1]));
-    let response = owner
+    let id = owner
         .start_upload("", "1.0.0", zip.len() as u64, fingerprint.clone())
-        .await;
-    assert_eq!(response.0, StatusCode::OK, "{}", text(&response.2));
-    let upload = json(&response.2);
-    let id = upload["id"].as_str().unwrap();
+        .await
+        .upload_id();
     let path = format!("/api/v1/uploads/{id}");
-    assert_eq!(
-        owner
-            .start_upload("", "1.0.0", zip.len() as u64, fingerprint)
-            .await
-            .0,
-        StatusCode::CONFLICT
-    );
-    assert_eq!(other.get(&path).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(
-        other.post(&format!("{path}/abort"), &[]).await.0,
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        other
-            .request("PUT", &format!("{path}/parts/1"), "", parts[0].to_vec())
-            .await
-            .0,
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        owner.post(&format!("{path}/complete"), &[]).await.0,
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        owner
-            .request("PUT", &format!("{path}/parts/2"), "", parts[1].to_vec())
-            .await
-            .0,
-        StatusCode::CONFLICT
-    );
-    assert_eq!(
-        owner
-            .request(
-                "PUT",
-                &format!("{path}/parts/1"),
-                "",
-                vec![0; PART_BYTES as usize]
-            )
-            .await
-            .0,
-        StatusCode::BAD_REQUEST
-    );
-    let response = owner
-        .request("PUT", &format!("{path}/parts/1"), "", parts[0].to_vec())
-        .await;
-    assert_eq!(response.0, StatusCode::OK, "{}", text(&response.2));
-    let retry = owner
-        .request("PUT", &format!("{path}/parts/1"), "", parts[0].to_vec())
-        .await;
-    assert_eq!(retry.0, StatusCode::OK);
-    assert_eq!(json(&retry.2)["received"], PART_BYTES);
-    let archive_path = config.data.join("uploads").join(format!("{id}.zip"));
+    expect_http! {
+        owner.start_upload("", "1.0.0", zip.len() as u64, fingerprint) => CONFLICT;
+        other.get(&path) => NOT_FOUND;
+        other.post(&format!("{path}/abort"), &[]) => NOT_FOUND;
+        other.part(&path,1,parts[0].to_vec()) => NOT_FOUND;
+        owner.post(&format!("{path}/complete"), &[]) => BAD_REQUEST;
+        owner.part(&path,2,parts[1].to_vec()) => CONFLICT;
+        owner.part(&path,1,vec![0; PART_BYTES as usize]) => BAD_REQUEST;
+    }
+    expect_http! { owner.part(&path, 1, parts[0].to_vec()) => OK; }
+    let retry = owner.part(&path, 1, parts[0].to_vec()).await.ok_json();
+    assert_eq!(retry["received"], PART_BYTES);
+    let archive_path = config.upload_path(&id);
     // A crash can leave bytes on disk before their receipt reaches SQLite.
     std::fs::OpenOptions::new()
         .append(true)
@@ -1347,140 +1082,79 @@ async fn uploads_resume_after_restart_and_enforce_part_ownership_and_order() {
         .unwrap()
         .write_all(b"uncommitted write")
         .unwrap();
-    owner.app = router_with_releases(config.clone(), releases::ReleaseCache::offline()).unwrap();
-    let resumed = json(&owner.get("/api/v1/uploads/active").await.2);
-    assert_eq!(resumed["upload"]["id"], id);
+    owner.app = offline(&config);
+    let resumed = owner.get("/api/v1/uploads/active").await.json();
+    assert_eq!(resumed["upload"]["id"], id.as_str());
     assert_eq!(resumed["upload"]["next_part"], 2);
-    assert_eq!(
-        owner
-            .request("PUT", &format!("{path}/parts/2"), "", parts[1].to_vec())
-            .await
-            .0,
-        StatusCode::OK
-    );
+    expect_http! { owner.part(&path,2,parts[1].to_vec()) => OK; }
     assert_eq!(std::fs::read(&archive_path).unwrap(), zip);
     // Recover a validation interrupted before it could publish.
-    let conn = Connection::open(config.data.join("website.sqlite3")).unwrap();
-    conn.execute("UPDATE uploads SET status='validating' WHERE id=?1", [id])
+    let conn = database(&config);
+    conn.execute("UPDATE uploads SET status='validating' WHERE id=?1", [&id])
         .unwrap();
-    owner.app = router_with_releases(config.clone(), releases::ReleaseCache::offline()).unwrap();
-    assert_eq!(owner.finish(id).await.0, StatusCode::OK);
+    owner.app = offline(&config);
+    expect_http! { owner.finish(&id) => OK; }
     approve_releases(&config);
-    assert_eq!(
-        owner.post(&format!("{path}/complete"), &[]).await.0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        owner.post(&format!("{path}/abort"), &[]).await.0,
-        StatusCode::CONFLICT
-    );
-    let catalogue = json(&owner.get("/api/v1/mods").await.2);
+    expect_http! {
+        owner.post(&format!("{path}/complete"), &[]) => OK;
+        owner.post(&format!("{path}/abort"), &[]) => CONFLICT;
+    }
+    let catalogue = owner.get("/api/v1/mods").await.json();
     let release = &catalogue["mods"][0]["releases"][0];
     assert_eq!(release["sha256"], hash(&zip));
     assert_eq!(release["size"], zip.len());
-    let url = release["download_url"]
-        .as_str()
-        .unwrap()
-        .strip_prefix(&config.public_url)
-        .unwrap();
-    let response = owner
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(url)
-                .header(header::RANGE, "bytes=10-99")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    let url = download_path(release, &config.public_url);
+    let range = Request::get(url).header(header::RANGE, "bytes=10-99");
+    let response = raw(&owner.app, range, StatusCode::PARTIAL_CONTENT).await;
     assert_eq!(
         response.headers()[header::CONTENT_RANGE],
         format!("bytes 10-99/{}", zip.len())
     );
-    assert_eq!(
-        response.into_body().collect().await.unwrap().to_bytes(),
-        &zip[10..100]
-    );
-    let response = owner
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("HEAD")
-                .uri(url)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body, &zip[10..100]);
+    let response = raw(&owner.app, Request::head(url), StatusCode::OK).await;
     assert_eq!(
         response.headers()[header::CONTENT_LENGTH],
         zip.len().to_string()
     );
-    assert!(
-        response
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .is_empty()
-    );
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(body.is_empty());
     conn.execute("UPDATE uploads SET expires_at=0", []).unwrap();
-    owner.app = router_with_releases(config, releases::ReleaseCache::offline()).unwrap();
+    owner.app = offline(&config);
     assert!(archive_path.exists());
-    assert_eq!(owner.get(url).await.2, zip);
+    assert_eq!(owner.get(url).await.body, zip);
 }
 
 #[tokio::test]
 async fn uploads_reclaim_uncommitted_bytes_before_checking_disk_space() {
     let (_data, mut config, app) = setup();
-    let mut owner = Browser::new(app);
-    owner.register("owner").await;
-    approve_uploader(&config, "owner");
+    let mut owner = Browser::uploader(&app, &config, "owner").await;
     let zip = archive(&[("ui/layout.jsonc", b"{}")]);
-    let response = owner
-        .start_upload("", "1.0.0", zip.len() as u64, hash(&zip).repeat(2))
-        .await;
-    assert_eq!(response.0, StatusCode::OK);
-    let upload = json(&response.2);
-    let id = upload["id"].as_str().unwrap();
-    let path = config.data.join("uploads").join(format!("{id}.zip"));
+    let id = owner.begin_small_upload("", "1.0.0", &zip).await;
+    let path = config.upload_path(&id);
     let part_url = format!("/api/v1/uploads/{id}/parts/1");
     // Model a crash after writing a part but before committing its receipt.
     std::fs::write(&path, &zip).unwrap();
     // Force disk admission to fail without relying on changing host free space.
     config.disk_reserve_bytes = u64::MAX;
-    owner.app = router_with_releases(config.clone(), releases::ReleaseCache::offline()).unwrap();
-    assert_eq!(
-        owner.request("PUT", &part_url, "", zip.clone()).await.0,
-        StatusCode::INSUFFICIENT_STORAGE
-    );
+    owner.app = offline(&config);
+    expect_http! { owner.request("PUT", &part_url, "", zip.clone()) => INSUFFICIENT_STORAGE; }
     assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
-    let status = json(&owner.get(&format!("/api/v1/uploads/{id}")).await.2);
+    let status = owner.get(&format!("/api/v1/uploads/{id}")).await.json();
     assert_eq!(status["received"], 0);
     assert_eq!(status["next_part"], 1);
 
     config.disk_reserve_bytes = 0;
-    owner.app = router_with_releases(config, releases::ReleaseCache::offline()).unwrap();
-    assert_eq!(
-        owner.request("PUT", &part_url, "", zip.clone()).await.0,
-        StatusCode::OK
-    );
+    owner.app = offline(&config);
+    expect_http! { owner.request("PUT", &part_url, "", zip.clone()) => OK; }
     assert_eq!(std::fs::read(&path).unwrap(), zip);
-    assert_eq!(owner.finish(id).await.0, StatusCode::OK);
+    expect_http! { owner.finish(&id) => OK; }
 }
 
 #[tokio::test]
 async fn failed_cancelled_and_expired_uploads_leave_no_public_files() {
     let (_data, config, app) = setup();
-    let mut owner = Browser::new(app);
-    owner.register("uploader").await;
-    approve_uploader(&config, "uploader");
+    let mut owner = Browser::uploader(&app, &config, "uploader").await;
     for (invalid, detail) in [
         (b"not a zip".to_vec(), "valid ZIP"),
         (release_archive(b"{}", &[]), "missing field"),
@@ -1498,196 +1172,99 @@ async fn failed_cancelled_and_expired_uploads_leave_no_public_files() {
         ),
     ] {
         let failed = owner.upload("", "1.0.0", &invalid).await;
-        assert_eq!(failed.0, StatusCode::BAD_REQUEST);
-        assert_eq!(json(&failed.2)["status"], "failed");
-        assert!(
-            json(&failed.2)["error"].as_str().unwrap().contains(detail),
-            "{}",
-            text(&failed.2)
-        );
+        assert_eq!(failed.bad_request(detail)["status"], "failed");
     }
-    assert_eq!(
-        std::fs::read_dir(config.data.join("uploads"))
-            .unwrap()
-            .count(),
-        0
-    );
+    config.assert_no_uploads();
     let zip = archive(&[("ui/good.ktx2", b"texture")]);
-    let fingerprint = format!("{}{}", hash(&zip), hash(&zip));
-    let upload = json(
-        &owner
-            .start_upload("", "1.0.0", zip.len() as u64, fingerprint.clone())
-            .await
-            .2,
-    );
-    let id = upload["id"].as_str().unwrap();
+    let id = owner.begin_small_upload("", "1.0.0", &zip).await;
     let path = format!("/api/v1/uploads/{id}");
     // A session cookie alone cannot authorize upload mutations.
-    let response = owner
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("{path}/abort"))
-                .header(
-                    header::COOKIE,
-                    format!("resonance_session={}", owner.cookies["resonance_session"]),
-                )
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let cookie = format!("resonance_session={}", owner.cookies["resonance_session"]);
+    let abort = Request::post(format!("{path}/abort")).header(header::COOKIE, cookie);
+    let response = raw(&owner.app, abort, StatusCode::FORBIDDEN).await;
     assert!(
         response.headers()[header::CONTENT_TYPE]
             .to_str()
             .unwrap()
             .starts_with("application/json")
     );
-    assert_eq!(
-        owner
-            .request(
-                "PUT",
-                &format!("{path}/parts/1"),
-                "",
-                vec![0; PART_BYTES as usize + 1]
-            )
-            .await
-            .0,
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
-    assert_eq!(
-        owner
-            .request("PUT", &format!("{path}/parts/1"), "", zip.clone())
-            .await
-            .0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        owner.post(&format!("{path}/abort"), &[]).await.0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        owner.post(&format!("{path}/complete"), &[]).await.0,
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        std::fs::read_dir(config.data.join("uploads"))
-            .unwrap()
-            .count(),
-        0
-    );
-    let upload = json(
-        &owner
-            .start_upload("", "1.0.0", zip.len() as u64, fingerprint)
-            .await
-            .2,
-    );
-    let id = upload["id"].as_str().unwrap();
-    let conn = Connection::open(config.data.join("website.sqlite3")).unwrap();
-    conn.execute("UPDATE uploads SET expires_at=0 WHERE id=?1", [id])
+    expect_http! {
+        owner.part(&path, 1, vec![0; PART_BYTES as usize + 1]) => PAYLOAD_TOO_LARGE;
+        owner.part(&path,1,zip.clone()) => OK;
+        owner.post(&format!("{path}/abort"), &[]) => OK;
+        owner.post(&format!("{path}/complete"), &[]) => BAD_REQUEST;
+    }
+    config.assert_no_uploads();
+    let id = owner.begin_small_upload("", "1.0.0", &zip).await;
+    let conn = database(&config);
+    conn.execute("UPDATE uploads SET expires_at=0 WHERE id=?1", [&id])
         .unwrap();
+    expect_http! { owner.request("PUT", &format!("/api/v1/uploads/{id}/parts/1"), "", zip) => GONE; }
+    owner.app = offline(&config);
+    config.assert_no_uploads();
     assert_eq!(
-        owner
-            .request("PUT", &format!("/api/v1/uploads/{id}/parts/1"), "", zip)
-            .await
-            .0,
-        StatusCode::GONE
-    );
-    owner.app = router_with_releases(config.clone(), releases::ReleaseCache::offline()).unwrap();
-    assert_eq!(
-        std::fs::read_dir(config.data.join("uploads"))
-            .unwrap()
-            .count(),
-        0
-    );
-    assert_eq!(
-        json(&owner.get("/api/v1/uploads/active").await.2)["upload"],
+        owner.get("/api/v1/uploads/active").await.json()["upload"],
         Value::Null
     );
-    assert!(
-        json(&owner.get("/manifest.json").await.2)["mods"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    owner.assert_no_mods("/manifest.json").await;
     for path in [
         "/data/website.sqlite3",
         "/uploads/example.zip",
         "/secrets/origin.key",
     ] {
-        assert_eq!(owner.get(path).await.0, StatusCode::NOT_FOUND);
+        expect_http! { owner.get(path) => NOT_FOUND; }
     }
 }
 
 #[tokio::test]
 async fn closed_registration_blocks_new_accounts_and_preserves_existing_login() {
     let (_data, mut config, app) = setup();
-    let mut browser = Browser::new(app);
-    browser.register("existing").await;
+    let mut browser = Browser::account(&app, "existing").await;
     config.registration_open = false;
-    browser.app = router_with_releases(config.clone(), releases::ReleaseCache::offline()).unwrap();
+    browser.app = offline(&config);
     // Closing registration must not revoke current sessions.
-    assert_eq!(browser.get("/dashboard").await.0, StatusCode::OK);
-    assert_eq!(
-        browser.post("/account/logout", &[]).await.0,
-        StatusCode::SEE_OTHER
-    );
+    expect_http! {
+        browser.get("/dashboard") => OK;
+        browser.post("/account/logout", &[]) => SEE_OTHER;
+    }
     for path in ["/", "/account/login"] {
         let response = browser.get(path).await;
-        assert_eq!(response.0, StatusCode::OK);
-        assert!(!text(&response.2).contains("/account/register"));
+        response.expect(StatusCode::OK);
+        assert!(!response.text().contains("/account/register"));
     }
-    let response = browser.get("/account/register").await;
-    assert_eq!(response.0, StatusCode::FORBIDDEN);
-    assert!(text(&response.2).contains("Account creation is currently closed."));
-    // Send a valid form and CSRF token directly, without using a sign-up link.
-    let response = browser
-        .post(
-            "/account/register",
-            &[
-                ("username", "new-account"),
-                ("password", "correct horse battery staple"),
-            ],
-        )
-        .await;
-    assert_eq!(response.0, StatusCode::FORBIDDEN);
-    assert!(text(&response.2).contains("Account creation is currently closed."));
-    let conn = Connection::open(config.data.join("website.sqlite3")).unwrap();
+    // Send a valid form directly, even though no sign-up link is visible.
+    let closed = |response: Reply| {
+        response.expect(StatusCode::FORBIDDEN);
+        response.expect_text("Account creation is currently closed.");
+    };
+    closed(browser.get("/account/register").await);
+    closed(
+        browser
+            .credentials("/account/register", "new-account", PASSWORD)
+            .await,
+    );
+    let conn = database(&config);
     assert_eq!(
         conn.query_row("SELECT count(*) FROM users", [], |r| r.get::<_, i64>(0))
             .unwrap(),
         1
     );
-    assert_eq!(
-        browser
-            .post(
-                "/account/login",
-                &[
-                    ("username", "existing"),
-                    ("password", "correct horse battery staple")
-                ]
-            )
-            .await
-            .0,
-        StatusCode::SEE_OTHER
-    );
-    assert_eq!(browser.get("/dashboard").await.0, StatusCode::OK);
+    expect_http! {
+        browser.credentials("/account/login", "existing", PASSWORD) => SEE_OTHER;
+        browser.get("/dashboard") => OK;
+    }
     // The switch can be reopened later without removing the registration flow.
     config.registration_open = true;
-    browser.app = router_with_releases(config, releases::ReleaseCache::offline()).unwrap();
+    browser.app = offline(&config);
     browser.register("new-account").await;
 }
 
 fn approve_uploader(config: &Config, name: &str) {
-    let conn = Connection::open(config.data.join("website.sqlite3")).unwrap();
+    let conn = database(&config);
     conn.execute("INSERT OR REPLACE INTO author_policy (user_id,status) SELECT id,'approved' FROM users WHERE username=?1",[name]).unwrap();
 }
 fn approve_releases(config: &Config) {
-    Connection::open(config.data.join("website.sqlite3"))
-        .unwrap()
+    database(config)
         .execute("UPDATE release_reviews SET status='approved'", [])
         .unwrap();
 }
@@ -1710,7 +1287,7 @@ async fn set_access(
             ],
         )
         .await;
-    assert_eq!(response.0, StatusCode::SEE_OTHER, "{}", text(&response.2));
+    response.expect(StatusCode::SEE_OTHER);
 }
 async fn review_release(admin: &mut Browser, id: &str, decision: &str) {
     let response = admin
@@ -1719,43 +1296,32 @@ async fn review_release(admin: &mut Browser, id: &str, decision: &str) {
             &[("decision", decision), ("note", "Reviewed <details>")],
         )
         .await;
-    assert_eq!(response.0, StatusCode::SEE_OTHER, "{}", text(&response.2));
+    response.expect(StatusCode::SEE_OTHER);
 }
 #[tokio::test]
 async fn moderation_controls_accounts_reviews_downloads_suspension_and_deletion() {
     let (_data, config, app) = setup();
-    let mut admin = Browser::new(app.clone());
-    let mut author = Browser::new(app.clone());
-    let mut other = Browser::new(app.clone());
+    let mut admin = Browser::account(&app, "admin").await;
+    let mut author = Browser::account(&app, "author").await;
+    let mut other = Browser::account(&app, "other").await;
     let mut public = Browser::new(app);
-    admin.register("admin").await;
-    author.register("author").await;
-    other.register("other").await;
     set_admin(&config, "admin", true).unwrap();
     let zip = archive(&[("ui/layout.jsonc", br#"{"colour":"blue"}"#)]);
-    assert_eq!(
-        author.upload("", "1.0.0", &zip).await.0,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(author.get("/mods/new").await.0, StatusCode::FORBIDDEN);
-    assert_eq!(
-        author
-            .post(
-                "/account/upload-access",
-                &[("reason", "Original interface textures <script>")]
-            )
-            .await
-            .0,
-        StatusCode::SEE_OTHER
-    );
-    assert_eq!(
-        author
-            .post("/account/upload-access", &[("reason", "Another request")])
-            .await
-            .0,
-        StatusCode::CONFLICT
-    );
-    assert_eq!(author.get("/admin").await.0, StatusCode::FORBIDDEN);
+    expect_http! {
+        author.upload("", "1.0.0", &zip) => FORBIDDEN;
+        author.get("/mods/new") => FORBIDDEN;
+    }
+    author
+        .post(
+            "/account/upload-access",
+            &[("reason", "Original interface textures <script>")],
+        )
+        .await
+        .expect(StatusCode::SEE_OTHER);
+    expect_http! {
+        author.post("/account/upload-access", &[("reason", "Another request")]) => CONFLICT;
+        author.get("/admin") => FORBIDDEN;
+    }
     let author_path = format!("/admin/accounts/{}", account_id(&config, "author"));
     let fields = [
         ("status", "approved"),
@@ -1764,380 +1330,190 @@ async fn moderation_controls_accounts_reviews_downloads_suspension_and_deletion(
         ("zip_mib", "64"),
         ("expanded_mib", "256"),
     ];
-    assert_eq!(
-        author.post(&author_path, &fields).await.0,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        admin
-            .request(
-                "POST",
-                &author_path,
-                "application/x-www-form-urlencoded",
-                b"csrf=bad&status=approved&quota_mib=512&daily_mib=2048&zip_mib=64&expanded_mib=256".to_vec()
-            )
-            .await
-            .0,
-        StatusCode::FORBIDDEN
-    );
+    expect_http! { author.post(&author_path, &fields) => FORBIDDEN; }
+    admin
+        .request(
+            "POST",
+            &author_path,
+            FORM,
+            b"csrf=bad&status=approved&quota_mib=512&daily_mib=2048&zip_mib=64&expanded_mib=256"
+                .to_vec(),
+        )
+        .await
+        .expect(StatusCode::FORBIDDEN);
     set_access(&mut admin, &config, "author", "approved", "512", "2048").await;
-    let uploaded = author.upload("", "1.0.0", &zip).await;
-    assert_eq!(uploaded.0, StatusCode::OK, "{}", text(&uploaded.2));
-    let uploaded = json(&uploaded.2);
+    let uploaded = author.upload("", "1.0.0", &zip).await.ok_json();
     let id = uploaded["id"].as_str().unwrap();
     let mod_id = uploaded["mod_id"].as_str().unwrap();
     let download = format!("/api/v1/releases/{id}/download");
     let page = format!("/mods/{mod_id}");
     for browser in [&mut public, &mut author] {
-        assert_eq!(browser.get(&download).await.0, StatusCode::NOT_FOUND);
+        expect_http! { browser.get(&download) => NOT_FOUND; }
     }
-    assert_eq!(
-        public.request("HEAD", &download, "", vec![]).await.0,
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(public.get(&page).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(author.get(&page).await.0, StatusCode::OK);
-    assert!(
-        json(&public.get("/manifest.json").await.2)["mods"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(
-        author
-            .post(
-                &format!("/mods/{mod_id}/visibility"),
-                &[("published", "true")]
-            )
-            .await
-            .0,
-        StatusCode::SEE_OTHER
-    );
-    assert_eq!(public.get(&download).await.0, StatusCode::NOT_FOUND);
+    expect_http! {
+        public.request("HEAD", &download, "", vec![]) => NOT_FOUND;
+        public.get(&page) => NOT_FOUND;
+        author.get(&page) => OK;
+    }
+    public.assert_no_mods("/manifest.json").await;
+    expect_http! {
+        author.post(&format!("/mods/{mod_id}/visibility"), &[("published", "true")]) => SEE_OTHER;
+        public.get(&download) => NOT_FOUND;
+    }
     let private = format!("/admin/releases/{id}/download");
-    assert_eq!(other.get(&private).await.0, StatusCode::FORBIDDEN);
-    assert_eq!(admin.get(&private).await.2, zip);
+    expect_http! { other.get(&private) => FORBIDDEN; }
+    assert_eq!(admin.get(&private).await.body, zip);
     let review = format!("/admin/releases/{id}/review");
-    assert_eq!(
-        author
-            .post(&review, &[("decision", "approve"), ("note", "")])
-            .await
-            .0,
-        StatusCode::FORBIDDEN
-    );
+    expect_http! { author.post(&review, &[("decision", "approve"), ("note", "")]) => FORBIDDEN; }
     let admin_page = admin.get("/admin").await;
-    assert_eq!(admin_page.0, StatusCode::OK, "{}", text(&admin_page.2));
-    assert!(text(&admin_page.2).contains("&lt;script&gt;"));
+    admin_page.expect(StatusCode::OK);
+    admin_page.expect_text("&lt;script&gt;");
     review_release(&mut admin, id, "approve").await;
-    assert_eq!(public.get(&download).await.2, zip);
-    assert_eq!(
-        admin
-            .post(&review, &[("decision", "approve"), ("note", "")])
-            .await
-            .0,
-        StatusCode::CONFLICT
-    );
+    assert_eq!(public.get(&download).await.body, zip);
+    expect_http! { admin.post(&review, &[("decision", "approve"), ("note", "")]) => CONFLICT; }
     let update = release_archive(&package("moonlit-battle", "1.1.0", "0.4"), &[]);
-    let next = author.upload(mod_id, "1.1.0", &update).await;
-    assert_eq!(next.0, StatusCode::OK);
-    let next = json(&next.2);
-    let next_id = next["id"].as_str().unwrap();
-    assert_eq!(
-        json(&public.get("/manifest.json").await.2)["mods"][0]["releases"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(
-        public
-            .get(&format!("/api/v1/releases/{next_id}/download"))
-            .await
-            .0,
-        StatusCode::NOT_FOUND
-    );
+    let next_id = author.upload(mod_id, "1.1.0", &update).await.upload_id();
+    let pending = public.get("/manifest.json").await.ok_json();
+    assert_eq!(pending["mods"][0]["releases"].as_array().unwrap().len(), 1);
+    expect_http! { public.get(&format!("/api/v1/releases/{next_id}/download")) => NOT_FOUND; }
     // Suspending an author stops an in-flight upload and hides earlier approved releases.
-    let active = author
-        .start_upload(
-            mod_id,
-            "1.2.0",
-            zip.len() as u64,
-            format!("{}{}", hash(&zip), hash(&zip)),
-        )
-        .await;
-    assert_eq!(active.0, StatusCode::OK);
-    let active = json(&active.2);
-    let active_id = active["id"].as_str().unwrap();
+    let active_id = author.begin_small_upload(mod_id, "1.2.0", &zip).await;
     set_access(&mut admin, &config, "author", "suspended", "512", "2048").await;
-    assert_eq!(
-        author
-            .request(
-                "PUT",
-                &format!("/api/v1/uploads/{active_id}/parts/1"),
-                "",
-                zip.clone()
-            )
-            .await
-            .0,
-        StatusCode::FORBIDDEN
-    );
-    assert!(
-        !config
-            .data
-            .join("uploads")
-            .join(format!("{active_id}.zip"))
-            .exists()
-    );
-    assert_eq!(public.get(&download).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(public.get(&page).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(author.get("/dashboard").await.0, StatusCode::OK);
+    let active = format!("/api/v1/uploads/{active_id}");
+    expect_http! { author.part(&active, 1, zip.clone()) => FORBIDDEN; }
+    assert!(!config.upload_path(&active_id).exists());
+    expect_http! {
+        public.get(&download) => NOT_FOUND;
+        public.get(&page) => NOT_FOUND;
+        author.get("/dashboard") => OK;
+    }
     set_access(&mut admin, &config, "author", "approved", "512", "2048").await;
-    assert_eq!(public.get(&download).await.0, StatusCode::OK);
-    review_release(&mut admin, next_id, "reject").await;
-    assert!(
-        !config
-            .data
-            .join("uploads")
-            .join(format!("{next_id}.zip"))
-            .exists()
-    );
-    assert_eq!(
-        admin
-            .get(&format!("/admin/releases/{next_id}/download"))
-            .await
-            .0,
-        StatusCode::NOT_FOUND
-    );
-    assert!(text(&author.get(&page).await.2).contains("Reviewed &lt;details&gt;"));
+    expect_http! { public.get(&download) => OK; }
+    review_release(&mut admin, &next_id, "reject").await;
+    assert!(!config.upload_path(&next_id).exists());
+    expect_http! { admin.get(&format!("/admin/releases/{next_id}/download")) => NOT_FOUND; }
+    author
+        .get(&page)
+        .await
+        .expect_text("Reviewed &lt;details&gt;");
     let deletion = format!("/admin/mods/{mod_id}/delete");
-    assert_eq!(
-        author.post(&deletion, &[("confirm", "delete")]).await.0,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        admin.post(&deletion, &[("confirm", "wrong")]).await.0,
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        admin.post(&deletion, &[("confirm", "delete")]).await.0,
-        StatusCode::SEE_OTHER
-    );
-    assert_eq!(public.get(&download).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(author.get(&page).await.0, StatusCode::NOT_FOUND);
-    let conn = Connection::open(config.data.join("website.sqlite3")).unwrap();
+    expect_http! {
+        author.post(&deletion, &[("confirm", "delete")]) => FORBIDDEN;
+        admin.post(&deletion, &[("confirm", "wrong")]) => BAD_REQUEST;
+        admin.post(&deletion, &[("confirm", "delete")]) => SEE_OTHER;
+        public.get(&download) => NOT_FOUND;
+        author.get(&page) => NOT_FOUND;
+    }
+    let conn = database(&config);
     assert_eq!(
         moderation::policy(&conn, account_id(&config, "author"))
             .unwrap()
             .used,
         0
     );
-    assert_eq!(
-        std::fs::read_dir(config.data.join("uploads"))
-            .unwrap()
-            .count(),
-        0
-    );
+    config.assert_no_uploads();
     // Roles take effect for existing sessions; the final admin cannot be removed.
     let self_role = format!("/admin/accounts/{}/role", account_id(&config, "admin"));
-    assert_eq!(
-        admin.post(&self_role, &[("admin", "false")]).await.0,
-        StatusCode::BAD_REQUEST
-    );
+    expect_http! { admin.post(&self_role, &[("admin", "false")]) => BAD_REQUEST; }
     let other_role = format!("/admin/accounts/{}/role", account_id(&config, "other"));
-    assert_eq!(
-        author.post(&other_role, &[("admin", "true")]).await.0,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        admin.post(&other_role, &[("admin", "true")]).await.0,
-        StatusCode::SEE_OTHER
-    );
-    assert_eq!(other.get("/admin").await.0, StatusCode::OK);
-    assert_eq!(
-        other.post(&self_role, &[("admin", "false")]).await.0,
-        StatusCode::SEE_OTHER
-    );
-    assert_eq!(admin.get("/admin").await.0, StatusCode::FORBIDDEN);
-    assert_eq!(
-        other.post(&other_role, &[("admin", "false")]).await.0,
-        StatusCode::BAD_REQUEST
-    );
+    expect_http! {
+        author.post(&other_role, &[("admin", "true")]) => FORBIDDEN;
+        admin.post(&other_role, &[("admin", "true")]) => SEE_OTHER;
+        other.get("/admin") => OK;
+        other.post(&self_role, &[("admin", "false")]) => SEE_OTHER;
+        admin.get("/admin") => FORBIDDEN;
+        other.post(&other_role, &[("admin", "false")]) => BAD_REQUEST;
+    }
     assert!(set_admin(&config, "other", false).is_err());
 }
 
 #[tokio::test]
 async fn release_approval_allows_reduced_quota_but_requires_upload_access() {
     let (_data, config, app) = setup();
-    let mut owner = Browser::new(app.clone());
-    let mut admin = Browser::new(app.clone());
+    let mut owner = Browser::account(&app, "owner").await;
+    let mut admin = Browser::admin(&app, &config, "admin").await;
     let mut public = Browser::new(app);
-    owner.register("owner").await;
-    admin.register("admin").await;
-    set_admin(&config, "admin", true).unwrap();
     set_access(&mut admin, &config, "owner", "approved", "3", "2048").await;
     let zip = archive(&[("ui/texture.ktx2", &vec![0; 2 * MIB as usize])]);
-    let response = owner.upload("", "1.0.0", &zip).await;
-    assert_eq!(response.0, StatusCode::OK);
-    let upload = json(&response.2);
-    let id = upload["id"].as_str().unwrap();
+    let id = owner.upload("", "1.0.0", &zip).await.upload_id();
     let review_url = format!("/admin/releases/{id}/review");
     let download_url = format!("/api/v1/releases/{id}/download");
 
     set_access(&mut admin, &config, "owner", "suspended", "1", "2048").await;
-    assert_eq!(
-        admin
-            .post(&review_url, &[("decision", "approve"), ("note", "")])
-            .await
-            .0,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(public.get(&download_url).await.0, StatusCode::NOT_FOUND);
+    expect_http! {
+        admin.post(&review_url, &[("decision", "approve"), ("note", "")]) => FORBIDDEN;
+        public.get(&download_url) => NOT_FOUND;
+    }
     set_access(&mut admin, &config, "owner", "approved", "1", "2048").await;
-    review_release(&mut admin, id, "approve").await;
-    assert_eq!(public.get(&download_url).await.2, zip);
-    assert_eq!(
-        owner.upload("", "1.0.0", &zip).await.0,
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
+    review_release(&mut admin, &id, "approve").await;
+    assert_eq!(public.get(&download_url).await.body, zip);
+    expect_http! { owner.upload("", "1.0.0", &zip) => PAYLOAD_TOO_LARGE; }
 }
 
 #[tokio::test]
 async fn quotas_disk_reservations_rates_and_cleanup_bound_storage() {
     let (_data, mut config, app) = setup();
-    let mut owner = Browser::new(app.clone());
-    let mut admin = Browser::new(app);
-    owner.register("owner").await;
-    admin.register("admin").await;
-    set_admin(&config, "admin", true).unwrap();
+    let mut owner = Browser::account(&app, "owner").await;
+    let mut admin = Browser::admin(&app, &config, "admin").await;
     set_access(&mut admin, &config, "owner", "approved", "3", "16").await;
-    let reserved = owner
+    let reserved_id = owner
         .start_upload("", "1.0.0", 2 * MIB, "a".repeat(128))
-        .await;
-    assert_eq!(reserved.0, StatusCode::OK);
-    let reserved = json(&reserved.2);
-    let reserved_id = reserved["id"].as_str().unwrap();
+        .await
+        .upload_id();
     set_access(&mut admin, &config, "owner", "approved", "1", "16").await;
     let page = owner.get("/mods/new").await;
-    assert_eq!(page.0, StatusCode::OK);
-    assert!(text(&page.2).contains("cancel an unfinished upload"));
-    assert_eq!(
-        owner
-            .post(&format!("/api/v1/uploads/{reserved_id}/complete"), &[])
-            .await
-            .0,
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
-    assert_eq!(
-        owner
-            .post(&format!("/api/v1/uploads/{reserved_id}/abort"), &[])
-            .await
-            .0,
-        StatusCode::OK
-    );
+    page.expect(StatusCode::OK);
+    page.expect_text("cancel an unfinished upload");
+    expect_http! {
+        owner.post(&format!("/api/v1/uploads/{reserved_id}/complete"), &[]) => PAYLOAD_TOO_LARGE;
+        owner.post(&format!("/api/v1/uploads/{reserved_id}/abort"), &[]) => OK;
+    }
     let id = account_id(&config, "owner");
-    let conn = Connection::open(config.data.join("website.sqlite3")).unwrap();
+    let conn = database(&config);
     assert_eq!(moderation::policy(&conn, id).unwrap().used, 0);
     let fingerprint = "a".repeat(128);
-    assert_eq!(
-        owner
-            .start_upload("", "1.0.0", MIB + 1, fingerprint.clone())
-            .await
-            .0,
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
-    let started = owner
+    expect_http! {
+        owner.start_upload("", "1.0.0", MIB + 1, fingerprint.clone()) => PAYLOAD_TOO_LARGE;
+    }
+    let upload = owner
         .start_upload("", "1.0.0", MIB, fingerprint.clone())
-        .await;
-    assert_eq!(started.0, StatusCode::OK);
-    let started = json(&started.2);
-    let upload = started["id"].as_str().unwrap();
+        .await
+        .upload_id();
+    let path = format!("/api/v1/uploads/{upload}");
     assert_eq!(moderation::policy(&conn, id).unwrap().used, MIB);
     // Invalid bodies still consume bandwidth allowance, and restart does not reset it.
     for _ in 0..2 {
-        assert_eq!(
-            owner
-                .request(
-                    "PUT",
-                    &format!("/api/v1/uploads/{upload}/parts/1"),
-                    "",
-                    vec![0]
-                )
-                .await
-                .0,
-            StatusCode::BAD_REQUEST
-        );
+        expect_http! { owner.part(&path, 1, vec![0]) => BAD_REQUEST; }
     }
-    owner.app = router_with_releases(config.clone(), releases::ReleaseCache::offline()).unwrap();
-    assert_eq!(
-        owner
-            .request(
-                "PUT",
-                &format!("/api/v1/uploads/{upload}/parts/1"),
-                "",
-                vec![0]
-            )
-            .await
-            .0,
-        StatusCode::TOO_MANY_REQUESTS
-    );
+    owner.app = offline(&config);
+    expect_http! { owner.part(&path, 1, vec![0]) => TOO_MANY_REQUESTS; }
     conn.execute("UPDATE uploads SET expires_at=0", []).unwrap();
     uploads::cleanup(&config, &conn).unwrap();
     assert_eq!(moderation::policy(&conn, id).unwrap().used, 0);
-    assert_eq!(
-        std::fs::read_dir(config.data.join("uploads"))
-            .unwrap()
-            .count(),
-        0
-    );
+    config.assert_no_uploads();
     config.disk_reserve_bytes = u64::MAX;
-    owner.app = router_with_releases(config.clone(), releases::ReleaseCache::offline()).unwrap();
-    assert_eq!(
-        owner
-            .start_upload("", "1.0.0", 1, fingerprint.clone())
-            .await
-            .0,
-        StatusCode::INSUFFICIENT_STORAGE
-    );
-    assert_eq!(
-        std::fs::read_dir(config.data.join("uploads"))
-            .unwrap()
-            .count(),
-        0
-    );
+    owner.app = offline(&config);
+    expect_http! { owner.start_upload("", "1.0.0", 1, fingerprint.clone()) => INSUFFICIENT_STORAGE; }
+    config.assert_no_uploads();
     config.disk_reserve_bytes = 0;
-    owner.app = router_with_releases(config.clone(), releases::ReleaseCache::offline()).unwrap();
+    owner.app = offline(&config);
     conn.execute("DELETE FROM upload_rates", []).unwrap();
     for _ in 0..20 {
-        assert_eq!(
-            owner
-                .start_upload("", "1.0.0", MIB + 1, fingerprint.clone())
-                .await
-                .0,
-            StatusCode::PAYLOAD_TOO_LARGE
-        );
+        expect_http! {
+            owner.start_upload("", "1.0.0", MIB + 1, fingerprint.clone()) => PAYLOAD_TOO_LARGE;
+        }
     }
-    assert_eq!(
-        owner
-            .start_upload("", "1.0.0", 1, fingerprint.clone())
-            .await
-            .0,
-        StatusCode::TOO_MANY_REQUESTS
-    );
+    expect_http! { owner.start_upload("", "1.0.0", 1, fingerprint.clone()) => TOO_MANY_REQUESTS; }
     conn.execute("DELETE FROM upload_rates", []).unwrap();
     // Pending, hidden, approved and older versions all consume the same quota.
     let zip = archive(&[("scripts/large.sym", &vec![b' '; 700_000])]);
-    let response = owner.upload("", "1.0.0", &zip).await;
-    assert_eq!(response.0, StatusCode::OK, "{}", text(&response.2));
-    let release = json(&response.2);
+    let release = owner.upload("", "1.0.0", &zip).await.ok_json();
     let mod_id = release["mod_id"].as_str().unwrap();
     assert_eq!(
         moderation::policy(&conn, id).unwrap().used,
         zip.len() as u64
     );
-    assert_eq!(
-        owner.upload(mod_id, "1.1.0", &zip).await.0,
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
+    expect_http! { owner.upload(mod_id, "1.1.0", &zip) => PAYLOAD_TOO_LARGE; }
     review_release(&mut admin, release["id"].as_str().unwrap(), "approve").await;
     owner
         .post(
@@ -2145,10 +1521,7 @@ async fn quotas_disk_reservations_rates_and_cleanup_bound_storage() {
             &[("published", "false")],
         )
         .await;
-    assert_eq!(
-        owner.upload(mod_id, "1.1.0", &zip).await.0,
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
+    expect_http! { owner.upload(mod_id, "1.1.0", &zip) => PAYLOAD_TOO_LARGE; }
     review_release(&mut admin, release["id"].as_str().unwrap(), "reject").await;
     assert_eq!(moderation::policy(&conn, id).unwrap().used, 0);
 }
@@ -2159,7 +1532,7 @@ async fn upload_start_expires_only_author_files_after_access_and_rate_checks() {
     let mut owner = Browser::new(app);
     owner.register("owner").await;
     let owner_id = account_id(&config, "owner");
-    let conn = Connection::open(config.data.join("website.sqlite3")).unwrap();
+    let conn = database(&config);
     conn.execute(
         "INSERT INTO users (username,password_hash) VALUES ('other','unused')",
         [],
@@ -2189,13 +1562,7 @@ async fn upload_start_expires_only_author_files_after_access_and_rate_checks() {
         .unwrap();
     let expired = config.data.join("uploads/expired-owner.zip");
 
-    assert_eq!(
-        owner
-            .start_upload("", "1.0.0", MIB, "a".repeat(128))
-            .await
-            .0,
-        StatusCode::FORBIDDEN
-    );
+    expect_http! { owner.start_upload("", "1.0.0", MIB, "a".repeat(128)) => FORBIDDEN; }
     assert!(expired.exists());
     approve_uploader(&config, "owner");
     conn.execute(
@@ -2208,25 +1575,13 @@ async fn upload_start_expires_only_author_files_after_access_and_rate_checks() {
         params![owner_id, now() + 3600],
     )
     .unwrap();
-    assert_eq!(
-        owner
-            .start_upload("", "1.0.0", MIB, "a".repeat(128))
-            .await
-            .0,
-        StatusCode::TOO_MANY_REQUESTS
-    );
+    expect_http! { owner.start_upload("", "1.0.0", MIB, "a".repeat(128)) => TOO_MANY_REQUESTS; }
     assert!(expired.exists());
     conn.execute("DELETE FROM upload_rates WHERE user_id=?1", [owner_id])
         .unwrap();
 
     // Expiration frees the author's reservation even after their quota was lowered.
-    assert_eq!(
-        owner
-            .start_upload("", "1.0.0", MIB, "a".repeat(128))
-            .await
-            .0,
-        StatusCode::OK
-    );
+    expect_http! { owner.start_upload("", "1.0.0", MIB, "a".repeat(128)) => OK; }
     assert!(!expired.exists());
     assert_eq!(moderation::policy(&conn, owner_id).unwrap().used, MIB);
     for file in ["expired-other.zip", "queued-other.zip", "orphan.zip"] {
@@ -2244,39 +1599,26 @@ async fn upload_start_expires_only_author_files_after_access_and_rate_checks() {
 #[tokio::test]
 async fn pending_metadata_and_concurrent_uploads_cannot_bypass_review_or_quota() {
     let (_data, config, app) = setup();
-    let mut owner = Browser::new(app.clone());
-    let mut admin = Browser::new(app.clone());
+    let mut owner = Browser::account(&app, "owner").await;
+    let mut admin = Browser::admin(&app, &config, "admin").await;
     let mut public = Browser::new(app);
-    owner.register("owner").await;
-    admin.register("admin").await;
-    set_admin(&config, "admin", true).unwrap();
     set_access(&mut admin, &config, "owner", "approved", "1", "2048").await;
-    let mut second = Browser {
-        app: owner.app.clone(),
-        cookies: owner.cookies.clone(),
-        peer: owner.peer,
-        client_ip: owner.client_ip.clone(),
-    };
+    let mut second = owner.clone();
     let fp = "a".repeat(128);
     let (a, b) = tokio::join!(
         owner.start_upload("", "1.0.0", 700_000, fp.clone()),
         second.start_upload("", "1.0.0", 700_000, fp)
     );
-    assert!(
-        (a.0 == StatusCode::OK && b.0 == StatusCode::PAYLOAD_TOO_LARGE)
-            || (b.0 == StatusCode::OK && a.0 == StatusCode::PAYLOAD_TOO_LARGE)
-    );
-    let active = json(if a.0 == StatusCode::OK { &a.2 } else { &b.2 });
-    owner
-        .post(
-            &format!("/api/v1/uploads/{}/abort", active["id"].as_str().unwrap()),
-            &[],
-        )
-        .await;
+    let (active, denied) = if a.status == StatusCode::OK {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    denied.expect(StatusCode::PAYLOAD_TOO_LARGE);
+    let active = active.upload_id();
+    expect_http! { owner.post(&format!("/api/v1/uploads/{active}/abort"), &[]) => OK; }
     let zip = archive(&[("game/settings.jsonc", b"{}")]);
-    let first = owner.upload("", "1.0.0", &zip).await;
-    assert_eq!(first.0, StatusCode::OK);
-    let first = json(&first.2);
+    let first = owner.upload("", "1.0.0", &zip).await.ok_json();
     let id = first["id"].as_str().unwrap();
     let mod_id = first["mod_id"].as_str().unwrap();
     review_release(&mut admin, id, "approve").await;
@@ -2284,68 +1626,50 @@ async fn pending_metadata_and_concurrent_uploads_cannot_bypass_review_or_quota()
     let conn = open_db(&config).unwrap();
     conn.execute_batch("DROP TABLE release_requirements; DROP TABLE mod_names;")
         .unwrap();
-    owner.app = router_with_releases(config.clone(), releases::ReleaseCache::offline()).unwrap();
+    owner.app = offline(&config);
     let mut metadata = first["metadata"].clone();
     metadata["mod_id"] = json!(mod_id);
     metadata["title"] = json!("Unreviewed replacement");
     metadata["version"] = json!("1.1.0");
     let zip = release_archive(&package("moonlit-battle", "1.1.0", "0.4"), &[]);
-    let next=owner.request("POST","/api/v1/uploads","application/json",serde_json::to_vec(&json!({"metadata":metadata,"size":zip.len(),"fingerprint":format!("{}{}",hash(&zip),hash(&zip))})).unwrap()).await;
-    assert_eq!(next.0, StatusCode::OK);
-    let next = json(&next.2);
-    let next_id = next["id"].as_str().unwrap();
-    assert_eq!(
-        owner
-            .request(
-                "PUT",
-                &format!("/api/v1/uploads/{next_id}/parts/1"),
-                "",
-                zip
-            )
-            .await
-            .0,
-        StatusCode::OK
-    );
-    assert_eq!(owner.finish(next_id).await.0, StatusCode::OK);
-    let before = json(&public.get("/manifest.json").await.2);
+    let next_id = owner
+        .post_metadata(metadata, zip.len() as u64, hash(&zip).repeat(2))
+        .await
+        .upload_id();
+    expect_http! {
+        owner.request("PUT", &format!("/api/v1/uploads/{next_id}/parts/1"), "", zip) => OK;
+        owner.finish(&next_id) => OK;
+    }
+    let before = public.get("/manifest.json").await.json();
     assert_eq!(before["mods"][0]["title"], "Moonlit battle");
     assert!(before["mods"][0]["name"].is_null());
     assert_eq!(before["mods"][0]["releases"][0]["version"], "1.0.0");
     assert!(before["mods"][0]["releases"][0]["resonance"].is_null());
     assert_eq!(before["mods"][0]["releases"][0]["review_note"], "");
-    assert!(text(&public.get("/mods?q=moonlit-battle").await.2).contains("No mods found"));
-    review_release(&mut admin, next_id, "approve").await;
-    let approved = json(&public.get("/manifest.json").await.2);
+    public
+        .get("/mods?q=moonlit-battle")
+        .await
+        .expect_text("No mods found");
+    review_release(&mut admin, &next_id, "approve").await;
+    let approved = public.get("/manifest.json").await.json();
     assert_eq!(approved["mods"][0]["title"], "Unreviewed replacement");
     assert_eq!(approved["mods"][0]["name"], "moonlit-battle");
-    review_release(&mut admin, next_id, "reject").await;
-    let rejected = json(&public.get("/manifest.json").await.2);
+    review_release(&mut admin, &next_id, "reject").await;
+    let rejected = public.get("/manifest.json").await.json();
     assert_eq!(rejected["mods"][0]["title"], "Moonlit battle");
     assert!(rejected["mods"][0]["name"].is_null());
     // A missing review models a database created before moderation existed.
     conn.execute("DELETE FROM release_reviews WHERE release_id=?1", [id])
         .unwrap();
-    owner.app = router_with_releases(config.clone(), releases::ReleaseCache::offline()).unwrap();
-    assert_eq!(
-        owner
-            .get(&format!("/api/v1/releases/{id}/download"))
-            .await
-            .0,
-        StatusCode::NOT_FOUND
-    );
-    assert!(
-        config
-            .data
-            .join("uploads")
-            .join(format!("{id}.zip"))
-            .exists()
-    );
+    owner.app = offline(&config);
+    expect_http! { owner.get(&format!("/api/v1/releases/{id}/download")) => NOT_FOUND; }
+    assert!(config.upload_path(id).exists());
 }
 
 #[test]
 fn cleanup_recovers_orphans_and_retries_failed_file_deletions() {
     let (_data, config, _app) = setup();
-    let conn = Connection::open(config.data.join("website.sqlite3")).unwrap();
+    let conn = database(&config);
     conn.execute(
         "INSERT INTO users (username,password_hash) VALUES ('owner','unused')",
         [],
@@ -2361,7 +1685,7 @@ fn cleanup_recovers_orphans_and_retries_failed_file_deletions() {
     )
     .unwrap();
     // Expiry queues the failure without preventing startup or later cleanups.
-    let _app = router_with_releases(config.clone(), releases::ReleaseCache::offline()).unwrap();
+    let _app = offline(&config);
     uploads::cleanup(&config, &conn).unwrap();
     assert_eq!(
         conn.query_row("SELECT COUNT(*) FROM uploads WHERE id='stuck'", [], |r| r
@@ -2399,7 +1723,7 @@ async fn admin_bootstrap_works_with_registration_closed_without_overwriting_acco
     let (_data, mut config, _app) = setup();
     config.registration_open = false;
     assert!(create_admin(&config, "owner", "short").is_err());
-    assert!(create_admin(&config, "bad/name", "correct horse battery staple").is_err());
+    assert!(create_admin(&config, "bad/name", PASSWORD).is_err());
     // The CLI and server count UTF-8 bytes, so a valid password can have fewer
     // than ten characters. The rendered login form must accept it too.
     let password = "é".repeat(5);
@@ -2409,9 +1733,9 @@ async fn admin_bootstrap_works_with_registration_closed_without_overwriting_acco
         list_accounts(&config).unwrap(),
         vec![("owner".into(), true)]
     );
-    let app = router_with_releases(config, releases::ReleaseCache::offline()).unwrap();
+    let app = offline(&config);
     let mut owner = Browser::new(app);
-    let login = text(&owner.get("/account/login").await.2);
+    let login = owner.get("/account/login").await.text();
     let password_input = login
         .split('<')
         .find(|tag| tag.starts_with("input type=\"password\""))
@@ -2420,19 +1744,9 @@ async fn admin_bootstrap_works_with_registration_closed_without_overwriting_acco
         .next()
         .unwrap();
     assert!(!password_input.contains("minlength="));
-    assert_eq!(
-        owner
-            .post(
-                "/account/login",
-                &[("username", "owner"), ("password", &password)]
-            )
-            .await
-            .0,
-        StatusCode::SEE_OTHER
-    );
-    assert_eq!(owner.get("/admin").await.0, StatusCode::OK);
-    assert_eq!(
-        owner.get("/account/register").await.0,
-        StatusCode::FORBIDDEN
-    );
+    expect_http! {
+        owner.credentials("/account/login", "owner", &password) => SEE_OTHER;
+        owner.get("/admin") => OK;
+        owner.get("/account/register") => FORBIDDEN;
+    }
 }

@@ -1,12 +1,11 @@
 //! Party melee techniques with resolved gameplay timelines.
+use crate::battle_action::Command as Op;
+use crate::prelude::*;
 use crate::{
-    battle_action::{ActionHit, ActionPose},
+    battle_action::{ActionHit, ActionPose, AttackOrigin},
     battle_normal::Event,
     battle_voice::Sound,
 };
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 /// A pose waits for the full duration of every earlier blend.
 pub fn pose_tick(at: u16, holds: &[(u16, u8)]) -> Result<u16> {
@@ -71,11 +70,11 @@ pub fn elapse_events<S, V>(
             Event::Projectile { .. } | Event::EmitProjectile { .. } => {
                 gameplay_tick(*at, preceding_contacts, holds)?
             }
-            Event::Forward(_) | Event::Vertical(_) | Event::Gravity(_) if *at == 0 => {
+            Event::Command(Op::Move { .. } | Op::Gravity(_)) if *at == 0 => {
                 holds.first().map_or(0, |(_, blend)| u16::from(*blend))
             }
             Event::Pose(_) => pose_tick(*at, holds)?,
-            Event::AnimationRate(_) => animation_rate_tick(*at, holds)?,
+            Event::Command(Op::AnimationRate(_)) => animation_rate_tick(*at, holds)?,
             _ if *at == 0 => 0,
             _ => gameplay_tick(*at, 0, holds)?,
         };
@@ -83,135 +82,178 @@ pub fn elapse_events<S, V>(
     Ok(())
 }
 
-#[derive(
-    Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema, symphonia_script::TryMap,
-)]
+#[symphonia_script::asset(sparse, symphonia_script::TryMap)]
 #[serde(
     bound(deserialize = "E: Deserialize<'de>, V: Deserialize<'de>"),
     deny_unknown_fields
 )]
 pub struct Attack<E = Event, V = Sound> {
+    #[required]
     pub duration: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_at: Option<u16>,
     /// The extra time before a less experienced user can chain the attack.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_delay: Option<ChainDelay>,
     /// Skip the automatic ribbon on contact when the track owns its trails.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub manual_trails: bool,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub rearm_on_blend: bool,
+    #[required]
     pub recovery: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effect: Option<u16>,
-    /// Resolve startup and melee contact effects from the selected stored skill.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
-    pub skill_effects: bool,
+    #[serde(flatten)]
+    pub callbacks: Callbacks,
     /// Explicit callback choreography shares the attack's source clock.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presentation: Option<Vec<(u16, Presentation)>>,
+    #[required]
     pub events: Vec<(u16, E)>,
-    #[asset_schema(as = "BTreeMap<u8, crate::battle_action::ActionHit>")]
-    #[serde(
-        default,
-        skip_serializing_if = "BTreeMap::is_empty",
-        deserialize_with = "read_slots"
-    )]
-    pub callback_hits: BTreeMap<u8, crate::battle_action::ActionHit>,
-    /// Elapsed releases of projectiles constructed by the action callback.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub launches: Vec<Launch>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shots: Option<Shots>,
+    pub shots: Vec<Salvo>,
+    pub hammer: Option<Hammer>,
     /// Only unconverted source clocks count blend holds against gameplay.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub blend_timing: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pose_sequence: Vec<PoseStep>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     /// This pose waits for the floor at the end of the track. Gravity changes live in events.
     pub finish_pose: Option<ActionPose>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub landing: Option<Landing>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lucky_alternate: Option<LuckyAlternate>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hammer: Option<Hammer>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steal: Option<Steal<E, V>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+}
+
+/// Party and enemy actions share the same contact and seal handlers.
+#[symphonia_script::asset(sparse, Default)]
+pub struct Callbacks {
+    pub effect: Option<u16>,
+    /// Resolve startup and melee contact effects from the selected stored skill.
+    pub skill_effects: bool,
+    pub landing: Option<Landing>,
     pub shockwaves: Vec<Shockwave>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contact_burst: Option<ContactBurst>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seal: Option<Seal>,
 }
 
+impl Callbacks {
+    /// A secondary contact can supply its own feedback and reaction.
+    pub fn hit_rules(&self) -> impl Iterator<Item = &ActionHit> {
+        let landing = match self.landing.as_ref().map(|row| &row.kind) {
+            Some(LandingKind::Chain { projectile, .. }) => projectile.as_ref(),
+            _ => None,
+        };
+        let shots = match &self.seal {
+            Some(Seal::Stat { pinion, .. }) => pinion.as_slice(),
+            Some(Seal::Cyclone { projectiles, .. }) => projectiles,
+            _ => &[],
+        };
+        landing
+            .into_iter()
+            .chain(shots.iter().map(|(_, shot)| shot))
+            .map(|shot| &shot.hit)
+            .chain(self.shockwaves.iter().map(|pulse| &pulse.hit))
+            .chain(self.contact_burst.iter().map(|burst| &burst.hit))
+    }
+
+    pub(crate) fn sounds(&self) -> impl Iterator<Item = Sound> {
+        self.hit_rules().filter_map(|hit| hit.sound.map(Sound::Cue))
+    }
+
+    /// A seal or burst is timed by its own callback. Shockwaves use the actor's clock.
+    pub fn releases_mut(&mut self) -> impl Iterator<Item = &mut u16> {
+        let bursts = self.contact_burst.iter_mut().map(|burst| &mut burst.at);
+        bursts.chain(self.seal.iter_mut().flat_map(Seal::times_mut))
+    }
+
+    pub fn validate_duration(&self, end: u16) -> Result<()> {
+        let check = |field, i, at| {
+            (at <= end)
+                .require_with(|| format!("{field}[{i}] at tick {at} exceeds final tick {end}"))
+        };
+        if let Some(burst) = &self.contact_burst {
+            check("contact_burst", 0, burst.at)?;
+        }
+        if let Some(mut seal) = self.seal {
+            for (i, &mut at) in seal.times_mut().enumerate() {
+                check("seal", i, at)?;
+            }
+        }
+        for (i, wave) in self.shockwaves.iter().enumerate() {
+            check("shockwaves", i, wave.at)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate(&self, path: &str) -> Result<()> {
+        self.seal
+            .is_none_or(|mut seal| seal.times_mut().is_sorted())
+            .require_with(|| format!("{path}.seal follow-up precedes the first release"))
+    }
+}
+
 /// Follow-ups on the same action clock as the martial attack's launches.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[symphonia_script::asset(kind, strict, omit_none, Copy)]
 pub enum Seal {
     Stat {
+        at: u16,
         condition: crate::battle_conditions::Condition,
         percent: i16,
         duration: crate::battle_conditions::Duration,
         effect: u16,
         /// Absolute seals skip the luck comparison.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         chance: Option<SealChance>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pinion: Option<CallbackProjectile>,
+        pinion: Option<(u16, CallbackProjectile)>,
     },
     Drain {
+        at: u16,
         vital: crate::battle_conditions::RecoveryKind,
         percent: u8,
         ex_bonus: u16,
     },
     RecoveryDown {
+        at: u16,
         effects: [u16; 2],
         duration: crate::battle_conditions::Duration,
     },
     Cyclone {
         marker: u16,
         capture: CycloneCapture,
-        projectiles: [CallbackProjectile; 2],
+        projectiles: [(u16, CallbackProjectile); 2],
         effects: [u16; 2],
     },
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy)]
 pub struct SealChance {
     pub base_percent: u16,
     pub luck_divisor: u16,
 }
 
-/// A resident projectile and its hit slot in the track's `callback_hits`.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-pub struct CallbackProjectile {
-    pub member: u16,
-    pub hit: u8,
-}
-
-impl CallbackProjectile {
-    pub fn hit_rule(self, hits: &BTreeMap<u8, ActionHit>) -> Result<&ActionHit> {
-        hits.get(&self.hit).with_context(|| {
-            format!(
-                "missing callback hit {} for projectile {}",
-                self.hit, self.member
-            )
-        })
+impl Seal {
+    fn times_mut(&mut self) -> impl Iterator<Item = &mut u16> {
+        let (at, next) = match self {
+            Self::Stat { at, pinion, .. } => (at, pinion.as_mut().map(|(next, _)| next)),
+            Self::Cyclone {
+                projectiles: [(at, _), (next, _)],
+                ..
+            } => (at, Some(next)),
+            Self::RecoveryDown { at, .. } | Self::Drain { at, .. } => (at, None),
+        };
+        std::iter::once(at).chain(next)
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+/// A resident projectile with the hit selected by its release.
+#[symphonia_script::asset(strict, Copy)]
+pub struct CallbackProjectile {
+    pub member: u16,
+    pub hit: ActionHit,
+}
+
+#[symphonia_script::asset(Copy)]
 pub struct CycloneCapture {
     pub radius: f32,
     pub resisted_from: crate::battle_profile::Size,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(
+    sparse(image, costume_images, hold_ticks),
+    snake_case,
+    strict,
+    PartialEq
+)]
 pub enum Presentation {
     /// A localized callback caption replaces the usual opening arte notice.
     Notice {
@@ -232,12 +274,9 @@ pub enum Presentation {
         duration: u16,
     },
     Cutin {
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         image: u8,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         costume_images: BTreeMap<crate::costumes::Key, u8>,
         duration: u16,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         hold_ticks: u16,
     },
     EquipSkillWeapon,
@@ -249,26 +288,30 @@ pub enum Presentation {
 }
 
 impl crate::action::TechniqueTrack {
-    pub(crate) fn all_events(&self) -> impl Iterator<Item = &crate::action::TechniqueEvent> {
+    /// Include the success branch even when the current actor never takes it.
+    pub fn all_events(&self) -> impl Iterator<Item = &crate::action::TechniqueEvent> {
         self.events
             .iter()
-            .chain(self.steal.iter().flat_map(|steal| &steal.success_events))
+            .chain(self.steal.iter().flat_map(|branch| &branch.success_events))
             .map(|(_, event)| event)
     }
 
     /// Named timeline cues and voices are already indexed by the resource graph.
     pub fn sounds(&self) -> impl Iterator<Item = Sound> + '_ {
-        let hits = self
-            .callback_hits
-            .values()
-            .chain(self.shockwaves.iter().map(|pulse| &pulse.hit))
-            .chain(self.contact_burst.iter().map(|burst| &burst.hit));
-        let mut cues: Vec<_> = hits.filter_map(|hit| hit.sound).collect();
+        let mut cues = Vec::new();
         if let Some(bonus) = self.steal.as_ref().and_then(|steal| steal.bonus.as_ref()) {
             cues.extend(bonus.hit.sound);
         }
-        if let Some(LandingKind::Dive { sound, .. }) = self.landing.map(|landing| landing.kind) {
+        if let Some(LandingKind::Dive { sound, .. }) =
+            self.callbacks.landing.map(|landing| landing.kind)
+        {
             cues.push(sound);
+        }
+        for salvo in &self.shots {
+            cues.extend(salvo.projectile.hit.sound);
+            if let Fire::Rebound(burst) = salvo.fire {
+                cues.extend(burst.projectile.hit.sound);
+            }
         }
         if let Some(hammer) = &self.hammer {
             cues.push(hammer.impact_sound);
@@ -285,6 +328,7 @@ impl crate::action::TechniqueTrack {
         }
         self.all_events()
             .flat_map(|event| event.feedback_sounds())
+            .chain(self.callbacks.sounds())
             .chain(cues.into_iter().map(Sound::Cue))
     }
 }
@@ -306,23 +350,20 @@ where
         .collect()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(symphonia_script::TryMap)]
 #[serde(bound = "M: crate::battle_motion::Label")]
 pub struct PoseStep<M = u16> {
     pub start: PoseStart,
     pub pose: ActionPose<M>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy)]
 pub enum PoseStart {
     At(u16),
     AfterPrevious,
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Copy, PartialEq, Eq)]
 pub struct ProjectileFeedback {
     pub effect: u16,
     pub sound: u16,
@@ -330,8 +371,7 @@ pub struct ProjectileFeedback {
 }
 
 /// A stationary box released at an elapsed tick, relative to the attacker's facing.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Shockwave {
     pub at: u16,
     pub offset: [f32; 3],
@@ -340,7 +380,7 @@ pub struct Shockwave {
     pub hit: crate::battle_action::ActionHit,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct ChainDelay {
     pub minimum_proficiency: u8,
     pub ticks: u16,
@@ -348,16 +388,15 @@ pub struct ChainDelay {
 
 /// A projectile released at the first connected hit. The impact effect
 /// is independent of the projectile's own birth effect.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(strict, omit_none)]
 pub struct ContactBurst {
+    pub at: u16,
     pub hit: crate::battle_action::ActionHit,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect: Option<u16>,
     pub projectile: BurstProjectile,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy)]
 pub enum BurstProjectile {
     Cylinder {
         lifetime: u32,
@@ -371,15 +410,14 @@ pub enum BurstProjectile {
 }
 
 /// A separate pose played on reaching the floor, before idle recovery.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy)]
 pub struct Landing {
     pub pose: ActionPose,
     pub settle: u16,
     pub kind: LandingKind,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(snake_case, strict, omit_none, Copy)]
 pub enum LandingKind {
     /// Finish all strikes before waiting for the ground.
     AfterStrikes,
@@ -388,127 +426,71 @@ pub enum LandingKind {
     /// The landing opens the chain window and can release a projectile.
     Chain {
         effect: u16,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         projectile: Option<CallbackProjectile>,
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+/// Aimed throws retain the attacker's heading at release.
+#[symphonia_script::asset(sparse(origin, offset, heading), strict, Copy)]
 pub struct Launch {
     pub at: u16,
-    /// Local placement for volleys and secondary rain shots.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub origin: AttackOrigin,
     pub offset: [f32; 3],
-    /// Heading adjustment for volleys and secondary rain shots.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub heading: f32,
-    /// Select a timed volley burst or a scattered rain shot.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
-    pub secondary: bool,
 }
 
-pub(crate) fn validate_launches(
-    path: &str,
-    launches: &[Launch],
-    shots: Option<Shots>,
-    hammer: Option<&HammerPattern>,
-    seal: Option<Seal>,
-    contact_burst: bool,
-) -> Result<()> {
-    // Seals and contact bursts share the first release. Only volleys,
-    // sweeps and rain consume a variable number of release times.
-    let fixed = match seal {
-        Some(
-            Seal::Stat {
-                pinion: Some(_), ..
-            }
-            | Seal::Cyclone { .. },
-        ) => 2,
-        Some(_) => 1,
-        None => usize::from(contact_burst),
-    };
-    ensure!(
-        hammer.is_none() || shots.is_none(),
-        "{path}: hammer cannot share launches with shots"
-    );
-    if shots.is_some() || matches!(hammer, Some(HammerPattern::Volley { .. })) {
-        ensure!(
-            launches.len() >= fixed.max(1),
-            "{path}.launches needs at least {} release times",
-            fixed.max(1)
-        );
-    } else {
-        let count = if hammer.is_some() { 2 } else { fixed };
-        ensure!(
-            launches.len() == count,
-            "{path}.launches expected {count} release times, got {}",
-            launches.len()
-        );
-    }
-    let secondary = match shots {
-        Some(Shots::Volley { burst, .. }) => burst.is_some_and(|burst| !burst.rebound),
-        Some(Shots::Rain { .. }) => true,
-        Some(Shots::Sweep { .. }) | None => false,
-    };
-    for (index, launch) in launches.iter().enumerate() {
-        ensure!(
-            index == 0 || launches[index - 1].at <= launch.at,
-            "{path}.launches[{index}] precedes the previous launch"
-        );
-        ensure!(
-            !launch.secondary || secondary,
-            "{path}.launches[{index}].secondary requires rain or a non-rebound volley burst"
-        );
-        if !launch.secondary && !matches!(shots, Some(Shots::Volley { .. })) {
-            ensure!(
-                launch.offset == [0.; 3],
-                "{path}.launches[{index}].offset requires a volley or a secondary rain shot"
-            );
-            ensure!(
-                launch.heading == 0.,
-                "{path}.launches[{index}].heading requires a volley or a secondary rain shot"
-            );
-        }
-    }
-    Ok(())
+/// Bind the hit once per projectile, even when it fires many times.
+#[symphonia_script::asset(strict)]
+pub struct Salvo {
+    pub projectile: CallbackProjectile,
+    pub fire: Fire,
+    pub launches: Vec<Launch>,
 }
 
-/// Resident projectiles for a timed launch track. Hit zero belongs to the
-/// primary shot and hit one to its burst or the scattered rain.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Shots {
-    Volley {
-        member: u16,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        burst: Option<ShotBurst>,
+#[symphonia_script::asset(snake_case, strict, Copy)]
+pub enum Fire {
+    Volley,
+    Rebound(ShotBurst),
+    Burst {
+        effect: u8,
+    },
+    Scatter {
+        position_range: std::num::NonZeroU16,
+        position_step: f32,
+    },
+    Opening {
+        lifetime: u32,
     },
     Sweep {
-        member: u16,
         forward: f32,
         ground: bool,
     },
-    Rain {
-        opening: u16,
-        opening_lifetime: u32,
-        member: u16,
-        position_range: u16,
-        position_step: f32,
-    },
 }
 
-/// A blockable burst released on a secondary launch or on each rebound.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+impl Salvo {
+    pub(crate) fn validate(&self, path: &str, index: usize) -> Result<()> {
+        let path = || format!("{path}.shots[{index}].launches");
+        (!self.launches.is_empty() && self.launches.is_sorted_by_key(|row| row.at))
+            .require_with(|| format!("{} needs ordered release times", path()))?;
+        if matches!(self.fire, Fire::Opening { .. } | Fire::Sweep { .. })
+            && let Some(i) = self.launches.iter().position(|row| {
+                row.origin != AttackOrigin::ActorRoot || row.offset != [0.; 3] || row.heading != 0.
+            })
+        {
+            anyhow::bail!("{}[{i}] cannot aim an opening or sweep", path());
+        }
+        Ok(())
+    }
+}
+
+#[symphonia_script::asset(strict, Copy)]
 pub struct ShotBurst {
-    pub member: u16,
+    pub projectile: CallbackProjectile,
     pub effect: u8,
-    pub rebound: bool,
 }
 
 /// Roll once before elemental substitution. On success, play the alternate track.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy)]
 pub struct LuckyAlternate {
     pub minimum_uses: u16,
     /// Divide the user's luck by this value to get the success percentage.
@@ -517,37 +499,31 @@ pub struct LuckyAlternate {
 }
 
 /// Repeated hammer contacts share one template. Each pattern owns its motion.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse(variants), strict)]
 pub struct Hammer {
+    pub times: Vec<u16>,
     pub pattern: HammerPattern,
     pub member: u16,
     pub fallback: HammerShot,
     /// Try in order for each projectile, stopping at the first successful roll.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variants: Vec<ProjectileVariant>,
     pub impact_effect: u16,
     pub impact_sound: u16,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct HammerShot {
     pub birth_effect: u8,
     pub hit: crate::battle_action::ActionHit,
 }
 
-#[derive(
-    Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema, symphonia_script::TryMap,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, symphonia_script::TryMap)]
 pub struct ProjectileVariant<P = HammerShot> {
     pub when: ProjectileCondition,
     pub projectile: P,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict, Copy)]
 pub enum ProjectileCondition {
     Luck {
         minimum_uses: u16,
@@ -560,8 +536,7 @@ pub enum ProjectileCondition {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict)]
 pub enum HammerPattern {
     Volley {
         offset: [f32; 3],
@@ -570,7 +545,7 @@ pub enum HammerPattern {
     },
     Ring {
         count: u8,
-        jitter_range: u16,
+        jitter_range: std::num::NonZeroU16,
         offset: [f32; 3],
         step: f32,
         radians: f32,
@@ -584,16 +559,11 @@ pub enum HammerPattern {
 }
 
 /// Item Thief changes only its remaining track after a successful transaction.
-#[derive(
-    Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema, symphonia_script::TryMap,
-)]
+#[symphonia_script::asset(sparse(gald), omit_none, symphonia_script::TryMap)]
 #[serde(bound(deserialize = "E: Deserialize<'de>, V: Deserialize<'de>"))]
 pub struct Steal<E = Event, V = Sound> {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub success_voice: Option<V>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_voice: Option<V>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gald: bool,
     pub attempt_at: u16,
     /// Subtract luck divided by this value from the roll against the monster's steal chance.
@@ -601,11 +571,10 @@ pub struct Steal<E = Event, V = Sound> {
     pub success_duration: u16,
     pub success_events: Vec<(u16, E)>,
     /// Omit to skip both the bonus roll and its projectiles.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bonus: Option<StealBonus>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct StealBonus {
     pub at: u16,
     pub odds: StealBonusOdds,
@@ -617,7 +586,7 @@ pub struct StealBonus {
     pub velocity_jitter: [f32; 3],
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy)]
 pub struct StealBonusOdds {
     pub minimum_uses: u16,
     pub base_percent: u8,
@@ -632,42 +601,41 @@ mod tests {
 
     #[test]
     fn static_elemental_selectors_are_rejected() {
-        use serde_json::{from_value, json};
-        assert!(
-            from_value::<super::LandingKind>(json!({
-                "dive":{"sound":7,"airborne":1,"elemental":[2,3]}
-            }))
-            .is_err()
-        );
-        assert!(
-            from_value::<super::LuckyAlternate>(json!({
-                "minimum_uses":200,"luck_divisor":8,"alternate":2,"ice":1
-            }))
-            .is_err()
-        );
+        use serde_json::json;
+        crate::check::unreadable::<super::LandingKind>(&json!({
+            "dive":{"sound":7,"airborne":1,"elemental":[2,3]}
+        }));
+        crate::check::unreadable::<super::LuckyAlternate>(&json!({
+            "minimum_uses":200,"luck_divisor":8,"alternate":2,"ice":1
+        }));
     }
 
     #[test]
     fn landing_ring_selects_its_own_callback_hit() -> anyhow::Result<()> {
         use super::{Attack, LandingKind};
-        let mut track: Attack = serde_json::from_value(serde_json::json!({
+        let track: Attack = serde_json::from_value(serde_json::json!({
             "duration":12,"recovery":3,"events":[],
-            "callback_hits":{"1":{"kind":"slash","power":"normal","sound":4},
-                             "3":{"kind":"slash","power":"normal","sound":8}},
             "landing":{"pose":{"clip":"landing"},"settle":3,
-                "kind":{"chain":{"effect":16,"projectile":{"member":7,"hit":3}}}}
+                "kind":{"chain":{"effect":16,"projectile":{"member":7,
+                    "hit":{"kind":"slash","power":"normal","sound":8}}}}}
         }))?;
         let LandingKind::Chain {
             projectile: Some(shot),
             ..
-        } = track.landing.unwrap().kind
+        } = track.callbacks.landing.unwrap().kind
         else {
             panic!("missing landing ring")
         };
-        assert_eq!(shot.member, 7);
-        assert_eq!(shot.hit_rule(&track.callback_hits)?.sound, Some(8));
-        track.callback_hits.remove(&3);
-        assert!(shot.hit_rule(&track.callback_hits).is_err());
+        crate::observe!("landing projectile";
+            shot.member => 7;
+            shot.hit.sound => Some(8);
+        );
+        for invalid in [
+            serde_json::json!({"member":7}),
+            serde_json::json!({"member":7,"hit":3}),
+        ] {
+            crate::check::unreadable::<super::CallbackProjectile>(&invalid);
+        }
         Ok(())
     }
 
@@ -707,8 +675,9 @@ mod tests {
             "events":[[0,{"voice":"audio/sounds/call"}],
                 [0,{"weighted_voice":{"sounds":[null,"audio/sounds/chance"],"first_chance":25}}],
                 [1,{"projectile":{"member":0,"hit":hit(2),"feedback":{"effect":0,"sound":3,"on_guard":false}}}]],
-            "callback_hits":{"0":hit(4),"1":hit(5)},
-            "hammer":{"member":7,
+            "shots":[{"projectile":{"member":1,"hit":hit(4)},"launches":[{"at":0}],
+                "fire":{"rebound":{"projectile":{"member":2,"hit":hit(5)},"effect":2}}}],
+            "hammer":{"member":7,"times":[1,2],
                 "pattern":{"kind":"volley","offset":[0,0,0],"forward":1,"jitter":1},
                 "fallback":{"birth_effect":15,"hit":hit(6)},
                 "variants":[
@@ -728,7 +697,7 @@ mod tests {
                 {"at":1,"hit":hit(12),"offset":[0,20,40],"lifetime":2,"size":90.0},
                 {"at":3,"hit":hit(13),"offset":[0,20,80],"lifetime":1,"size":60.0}
             ],
-            "contact_burst":{"hit":hit(14),"projectile":{"cylinder":{"lifetime":2,"radius":100.0,"height":50.0}},"effect":108}
+            "contact_burst":{"at":1,"hit":hit(14),"projectile":{"cylinder":{"lifetime":2,"radius":100.0,"height":50.0}},"effect":108}
         }))?;
         let feedback: std::collections::BTreeSet<_> = attack.sounds().collect();
         let expected = (2..=9).chain(11..=14).chain([20]).map(Sound::Cue).collect();
@@ -738,7 +707,7 @@ mod tests {
         assert!(!attack.sounds().any(|sound| sound == Sound::Cue(11)));
         attack.hammer.as_mut().unwrap().pattern = HammerPattern::Ring {
             count: 10,
-            jitter_range: 50,
+            jitter_range: 50.try_into()?,
             offset: [0.; 3],
             step: 0.,
             radians: 0.,
@@ -765,13 +734,13 @@ mod tests {
             json!({"weighted_voice":{"sounds":[null,{"cue":3}],"first_chance":25}}),
             json!({"voice_choice":{"options":[{"stream":4}]}}),
         ] {
-            assert!(serde_json::from_value::<TechniqueEvent>(event).is_err());
+            crate::check::unreadable::<TechniqueEvent>(&event);
         }
         let theft = json!({"duration":10,"recovery":0,"events":[],"steal":{
             "attempt_at":0,"luck_divisor":10,"success_duration":10,
             "success_events":[],"failure_voice":{"stream":2}
         }});
-        assert!(serde_json::from_value::<TechniqueTrack>(theft).is_err());
+        crate::check::unreadable::<TechniqueTrack>(&theft);
     }
 
     #[test]
@@ -791,14 +760,25 @@ mod tests {
 #[cfg(test)]
 mod authored_tests {
     use super::*;
-    use crate::library::tests::Fixture;
+    use crate::{
+        action,
+        animation::{
+            self,
+            Interpolation::Step,
+            Skeleton,
+            fixture::{clip, keys},
+        },
+        library::tests::{Fixture, expect_failure},
+        resources::{Key, Resource},
+    };
+    use serde_json::{Value, from_value, json};
 
-    fn action_document() -> serde_json::Value {
-        serde_json::json!({
+    fn action_document() -> Value {
+        json!({
             "motions": {"strike": {"file": "battle/artes/example/motion.glb", "joints": {}}},
             "execution": {
                 "kind": "martial", "duration": 20, "chain_at": 16, "recovery": 4,
-                "events": [[0, {"effect": "battle/effects/example#main"}], [6, {"forward": 2.0}]],
+                "events": [[0, {"effect": "battle/effects/example#main"}], [6, {"move":{"forward": 2.0}}]],
                 "pose_sequence": [{"start": {"at": 0}, "pose": {"clip": "strike"}}]
             }
         })
@@ -808,66 +788,60 @@ mod authored_tests {
     fn authored_actions_preserve_generic_timeline_and_resources() -> Result<()> {
         let fixture = Fixture::new();
         let document = action_document();
-        fixture.publish(
-            "base",
-            "battle/artes/example/action.jsonc",
-            document.clone(),
-        );
-        fixture.publish(
-            "base",
-            "battle/effects/example/effect.jsonc",
-            serde_json::json!({"programs":{"main":[]}}),
-        );
+        crate::check::install! { fixture, "base";
+            "battle/artes/example/action.jsonc" => value(&document);
+            "battle/effects/example/effect.jsonc" => json {"programs":{"main":[]}};
+        }
         let library = fixture.open(&[])?;
-        let action = library
-            .catalogue::<crate::action::Definition>()?
-            .get(&crate::action::Key::new("battle/artes/example")?)?;
+        let action = library.entry(&action::Key::new("battle/artes/example")?)?;
         assert_eq!(serde_json::to_value(action)?, document);
         for frame in [-1., f32::NAN, f32::INFINITY] {
             let mut invalid = action.clone();
-            invalid.motions.get_mut("strike").unwrap().reference =
-                Some(crate::action::MotionReference {
-                    file: "battle/artes/example/reference.glb".into(),
-                    frame,
-                });
-            assert!(crate::resources::Resource::validate(&invalid).is_err());
+            invalid.motions.get_mut("strike").unwrap().reference = Some(action::MotionReference {
+                file: "battle/artes/example/reference.glb".into(),
+                frame,
+            });
+            assert!(invalid.validate().is_err());
         }
         Ok(())
     }
 
     #[test]
     fn local_motion_actions_reject_model_slot_track_fields() -> Result<()> {
-        let hit = serde_json::json!({"kind": "slash", "power": {"percent": 100}});
+        let hit = json!({"kind": "slash", "power": {"percent": 100}});
         let recipes = [
-            ("finish_pose", serde_json::json!({"clip": "slot-110"})),
+            ("finish_pose", json!({"clip": "slot-110"})),
             (
                 "lucky_alternate",
-                serde_json::json!({"minimum_uses": 200, "luck_divisor": 8, "alternate": 2}),
+                json!({"minimum_uses": 200, "luck_divisor": 8, "alternate": 2}),
             ),
             (
                 "steal",
-                serde_json::json!({
+                json!({
                     "attempt_at": 2, "luck_divisor": 4, "success_duration": 10,
                     "success_events": [[2, {"reaction_armor": 18}]]
                 }),
             ),
             (
                 "shockwaves",
-                serde_json::json!([{"at":4,"hit":hit,"offset":[0,20,40],"lifetime":2,"size":90.0}]),
+                json!([{"at":4,"hit":hit,"offset":[0,20,40],"lifetime":2,"size":90.0}]),
             ),
             (
                 "contact_burst",
-                serde_json::json!({"hit":hit,"projectile":{"cylinder":{"lifetime":2,"radius":100.0,"height":50.0}},"effect":108}),
+                json!({"at":2,"hit":hit,"projectile":{"cylinder":{"lifetime":2,"radius":100.0,"height":50.0}},"effect":108}),
             ),
-            ("callback_hits", serde_json::json!({"0": hit})),
+            (
+                "shots",
+                json!([{"projectile":{"member":1,"hit":hit},"fire":"volley","launches":[{"at":4}]}]),
+            ),
         ];
         for (field, value) in recipes {
-            let mut native = serde_json::json!({"duration":20,"recovery":4,"events":[]});
+            let mut native = json!({"duration":20,"recovery":4,"events":[]});
             native[field] = value.clone();
-            let _: Attack = serde_json::from_value(native)?;
+            let _: Attack = from_value(native)?;
             let mut document = action_document();
             document["execution"][field] = value;
-            let error = serde_json::from_value::<crate::action::Definition>(document).unwrap_err();
+            let error = from_value::<action::Definition>(document).unwrap_err();
             assert!(
                 error
                     .to_string()
@@ -880,36 +854,26 @@ mod authored_tests {
 
     #[test]
     fn ghost_wolf_assets_are_editable_with_imported_artwork() -> Result<()> {
-        use crate::{action, library::Library, resources::Key};
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mods/ghost-wolf");
         let fixture = Fixture::new();
-        let base = fixture.0.path().join("base");
-        let publish = |path: &str, value| fixture.publish("base", path, value);
-        publish(
-            "characters/lloyd/character.jsonc",
-            serde_json::json!({"name":"Lloyd"}),
-        );
-        publish("characters/lloyd/learning.jsonc", serde_json::json!({}));
-        publish(
-            "audio/sounds/speech/btlstr/line-0094/sound.jsonc",
-            serde_json::json!({
+        let reference_path = "_packed/lloyd.glb";
+        let idle = "battle/party/lloyd/default/motions#idle";
+        crate::check::install! { fixture, "base";
+            "characters/lloyd/character.jsonc" => json {"name":"Lloyd"};
+            "characters/lloyd/learning.jsonc" => json {};
+            "audio/sounds/speech/btlstr/line-0094/sound.jsonc" => json {
                 "kind":"voice", "source":{"silence":{"frames":1,"sample_rate":22050,"channels":1}}
-            }),
-        );
-        publish(
-            "audio/sounds/effects/btl/effect-058/sound.jsonc",
-            serde_json::json!({"kind":"effect","file":"fixture.flac"}),
-        );
-        publish(
-            "battle/unison.jsonc",
-            serde_json::json!({
+            };
+            "audio/sounds/effects/btl/effect-058/sound.jsonc" => json {"kind":"effect","file":"fixture.flac"};
+            "battle/party/lloyd.collection.jsonc" => json {(idle): {"source":reference_path, "clip":"Reference"}};
+            "battle/unison.jsonc" => json {
                 "host":{"placement":[[-1,0,0],[1,0,0],[0,0,-1],[0,0,1]], "minimum_distance":1,
                     "short_weapon_penalty":0,"restore_height":0,"windup_rate":1,"windup_color":[255,255,255],
                     "entry_recovery":30,"combination_recovery":20,
                     "prelude":{"duration":76,"first_x":0,"spacing":1,"camera_eye":[0,0,1],"camera_target":[0,0,0],"color":[255,255,255]}},
                 "members":{}, "combinations":[]
-            }),
-        );
+            };
+        }
         let imported_artwork = [
             "battle/arenas/tethealla-base-2/effects/sprites#ray",
             "battle/effects/common/sprites#opaque",
@@ -922,136 +886,100 @@ mod authored_tests {
         ];
         // Change the sheet layout completely. Each named page occupies one pixel.
         let sheet = "_packed/test.ktx2";
-        let mut sprites = serde_json::json!({});
+        let mut sprites = json!({});
         for (x, image) in imported_artwork.iter().enumerate() {
-            sprites[*image] = serde_json::json!({"source":sheet, "region":[x,0,1,1]});
+            sprites[*image] = json!({"source":sheet, "region":[x,0,1,1]});
             assert!(!root.join(crate::media::loose_path(image, "ktx2")?).exists());
         }
-        publish("sprites.collection.jsonc", sprites);
+        fixture.base("sprites.collection.jsonc", sprites);
         fixture.write(
             &format!("base/{sheet}"),
-            &resonance_asset_writer::ktx2::encode_rgba8(8, 1, &[255; 32])?,
+            &resonance_formats::ktx2::encode_rgba8(8, 1, &[255; 32])?,
         );
-        let reference_path = "_packed/lloyd.glb";
-        publish(
-            "battle/party/lloyd.collection.jsonc",
-            serde_json::json!({
-                "battle/party/lloyd/default/motions#idle": {
-                    "source": reference_path, "clip": "Reference"
-                }
-            }),
-        );
-        let mut node = crate::animation::NodeTrack::new(Default::default());
-        node.translation = Some(crate::animation::Channel {
-            interpolation: crate::animation::Interpolation::Step,
-            times: vec![0.],
-            values: vec![[10., 20., 30.]],
-        });
-        node.scale = Some(crate::animation::Channel {
-            interpolation: crate::animation::Interpolation::Step,
-            times: vec![0.],
-            values: vec![[2., 3., 4.]],
-        });
-        let reference = crate::animation::Motion {
-            duration_frames: 30.,
-            tracks: vec![crate::animation::Track {
-                bone: 0,
-                nodes: vec![node.into()],
+        let translation = [10., 20., 30.];
+        let scale = [2., 3., 4.];
+        let reference = clip(
+            30.,
+            [animation::NodeTrack {
+                translation: Some(keys(Step, [0.], [translation])),
+                scale: Some(keys(Step, [0.], [scale])),
+                ..animation::NodeTrack::new(Default::default())
             }],
-        };
-        let mut bank = crate::animation::BankWriter::default();
-        bank.push(
-            "Reference",
-            &reference,
-            &crate::animation::Skeleton::single("mo6-hips"),
-        )?;
-        fixture.write(&format!("base/{reference_path}"), &bank.finish()?.remove(0));
-        let library = Library::open_paths(&base, std::slice::from_ref(&root))?;
-        let key = Key::new("battle/artes/ghost-wolf")?;
-        let technique = library
-            .catalogue::<crate::arte::document::Entry>()?
-            .get(&key)?;
-        assert_eq!(technique.text["name"], "Ghost Wolf");
-        assert_eq!(
-            library
-                .catalogue::<crate::characters::Learning>()?
-                .get(&Key::new("characters/lloyd")?)?[&key],
-            260000
         );
+        let mut bank = animation::BankWriter::default();
+        bank.push("Reference", &reference, &Skeleton::single("mo6-hips"))?;
+        fixture.write(&format!("base/{reference_path}"), &bank.finish()?.remove(0));
+        let library = fixture.open_packages(&[root])?;
+        let key = Key::<crate::arte::document::Entry>::new("battle/artes/ghost-wolf")?;
+        let technique = library.entry(&key)?;
+        let learning =
+            library.entry::<crate::characters::Learning>(&Key::new("characters/lloyd")?)?;
         let unison = library.document::<crate::battle_rules::Unison>("battle/unison.jsonc")?;
-        assert_eq!(unison.ingredient(&key).unwrap().0, &key);
+        crate::observe!("Ghost Wolf";
+            technique.text.as_ref().unwrap().name => "Ghost Wolf";
+            learning[&key] => 260000;
+            unison.ingredient(&key).unwrap().0 => &key;
+        );
         let mut snapshot = library.snapshot();
-        let captured = action::capture(&mut snapshot, &technique.action, &|| false)?;
-        let action = captured.definition;
+        let captured = action::capture(&mut snapshot, &technique.action)?;
+        let action = library.entry(&technique.action)?;
         let action::Execution::Martial(attack) = &action.execution else {
             anyhow::bail!("Ghost Wolf is not a martial action")
         };
         for (name, motion) in &action.motions {
             let bytes = snapshot.read(&motion.file, crate::preparation::ASSET_LIMIT)?;
             let glb = gltf::Gltf::from_slice(&bytes)?;
-            assert!(
-                glb.skins().len() == 0
-                    && glb.meshes().len() == 0
-                    && glb.images().len() == 0
-                    && glb.materials().len() == 0
-                    && glb.textures().len() == 0,
-                "the distributable motion must not bundle game models or artwork"
-            );
-            assert!(
+            // Distributable clips contain only curves, no hierarchy, rest transforms,
+            // model artwork or external payloads.
+            crate::observe!(name;
+                glb.skins().len() => 0;
+                glb.meshes().len() => 0;
+                glb.images().len() => 0;
+                glb.materials().len() => 0;
+                glb.textures().len() => 0;
                 glb.nodes().all(|node| node.children().len() == 0
-                    && node.transform().matrix()
-                        == crate::animation::Transform::default().matrix()),
-                "the distributable motion must not bundle native hierarchy or rest transforms"
+                    && node.transform().matrix() == animation::Transform::default().matrix());
+                glb.buffers().all(|buffer| matches!(buffer.source(), gltf::buffer::Source::Bin));
             );
-            assert!(
-                glb.buffers()
-                    .all(|buffer| matches!(buffer.source(), gltf::buffer::Source::Bin)),
-                "the distributable motion must not reference external payloads"
-            );
-            let motion = crate::animation::NamedMotion::decode(&bytes)?;
-            let bound = motion.bind(&motion.joints, &Default::default())?;
+            let joints = glb
+                .nodes()
+                .map(|n| n.name().unwrap().to_owned())
+                .collect::<Vec<_>>();
+            let motion = animation::NamedMotion::decode(&bytes)?;
+            let bound = motion.bind(&joints, &Default::default())?;
             assert!(!bound.tracks.is_empty());
             let reference = action.motions[name]
                 .reference
                 .as_ref()
                 .context("missing explicit reference")?;
-            assert_eq!(reference.file, "battle/party/lloyd/default/motions#idle");
+            assert_eq!(reference.file, idle);
             let selected = snapshot.resolve(&reference.file)?.motion()?;
             assert_eq!(selected.clip.as_deref(), Some("Reference"));
             assert!(snapshot.contains_key(&reference.file));
-            let skeleton = crate::animation::Skeleton {
-                bones: motion
-                    .joints
-                    .iter()
-                    .map(|name| crate::animation::Skeleton::single(name).bones.remove(0))
-                    .collect(),
-            };
-            let pose = crate::animation::Bank::parse(
+            let skeleton = Skeleton::roots(&joints);
+            let pose = animation::Bank::parse(
                 &snapshot.read(&reference.file, crate::preparation::ASSET_LIMIT)?,
             )?
             .named(selected.clip.as_deref())?
-            .bind(&motion.joints, &Default::default())?;
+            .bind(&joints, &Default::default())?;
             let restored = bound.resolve_reference(&skeleton, &pose, reference.frame)?;
-            let hips = motion
-                .joints
+            let hips = joints
                 .iter()
                 .position(|name| name == "mo6-hips")
                 .context("authored hips missing")?;
             for frame in [0., bound.duration_frames] {
-                let delta = skeleton.sample(&bound, frame)?.local[hips];
-                let actual = skeleton.sample(&restored, frame)?.local[hips];
-                for axis in 0..3 {
-                    assert!(
-                        (actual.translation[axis]
-                            - delta.translation[axis]
-                            - [10., 20., 30.][axis])
-                            .abs()
-                            < 0.0001
-                    );
-                    assert!(
-                        (actual.scale[axis] - delta.scale[axis] - [2., 3., 4.][axis]).abs()
-                            < 0.0001
-                    );
+                let delta = skeleton.sample_trs(&bound, frame)?[hips];
+                let actual = skeleton.sample_trs(&restored, frame)?[hips];
+                for (restored, offset, base) in [
+                    (actual.translation, delta.translation, translation),
+                    (actual.scale, delta.scale, scale),
+                ] {
+                    for axis in 0..3 {
+                        assert!(
+                            (restored[axis] - offset[axis] - base[axis]).abs() < 0.0001,
+                            "{name} frame {frame}, axis {axis}"
+                        );
+                    }
                 }
             }
             let (at, pose) = attack
@@ -1084,13 +1012,13 @@ mod authored_tests {
             })
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(pages.len(), imported_artwork.len());
-        std::fs::remove_file(base.join(reference_path))?;
-        let error = action::capture(&mut library.snapshot(), &technique.action, &|| false)
-            .err()
-            .context("missing reference must fail capture")?;
-        assert!(format!("{error:#}").contains(reference_path));
+        std::fs::remove_file(fixture.path(&format!("base/{reference_path}")))?;
+        expect_failure(
+            action::capture(&mut library.snapshot(), &technique.action),
+            &[reference_path],
+        );
         for (_, effect) in library.catalogue::<action::Effect>()?.iter() {
-            for template in &effect.0.templates {
+            for template in &effect.0.actors {
                 template.particle()?.validate()?;
             }
         }

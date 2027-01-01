@@ -7,7 +7,7 @@ fn main() -> anyhow::Result<()> {
         .parse()
         .map_err(anyhow::Error::msg)?;
     let root = args.next().unwrap_or_else(|| "local/cooked".into());
-    resonance_presentation::run_window_probe(
+    resonance_presentation::PerformanceProbe::default().run(
         std::path::Path::new(&root),
         std::path::Path::new(&output),
         resolution,

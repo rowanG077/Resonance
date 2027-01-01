@@ -1,19 +1,8 @@
 use super::*;
-use crate::all_party_encounter::ColdEncounter;
 use resonance_battle::{Battle, Cue};
 
-fn encounter(
-    character: u8,
-    learned: &[u16],
-    overlimit: bool,
-) -> Result<(Battle, resonance_battle::ActorId, Files)> {
-    let mut fixture = ColdEncounter::load()?;
-    let (battle, owner) = prepare_martial(&mut fixture, character, learned, overlimit)?;
-    Ok((battle, owner, fixture.files))
-}
-
 fn prepare_martial(
-    fixture: &mut ColdEncounter,
+    fixture: &ColdEncounter,
     character: u8,
     learned: &[u16],
     overlimit: bool,
@@ -22,17 +11,15 @@ fn prepare_martial(
     party.settings.battle_controls = [0; 4];
     party.settings.preferences.battle_rank = 2;
     for member in &mut party.members {
-        member.techniques.clear();
-        member.technique_uses.clear();
+        member.training.techniques.clear();
+        member.training.technique_uses.clear();
         member.disabled_techniques.clear();
-        member.arte_bindings.clear();
+        member.training.arte_bindings.clear();
     }
-    let index = party
-        .member_index(&party.formation[0])
-        .map_err(anyhow::Error::msg)?;
+    let index = formation_index(&party, 0)?;
     let member = &mut party.members[index];
     let learned = native_artes(&fixture.files, learned)?;
-    member.techniques.extend(learned.iter().cloned());
+    member.training.techniques.extend(learned.iter().cloned());
     member.base_stats[0] = 4096;
     member.hp = 4096;
     member.overlimit = if overlimit { 100 } else { 0 };
@@ -44,37 +31,125 @@ fn prepare_martial(
     Ok((battle, owner))
 }
 
-fn start(
-    battle: &mut Battle,
-    owner: ActorId,
-    action: ActionKey,
-) -> Result<resonance_battle::ActionId> {
+#[derive(Clone, Copy)]
+enum Opening {
+    Acquire,
+    Jump,
+    Throw,
+}
+
+#[derive(Default)]
+struct Outcome {
+    projectiles: usize,
+    moved: bool,
+    landed: bool,
+}
+
+/// Run a direct command through recovery. Only a throw must also outlive
+/// all of its owner's projectiles; input frames themselves are not counted.
+fn play(
+    character: u8,
+    catalogue: u16,
+    opening: Opening,
+    cost: u16,
+    budget: usize,
+) -> Result<Outcome> {
+    use resonance_battle::{Activity, ControlInput};
+    let known = (!matches!(opening, Opening::Acquire)).then_some(catalogue);
+    let fixture = ColdEncounter::load()?;
+    let (mut battle, owner) = prepare_martial(&fixture, character, known.as_slice(), false)?;
+    let id = technique_id(&fixture.files, catalogue)?;
+    if matches!(opening, Opening::Jump) {
+        let mut input = ControlInput::neutral(owner);
+        input.stick = [0, 127];
+        for _ in 0..60 {
+            if battle.actors()[owner].position[1] > 30. {
+                break;
+            }
+            battle.step(input.into())?;
+        }
+        assert!(battle.actors()[owner].position[1] > 0.);
+    }
+    let action = match opening {
+        Opening::Acquire => battle.record_technique_acquisition(owner, id)?,
+        _ => {
+            battle
+                .prepared_technique(owner, id)
+                .context("missing arte")?
+                .action
+        }
+    };
+    let before = battle.actors()[owner].clone();
     let target = battle.target(owner).context("missing target")?;
-    Ok(common::begin_action(battle, owner, action, target)?.0)
+    let (action, _) = common::battle::begin_action(&mut battle, owner, action, target)?;
+    let mut result = Outcome::default();
+    let mut completed = false;
+    for _ in 0..budget {
+        let frame = battle.step(Default::default())?;
+        if matches!(opening, Opening::Jump) && battle.activity(owner) == Activity::Recovering {
+            assert!(battle.actors()[owner].position[1] <= 0.1);
+            result.landed = true;
+        }
+        for cue in frame.cues {
+            match cue {
+                Cue::ProjectileStarted { action: id, .. } if id == action => {
+                    result.projectiles += 1
+                }
+                Cue::Completed { action: id } if id == action => completed = true,
+                _ => {}
+            }
+        }
+        if completed
+            && (!matches!(opening, Opening::Throw)
+                || frame.projectiles.iter().all(|p| p.owner != owner))
+        {
+            break;
+        }
+    }
+    observe!(format_args!("arte {catalogue}");
+        completed;
+        !matches!(opening, Opening::Throw) || battle.snapshot().projectiles.iter().all(|p| p.owner != owner);
+        battle.actors()[owner].tp => before.tp - cost;
+        battle.technique_uses(owner, id) => Some(1);
+        !battle.is_diagnostic();
+    );
+    result.moved = battle.actors()[owner].position != before.position;
+    Ok(result)
+}
+
+resonance_content::scenarios! {
+    #[ignore = "requires current Presea, projectile and encounter publications; CPU only"]
+    destruction_releases_four_rocks_and_finishes(result = play(7, 154, Opening::Throw, 6, 300)?) {
+        {} => [result.projectiles => 4];
+    }
+    #[ignore = "requires current Regal and encounter publications; CPU only"]
+    eagle_dive_waits_for_landing_then_recovers(result = play(8, 185, Opening::Jump, 8, 180)?) {
+        {} => [result.landed];
+    }
+    #[ignore = "requires current Regal and encounter publications; CPU only"]
+    learned_mirage_moves_and_completes(result = play(8, 201, Opening::Acquire, 12, 120)?) {
+        {} => [result.moved];
+    }
 }
 
 #[test]
 #[ignore = "requires current native source-cooked Raine/resident effect owners"]
 fn inspect_magic_225_prepares_as_an_enemy_targeted_scan() -> Result<()> {
-    let (battle, owner, files) = encounter(4, &[225], false)?;
+    let fixture = ColdEncounter::load()?;
+    let (battle, owner) = prepare_martial(&fixture, 4, &[225], false)?;
     let technique = battle
-        .prepared_technique(owner, technique_id(&files, 225)?)
+        .prepared_technique(owner, technique_id(&fixture.files, 225)?)
         .context("Inspect Magic has no prepared casting action")?;
     let enemy = battle
-        .actors()
-        .iter()
-        .position(|actor| actor.side == resonance_battle::Side::Enemy)
+        .actor_ids()
+        .find(|id| battle.actors()[id].side == Side::Enemy)
         .context("missing scan target")?;
-    assert!(battle.technique_target_eligible(
-        owner,
-        technique.action,
-        resonance_battle::ActorId::from_index(enemy)?
-    ));
+    assert!(battle.technique_target_eligible(owner, technique.action, enemy));
     assert!(!battle.technique_target_eligible(owner, technique.action, owner));
     Ok(())
 }
 
-fn check_prepared_artes(fixture: &mut ColdEncounter, character: u8, learned: &[u16]) -> Result<()> {
+fn check_prepared_artes(fixture: &ColdEncounter, character: u8, learned: &[u16]) -> Result<()> {
     let (battle, owner) = prepare_martial(fixture, character, learned, false)
         .with_context(|| format!("preparing character {character} with artes {learned:?}"))?;
     for &catalogue in learned {
@@ -91,13 +166,13 @@ fn check_prepared_artes(fixture: &mut ColdEncounter, character: u8, learned: &[u
 #[test]
 #[ignore = "requires cooked Raine recipes from either source library"]
 fn raine_first_aid_prepares_from_either_source_library() -> Result<()> {
-    check_prepared_artes(&mut ColdEncounter::load()?, 4, &[98])
+    check_prepared_artes(&ColdEncounter::load()?, 4, &[98])
 }
 
 #[test]
 #[ignore = "requires cooked Steam party arte recipes"]
 fn steam_party_artes_prepare_from_action_documents() -> Result<()> {
-    let mut fixture = ColdEncounter::load()?;
+    let fixture = ColdEncounter::load()?;
     for (character, learned) in [
         (
             1,
@@ -149,22 +224,10 @@ fn steam_party_artes_prepare_from_action_documents() -> Result<()> {
         ),
         (9, &[34, 149, 151, 152, 209, 211, 249, 256]),
     ] {
-        check_prepared_artes(&mut fixture, character, learned)?;
+        check_prepared_artes(&fixture, character, learned)?;
     }
     Ok(())
 }
 
-#[path = "martial/attached.rs"]
 mod attached;
-
-#[path = "martial/destruction.rs"]
-mod destruction;
-
-#[path = "martial/mirage_201.rs"]
-mod mirage_201;
-
-#[path = "martial/eagle_dive.rs"]
-mod eagle_dive;
-
-#[path = "martial/presea_equipped.rs"]
 mod presea_equipped;

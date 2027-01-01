@@ -5,47 +5,61 @@ pub(crate) mod party;
 mod prefetch;
 pub(crate) mod screen;
 pub(crate) mod startup;
+use crate::prelude::*;
 use anyhow::{Context as ContextExt, Result};
 use bevy::{
     asset::io::{
         AssetReader, AssetReaderError, AssetSourceBuilder, AssetSourceId, PathStream, Reader,
+        ReaderNotSeekableError, STACK_FUTURE_SIZE, SeekableReader, StackFuture,
     },
     prelude::*,
+    tasks::futures_lite::io::{AsyncRead, AsyncSeek, Cursor},
 };
-pub(super) use prefetch::{FieldPending, FieldPrefetch};
-use resonance_content::prepared::Files;
+pub(super) use prefetch::{FieldPrefetch, Prefetch};
+use resonance_content::{library::Snapshot, prepared::Files, session::SessionData};
 use std::{
-    path::{Path, PathBuf},
+    io,
+    pin::Pin,
     sync::{
-        Arc, Mutex, RwLock,
+        Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        mpsc,
     },
+    task::{Context, Poll},
     thread::JoinHandle,
-    time::Instant,
 };
 
-/// Tickets follow actual loaders, including after their requesting scene retires.
-#[derive(Default)]
+/// Scene caches retain the completion counter, never the source files.
+/// A loader and each of its outstanding tickets retain the selected bytes.
+#[derive(Clone, Default)]
+pub(super) struct LoadProgress(Arc<AtomicUsize>);
+impl LoadProgress {
+    pub fn complete(&self) -> bool {
+        self.0.load(Ordering::Acquire) == 0
+    }
+}
 struct LoadScope {
-    pending: AtomicUsize,
-    files: Option<Arc<Files>>,
+    files: Arc<Files>,
+    preview: Option<u64>,
 }
 #[derive(Clone, Default)]
-pub(super) struct LoadTasks(Arc<LoadScope>);
-pub(super) struct LoadTicket(Arc<LoadScope>);
+pub(super) struct LoadTasks {
+    pub progress: LoadProgress,
+    scope: Option<Arc<LoadScope>>,
+}
+pub(super) struct LoadTicket(LoadTasks);
 impl LoadTasks {
-    pub fn ticket(&self) -> LoadTicket {
-        self.0.pending.fetch_add(1, Ordering::Relaxed);
-        LoadTicket(self.0.clone())
+    pub fn files(&self) -> Option<&Arc<Files>> {
+        self.scope.as_ref().map(|scope| &scope.files)
     }
-    pub fn complete(&self) -> bool {
-        self.0.pending.load(Ordering::Acquire) == 0
+
+    pub fn ticket(&self) -> LoadTicket {
+        self.progress.0.fetch_add(1, Ordering::Relaxed);
+        LoadTicket(self.clone())
     }
 }
 impl Drop for LoadTicket {
     fn drop(&mut self) {
-        self.0.pending.fetch_sub(1, Ordering::Release);
+        self.0.progress.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -62,10 +76,7 @@ fn geometry_only(part: &resonance_content::ScenePart) -> resonance_content::Scen
         autoplay: false,
         reset_pose: part.reset_pose,
         texture_animations: Vec::new(),
-        bone_names: part.bone_names.clone(),
-        prepared_motions: None,
-        prepared_geometry: part.prepared_geometry.clone(),
-        material_nodes: part.material_nodes.clone(),
+        geometry: part.geometry.clone(),
         outline_color: part.outline_color,
         secondary_motion: Default::default(),
     }
@@ -73,50 +84,51 @@ fn geometry_only(part: &resonance_content::ScenePart) -> resonance_content::Scen
 
 /// The asset reader and preparation workers share the current language's inputs.
 /// Each in-flight read keeps its own immutable snapshot until it finishes.
-#[derive(Default, Clone)]
-pub(super) struct SharedCommon(Arc<RwLock<Option<Arc<startup::Common>>>>);
+pub(super) struct Published<T>(RwLock<Option<Arc<T>>>);
 
-impl SharedCommon {
-    pub fn get(&self) -> Option<Arc<startup::Common>> {
+impl<T> Default for Published<T> {
+    fn default() -> Self {
+        Self(RwLock::new(None))
+    }
+}
+impl<T> Published<T> {
+    pub fn get(&self) -> Option<Arc<T>> {
         self.0.read().unwrap().clone()
     }
 
-    pub fn install(&self, common: Arc<startup::Common>) {
-        *self.0.write().unwrap() = Some(common);
+    pub fn install(&self, value: impl Into<Option<Arc<T>>>) {
+        *self.0.write().unwrap() = value.into();
     }
 }
 
-#[derive(Resource, Clone)]
+/// A preparation can hold the installed library, while readers and render
+/// systems retain only this shared state across language changes.
+#[derive(Resource, Clone, Deref)]
 pub(super) struct Resident {
-    /// Keep startup resolution alive independently of the current scene's bytes.
-    pub(super) library: Option<resonance_content::library::Library>,
-    pub diagnostics: resonance_content::diagnostics::Diagnostics,
-    pub files: Arc<RwLock<Option<Arc<Files>>>>,
-    scopes: Arc<Mutex<Vec<std::sync::Weak<LoadScope>>>>,
+    pub(super) library: Option<Library>,
+    pub diagnostics: Diagnostics,
+    #[deref]
+    shared: Arc<Residency>,
+}
+#[derive(Default)]
+pub(super) struct Residency {
+    pub files: Published<Files>,
+    scopes: Mutex<Vec<std::sync::Weak<LoadScope>>>,
     pub(crate) cache: Arc<Mutex<Cache>>,
-    pub common: SharedCommon,
-    pub active: Arc<AtomicBool>,
-    pub battle: Arc<AtomicBool>,
-    pub memory_reads: Arc<AtomicU64>,
-    pub unprepared_reads: Arc<AtomicU64>,
+    pub common: Arc<Published<startup::Common>>,
+    pub active: AtomicBool,
+    pub battle: AtomicBool,
+    pub memory_reads: AtomicU64,
+    pub unprepared_reads: AtomicU64,
 }
 impl Default for Resident {
     fn default() -> Self {
-        let common = SharedCommon::default();
+        let mut shared = Residency::default();
+        shared.common = shared.cache.lock().unwrap().common.clone();
         Self {
             library: None,
-            diagnostics: resonance_content::diagnostics::Diagnostics::new(true),
-            files: Default::default(),
-            scopes: Default::default(),
-            cache: Arc::new(Mutex::new(Cache {
-                common: common.clone(),
-                ..Default::default()
-            })),
-            common,
-            active: Default::default(),
-            battle: Default::default(),
-            memory_reads: Default::default(),
-            unprepared_reads: Default::default(),
+            diagnostics: Diagnostics::new(true),
+            shared: Arc::new(shared),
         }
     }
 }
@@ -141,49 +153,68 @@ impl Resident {
     pub(super) fn clone_without_library(&self) -> Self {
         Self {
             library: None,
-            ..self.clone()
+            diagnostics: self.diagnostics.clone(),
+            shared: self.shared.clone(),
         }
     }
 
     pub(super) fn scope(&self, files: Arc<Files>) -> LoadTasks {
-        let scope = Arc::new(LoadScope {
-            pending: AtomicUsize::new(0),
-            files: Some(files),
-        });
+        self.track(files, None)
+    }
+
+    /// Selections can overlap while the old mesh retires. A fresh address
+    /// keeps equal names in two snapshots independent in the asset cache.
+    pub(super) fn preview(
+        &self,
+        files: Arc<Files>,
+    ) -> (
+        LoadTasks,
+        impl Fn(&str) -> bevy::asset::AssetPath<'static> + use<>,
+    ) {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        (self.track(files, Some(id)), move |path| {
+            crate::texture::model_path(&format!("{id}/{path}")).with_source("preview")
+        })
+    }
+
+    fn track(&self, files: Arc<Files>, preview: Option<u64>) -> LoadTasks {
+        let scope = Arc::new(LoadScope { files, preview });
         let mut scopes = self.scopes.lock().unwrap();
         scopes.retain(|scope| scope.strong_count() > 0);
         scopes.push(Arc::downgrade(&scope));
-        LoadTasks(scope)
+        LoadTasks {
+            progress: default(),
+            scope: Some(scope),
+        }
     }
-    fn scoped_bytes(&self, path: &str) -> Option<Arc<[u8]>> {
+    fn scoped_bytes(&self, path: &str, preview: Option<u64>) -> Option<Arc<[u8]>> {
         self.scopes
             .lock()
             .unwrap()
             .iter()
             .filter_map(std::sync::Weak::upgrade)
-            .find_map(|scope| scope.files.as_ref()?.read_optional(path))
+            .filter(|scope| scope.preview == preview)
+            .find_map(|scope| scope.files.read_optional(path))
     }
     /// Slot previews and selected saves use the same definitions, including
     /// command-line loads that start before common preparation completes.
-    pub(super) fn save_data(
-        &self,
-        root: &Path,
-    ) -> Result<Arc<resonance_content::session::SessionData>> {
+    pub(super) fn save_data(&self, root: &Path) -> Result<Arc<SessionData>> {
+        self.data_for(|| self.library(root))
+    }
+
+    fn data_for(&self, library: impl FnOnce() -> Result<Library>) -> Result<Arc<SessionData>> {
         if let Some(common) = self.common.get() {
-            return Ok(common.data.clone());
+            return Ok(common.menu.session.clone());
         }
-        let library = self.library(root)?;
-        let mut snapshot = library.snapshot();
-        resonance_content::preparation::records(&mut snapshot, &|| false)?;
-        let files = Files::from_snapshot(snapshot, || false, self.diagnostics.clone())?;
-        Ok(Arc::new(resonance_content::session::SessionData::load(
-            &files,
-        )?))
+        let library = library()?;
+        library.check_menu()?;
+        Ok(Arc::new(SessionData::prepare(&library, &self.diagnostics)?))
     }
 
     pub fn change_language(
         &mut self,
-        library: resonance_content::library::Library,
+        library: Library,
         common: Arc<startup::Common>,
         audio: crate::field_audio::Cache,
         files: Arc<Files>,
@@ -193,77 +224,64 @@ impl Resident {
         let mut cache = self.cache.lock().unwrap();
         cache.previous = Arc::downgrade(&files);
         cache.audio.adopt_prepared(audio);
-        *self.files.write().unwrap() = Some(files);
+        self.files.install(files);
     }
 
-    pub fn library(&self, root: &Path) -> Result<resonance_content::library::Library> {
-        if let Some(library) = &self.library {
-            return Ok(library.clone());
-        }
-        match self
-            .files
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|files| files.library())
-        {
-            Some(library) => Ok(library.clone()),
-            None => resonance_content::library::Library::open(root, &[]),
-        }
+    pub fn library(&self, root: &Path) -> Result<Library> {
+        self.library
+            .clone()
+            .or_else(|| self.files.get()?.library().cloned())
+            .map_or_else(|| Library::open(root, &[]), Ok)
     }
 }
+
 #[derive(Default)]
 pub(super) struct Cache {
-    pub common: SharedCommon,
+    pub common: Arc<Published<startup::Common>>,
     pub audio: super::field_audio::Cache,
     /// The most recently captured field's bytes, while that field is still alive.
     pub previous: std::sync::Weak<Files>,
 }
-impl Cache {
-    pub(super) fn snapshot(
+impl Published<startup::Common> {
+    /// An admission uses one generation of definitions and their exact source files.
+    pub(super) fn snapshot<'job>(
         &self,
-        library: &resonance_content::library::Library,
-    ) -> Result<resonance_content::library::Snapshot> {
-        match self.common.get() {
-            Some(common) => library.snapshot_with(&common.files),
-            None => Ok(library.snapshot()),
-        }
+        snapshot: Snapshot<'job>,
+    ) -> Result<(Option<Arc<startup::Common>>, Snapshot<'job>)> {
+        let common = self.get();
+        let snapshot = match &common {
+            Some(common) => snapshot.with_common(&common.menu.files)?,
+            None => snapshot,
+        };
+        Ok((common, snapshot))
     }
 }
-struct SharedReader(bevy::tasks::futures_lite::io::Cursor<Arc<[u8]>>);
-impl SharedReader {
-    fn new(bytes: Arc<[u8]>) -> Self {
-        Self(bevy::tasks::futures_lite::io::Cursor::new(bytes))
-    }
-}
-impl bevy::tasks::futures_lite::io::AsyncRead for SharedReader {
+
+struct SharedReader(Cursor<Arc<[u8]>>);
+impl AsyncRead for SharedReader {
     fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
         buffer: &mut [u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.0).poll_read(context, buffer)
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_read(cx, buffer)
     }
 }
-impl bevy::tasks::futures_lite::io::AsyncSeek for SharedReader {
+impl AsyncSeek for SharedReader {
     fn poll_seek(
-        mut self: std::pin::Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
-        position: std::io::SeekFrom,
-    ) -> std::task::Poll<std::io::Result<u64>> {
-        std::pin::Pin::new(&mut self.0).poll_seek(context, position)
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        position: io::SeekFrom,
+    ) -> Poll<io::Result<u64>> {
+        Pin::new(&mut self.0).poll_seek(cx, position)
     }
 }
 impl Reader for SharedReader {
     fn read_to_end<'a>(
         &'a mut self,
         buffer: &'a mut Vec<u8>,
-    ) -> bevy::asset::io::StackFuture<
-        'a,
-        std::io::Result<usize>,
-        { bevy::asset::io::STACK_FUTURE_SIZE },
-    > {
-        bevy::asset::io::StackFuture::from(async move {
+    ) -> StackFuture<'a, io::Result<usize>, STACK_FUTURE_SIZE> {
+        StackFuture::from(async move {
             let position = self.0.position();
             let bytes = self.0.get_ref();
             let start = position.min(bytes.len() as u64) as usize;
@@ -274,39 +292,57 @@ impl Reader for SharedReader {
         })
     }
 
-    fn seekable(
-        &mut self,
-    ) -> Result<&mut dyn bevy::asset::io::SeekableReader, bevy::asset::io::ReaderNotSeekableError>
-    {
+    fn seekable(&mut self) -> Result<&mut dyn SeekableReader, ReaderNotSeekableError> {
         Ok(self)
     }
 }
 
-impl AssetReader for Resident {
+#[derive(Clone, Deref)]
+pub(super) struct SceneReader {
+    #[deref]
+    resident: Resident,
+    preview: bool,
+}
+impl Resident {
+    pub(super) fn reader(&self, source: AssetSourceId) -> SceneReader {
+        SceneReader {
+            resident: self.clone_without_library(),
+            preview: source != AssetSourceId::Default,
+        }
+    }
+}
+impl AssetReader for SceneReader {
     async fn read<'a>(&'a self, path: &'a Path) -> Result<impl Reader + 'a, AssetReaderError> {
-        let key = path.to_string_lossy();
-        if key.contains('#') {
-            resonance_content::media::validate_name(&key)
+        let name = path.to_string_lossy();
+        let (preview, key) = if self.preview {
+            let (id, name) = name
+                .split_once('/')
+                .ok_or_else(|| AssetReaderError::NotFound(path.into()))?;
+            let id = id
+                .parse()
+                .map_err(|_| AssetReaderError::NotFound(path.into()))?;
+            (Some(id), name)
         } else {
-            resonance_content::validate_asset_path(&key)
+            (None, name.as_ref())
+        };
+        if key.contains('#') {
+            resonance_content::media::validate_name(key)
+        } else {
+            resonance_content::validate_asset_path(key)
         }
         .map_err(asset_error)?;
-        let bytes = self
-            .files
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|files| files.read_optional(&key));
-        if let Some(bytes) = bytes
-            .or_else(|| {
-                self.common
-                    .get()
-                    .and_then(|common| common.files.read_optional(&key))
-            })
-            .or_else(|| self.scoped_bytes(&key))
-        {
+        let bytes = if preview.is_some() {
+            self.scoped_bytes(key, preview)
+        } else {
+            self.files
+                .get()
+                .and_then(|files| files.read_optional(key))
+                .or_else(|| self.common.get()?.menu.files.read_optional(key))
+                .or_else(|| self.scoped_bytes(key, None))
+        };
+        if let Some(bytes) = bytes {
             self.memory_reads.fetch_add(1, Ordering::Relaxed);
-            return Ok(SharedReader::new(bytes));
+            return Ok(SharedReader(Cursor::new(bytes)));
         }
         self.unprepared_reads.fetch_add(1, Ordering::Relaxed);
         self.diagnostics
@@ -336,16 +372,10 @@ fn asset_error(error: anyhow::Error) -> AssetReaderError {
     AssetReaderError::Io(std::io::Error::other(format!("{error:#}")).into())
 }
 
-pub(super) fn install(app: &mut App, library: Option<&resonance_content::library::Library>) {
-    prefetch::install(app);
-    super::model_preview::register(app);
+pub(super) fn install(app: &mut App, library: Option<&Library>) {
     let resident = Resident {
         library: library.cloned(),
-        diagnostics: app
-            .world()
-            .get_resource::<super::diagnostics::Diagnostics>()
-            .map(|policy| policy.0.clone())
-            .unwrap_or_else(|| resonance_content::diagnostics::Diagnostics::new(true)),
+        diagnostics: crate::diagnostics::policy(app.world()),
         ..Default::default()
     };
     resident_source(app, &resident);
@@ -353,229 +383,169 @@ pub(super) fn install(app: &mut App, library: Option<&resonance_content::library
 }
 
 pub(super) fn resident_source(app: &mut App, resident: &Resident) {
-    let reader = resident.clone_without_library();
-    app.register_asset_source(
-        AssetSourceId::Default,
-        AssetSourceBuilder::new(move || {
-            Box::new(super::texture::Textures {
-                reader: Box::new(reader.clone()),
-            })
-        }),
-    );
+    for id in [AssetSourceId::Default, "preview".into()] {
+        let reader = resident.reader(id.clone());
+        app.register_asset_source(
+            id,
+            AssetSourceBuilder::new(move || {
+                Box::new(super::texture::Textures {
+                    reader: Box::new(reader.clone()),
+                })
+            }),
+        );
+    }
 }
 
+/// Return the worker error as data. Each caller joins all its parallel
+/// branches before checking the results in dependency order.
+pub(super) fn joined<T>(
+    task: std::thread::ScopedJoinHandle<'_, Result<T>>,
+    branch: &str,
+) -> Result<T> {
+    task.join()
+        .map_err(|_| anyhow::anyhow!("{branch} preparation panicked"))?
+}
+
+/// Workers can check cancellation without owning or modifying the stop flag.
+pub(super) use resonance_content::library::Cancelled;
+
 pub(super) type Pending = Task<super::new_game::Session>;
-pub(super) type BattlePending = Task<super::battle::Package>;
 #[derive(Resource)]
 pub(super) struct Task<T: Send + 'static> {
-    receiver: Mutex<mpsc::Receiver<Result<T>>>,
     cancelled: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
+    // Joining publishes the only result. No second completion channel can
+    // race the worker's retirement. A panic still goes to the crash log.
+    worker: Mutex<Option<JoinHandle<Result<T>>>>,
     pub started: Instant,
     name: String,
 }
 impl Pending {
-    pub fn start(
-        root: PathBuf,
-        checkpoint: Option<Vec<u8>>,
-        initial_preferences: Option<resonance_content::menu_data::CustomizeSettings>,
+    pub fn request(world: &World, checkpoint: Option<Vec<u8>>) -> Result<Self> {
+        let resident = world.resource::<Resident>();
+        let root = &world.resource::<crate::RunOptions>().assets;
+        let calendar_time = crate::saves::calendar_time(world);
+        if let Some(bytes) = checkpoint {
+            return Self::restore(root, resident, calendar_time, move || Ok(bytes));
+        }
+        let preferences = world
+            .get_resource::<crate::new_game::InitialPreferences>()
+            .map(|p| p.0.clone());
+        let library = resident.library(root)?;
+        Self::cached("New Game", resident, move |cache, diagnostics, stop| {
+            crate::new_game::FieldPackage::new_game(
+                &library,
+                preferences,
+                cache,
+                diagnostics,
+                stop,
+                calendar_time,
+            )
+        })
+    }
+
+    /// Read and validate a selected slot on its preparation worker. A stale
+    /// preview never supplies the bytes that enter the live session.
+    pub fn restore(
+        root: &Path,
         resident: &Resident,
+        calendar_time: Option<i64>,
+        read: impl FnOnce() -> Result<Vec<u8>> + Send + 'static,
     ) -> Result<Self> {
-        let library = resident.library(&root)?;
+        let library = resident.library(root)?;
         let resident = resident.clone();
         let diagnostics = resident.diagnostics.clone();
-        Self::spawn("session start / saved checkpoint", move |stop| {
-            use super::new_game::{Session, UnplayablePosition};
+        Self::spawn("saved checkpoint", move |cancelled| {
+            use super::new_game::{FieldPackage, Session, UnplayablePosition};
             use super::saves::SceneCheckpoint;
-            let cancelled = || stop.load(Ordering::Relaxed);
-            let Some(bytes) = checkpoint else {
-                return Session::capture_start(
-                    &library,
-                    None,
-                    initial_preferences,
-                    &mut resident.cache.lock().unwrap(),
-                    diagnostics,
-                    cancelled,
-                );
-            };
+            let bytes = read()?;
             let (_, mut saved) =
-                resonance_persistence::decode::<SceneCheckpoint>(&bytes)?.into_parts();
-            // Resolve saved keys before either scene gathers models or script dependencies.
+                resonance_formats::save::decode::<SceneCheckpoint>(&bytes)?.into_parts();
             saved.validate_location()?;
-            saved
-                .progress_mut()
-                .recover(resident.save_data(&root)?.as_ref())?;
             let mut cache = resident.cache.lock().unwrap();
-            if let SceneCheckpoint::Field(field) = &saved {
-                let fields =
-                    library.catalogue::<resonance_content::field::document::Definition>()?;
-                if fields.resolve(&field.field).is_ok() {
-                    match Session::capture_start(
-                        &library,
-                        Some(field.clone()),
-                        None,
-                        &mut cache,
-                        diagnostics.clone(),
-                        cancelled,
-                    ) {
-                        Err(error)
-                            if !field.starts_new_game_plus()
-                                && error.is::<UnplayablePosition>() =>
-                        {
-                            warn!("Returning to the world map from {}: {error:#}", field.field);
-                        }
-                        result => return result,
+            // A clear save must run the current setup script and Grade Shop.
+            // Only ordinary exploration saves can fall back to the world map.
+            if let SceneCheckpoint::Field(field) = &mut saved
+                && (field.starts_new_game_plus()
+                    || library
+                        .catalogue::<resonance_content::field::document::Definition>()?
+                        .resolve(&field.field)
+                        .is_ok())
+            {
+                match FieldPackage::capture_saved(
+                    &library,
+                    field,
+                    &mut cache,
+                    diagnostics.clone(),
+                    cancelled,
+                    calendar_time,
+                ) {
+                    Err(error)
+                        if !field.starts_new_game_plus() && error.is::<UnplayablePosition>() =>
+                    {
+                        warn!("Returning to the world map from {}: {error:#}", field.field);
                     }
-                } else {
+                    result => return result,
+                }
+            } else {
+                if let SceneCheckpoint::Field(field) = &saved {
                     warn!(
                         "Saved field {} is unavailable, returning to the world map",
                         field.field
                     );
                 }
+                // A failed field placement has already recovered its progress.
+                // Direct world entry needs the same check before selecting assets.
+                saved
+                    .progress_mut()
+                    .recover(resident.data_for(|| Ok(library.clone()))?.as_ref())?;
             }
-            let assets = saved.progress().assets()?.cloned().collect::<Vec<_>>();
-            let models = super::overworld::Package::required_models(
+            let progress = saved.progress();
+            let package = super::overworld::Selection::party(
                 &library,
-                &saved.progress().party,
-                &assets,
-            )?;
-            let package = Arc::new(super::overworld::Package::capture_for(
-                &library,
-                &mut cache,
-                None,
-                &assets,
-                &models,
-                cancelled,
-                diagnostics,
-            )?);
-            Session::load_world_prepared(package, saved, &mut cache, cancelled)
+                &progress.party,
+                progress.assets()?.cloned().collect(),
+            )?
+            .capture(&library, &mut cache, cancelled, diagnostics)?;
+            Session::load_world_prepared(package, saved, &mut cache, cancelled, calendar_time)
         })
     }
 }
 pub(super) type WorldPending = Task<super::overworld::Package>;
-impl WorldPending {
-    pub fn overworld(
-        library: resonance_content::library::Library,
+
+impl<T: Send + 'static> Task<T> {
+    pub(super) fn cached(
+        name: impl Into<String>,
         resident: &Resident,
-        cinematic: Option<resonance_content::overworld::document::cinematics::Key>,
-        assets: Vec<symphonia_script::authored::AssetReference>,
-        models: std::collections::BTreeSet<resonance_content::overworld::document::ModelKey>,
+        prepare: impl FnOnce(&mut Cache, Diagnostics, Cancelled<'_>) -> Result<T> + Send + 'static,
     ) -> Result<Self> {
         let cache = resident.cache.clone();
         let diagnostics = resident.diagnostics.clone();
-        Self::spawn("overworld", move |stop| {
-            let mut cache = cache.lock().unwrap();
-            super::overworld::Package::capture_for(
-                &library,
-                &mut cache,
-                cinematic.as_ref(),
-                &assets,
-                &models,
-                || stop.load(Ordering::Relaxed),
-                diagnostics,
-            )
+        Self::spawn(name, move |stop| {
+            prepare(&mut cache.lock().unwrap(), diagnostics, stop)
         })
     }
-}
-impl BattlePending {
-    pub fn battle(entry: super::battle::Entry, resident: &Resident) -> Result<Self> {
-        let cache = resident.cache.clone();
-        let diagnostics = resident.diagnostics.clone();
-        Self::spawn(
-            format!(
-                "battle {:?}; field {:?}; seed {}",
-                entry.setup, entry.options.field, entry.options.random_seed
-            ),
-            move |stop| {
-                let super::battle::Entry {
-                    mut snapshot,
-                    party,
-                    setup,
-                    options,
-                    data,
-                    menus,
-                    gameplay_random,
-                } = entry;
-                let mut cache = cache.lock().unwrap();
-                let entry_seed = options.random_seed;
-                let cancelled = || stop.load(Ordering::Relaxed);
-                let common = cache.common.get().and_then(|common| common.battle.clone());
-                let catalogue = match &common {
-                    Some(common) => common.audio.clone(),
-                    None => Arc::new(
-                        resonance_content::battle_audio::document::Catalogue::capture(
-                            &mut snapshot,
-                            &cancelled,
-                        )?,
-                    ),
-                };
-                let inputs = match &common {
-                    Some(common) => resonance_game::battle::encounter::Assets::capture_with_common(
-                        &mut snapshot,
-                        &menus,
-                        &data,
-                        &party,
-                        setup,
-                        diagnostics.clone(),
-                        &cancelled,
-                        common,
-                    )?,
-                    None => resonance_game::battle::encounter::Assets::capture(
-                        &mut snapshot,
-                        &menus,
-                        &data,
-                        &party,
-                        setup,
-                        diagnostics.clone(),
-                        &cancelled,
-                    )?,
-                };
-                let (mut assets, mut prepared, selected) =
-                    inputs.prepare_named(&menus, options, &catalogue)?;
-                let audio = super::battle_audio::Assets::capture_named(
-                    &catalogue,
-                    &selected,
-                    &mut snapshot,
-                    diagnostics.clone(),
-                    &mut cache.audio,
-                    &cancelled,
-                )?;
-                audio.install_defeat_voice_clocks(&mut prepared);
-                super::battle::capture_view_files(&mut snapshot)?;
-                assets.files = Files::from_snapshot(snapshot, cancelled, diagnostics)?;
-                let catalogue = assets.catalogue.clone();
-                // View retains its diagnostic and skip policy for an invalid stage.
-                let scenery_models = if assets.stage.validate().is_ok() {
-                    resonance_game::battle::stage::Model::load(&assets.files, &assets.stage)?
-                } else {
-                    Default::default()
-                };
-                Ok(super::battle::Package {
-                    assets: Arc::new(assets),
-                    scenery_models,
-                    prepared,
-                    audio,
-                    party,
-                    menus,
-                    data,
-                    catalogue,
-                    gameplay_random,
-                    entry_seed,
-                })
-            },
-        )
+    /// Extend the active snapshot on a worker, retaining the exact scene bytes.
+    pub(super) fn media(
+        name: impl Into<String>,
+        files: Arc<Files>,
+        missing: &'static str,
+        prepare: impl FnOnce(&mut Snapshot) -> Result<T> + Send + 'static,
+    ) -> Result<Self> {
+        let library = files.library().context(missing)?.clone();
+        Self::spawn(name, move |stop| {
+            let mut snapshot = library.prepare(files.diagnostics().clone(), stop);
+            snapshot.reuse(files)?;
+            prepare(&mut snapshot)
+        })
     }
-}
 
-impl<T: Send + 'static> Task<T> {
     pub(super) fn spawn(
         name: impl Into<String>,
-        job: impl FnOnce(Arc<AtomicBool>) -> Result<T> + Send + 'static,
+        job: impl FnOnce(Cancelled<'_>) -> Result<T> + Send + 'static,
     ) -> Result<Self> {
         let name = name.into();
         let worker_name = name.clone();
         info!(job = %name, "Starting background preparation");
-        let (send, receive) = mpsc::sync_channel(1);
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = cancelled.clone();
         let worker = std::thread::Builder::new()
@@ -583,70 +553,75 @@ impl<T: Send + 'static> Task<T> {
             .spawn(move || {
                 let _span = info_span!("scene_preparation", job = %worker_name).entered();
                 let started = Instant::now();
-                let result = job(stop.clone()).with_context(|| format!("preparing {worker_name}"));
+                let cancelled = || stop.load(Ordering::Acquire);
+                let result = job(&cancelled).with_context(|| format!("preparing {worker_name}"));
+                let elapsed_ms = started.elapsed().as_millis();
                 match &result {
-                    Ok(_) => info!(
-                        elapsed_ms = started.elapsed().as_millis(),
-                        "Preparation completed"
-                    ),
-                    Err(error) if stop.load(Ordering::Relaxed) => {
+                    Ok(_) => info!(elapsed_ms, "Preparation completed"),
+                    Err(error) if cancelled() => {
                         debug!("Preparation cancelled: {error:#}")
                     }
-                    Err(error) => error!(
-                        elapsed_ms = started.elapsed().as_millis(),
-                        "Preparation failed: {error:#}"
-                    ),
+                    Err(error) => error!(elapsed_ms, "Preparation failed: {error:#}"),
                 }
-                let _ = send.send(result);
+                result
             })?;
         Ok(Self {
-            receiver: Mutex::new(receive),
             cancelled,
-            worker: Some(worker),
+            worker: Mutex::new(Some(worker)),
             started: Instant::now(),
             name,
         })
     }
-    pub fn poll(&self) -> Result<Option<Result<T>>> {
-        match self.receiver.lock().unwrap().try_recv() {
-            Ok(value) => Ok(Some(value)),
-            Err(mpsc::TryRecvError::Empty) => Ok(None),
-            Err(error) => Err(error).with_context(|| format!("preparation worker for {} stopped after {:.3}s (possibly panicked; see crash report)", self.name, self.started.elapsed().as_secs_f64())),
-        }
+    /// The worker publishes one terminal result, including a failed join.
+    pub(super) fn result(&self) -> Option<Result<T>> {
+        let worker = self
+            .worker
+            .lock()
+            .unwrap()
+            .take_if(|job| job.is_finished())?;
+        Some(self.join(worker))
     }
 
     /// CPU preparation runs independently of application and render updates.
     pub fn is_running(&self) -> bool {
         self.worker
+            .lock()
+            .unwrap()
             .as_ref()
-            .is_some_and(|worker| !worker.is_finished())
+            .is_some_and(|job| !job.is_finished())
     }
-}
-impl<T: Send + 'static> Drop for Task<T> {
-    fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.worker.take()
-            && let Err(payload) = worker.join()
-        {
+
+    fn join(&self, worker: JoinHandle<Result<T>>) -> Result<T> {
+        worker.join().map_err(|payload| {
             let message = payload
                 .downcast_ref::<String>()
                 .map(String::as_str)
                 .or_else(|| payload.downcast_ref::<&str>().copied())
                 .unwrap_or("non-string panic payload");
             error!(job = %self.name, "Preparation worker panicked: {message}");
+            anyhow::anyhow!(
+                "preparation worker for {} stopped after {:.3}s (panicked: {message}; see crash report)",
+                self.name, self.started.elapsed().as_secs_f64()
+            )
+        })?
+    }
+}
+impl<T: Send + 'static> Drop for Task<T> {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.get_mut().unwrap().take() {
+            self.cancelled.store(true, Ordering::Release);
+            let _ = self.join(worker);
         }
     }
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct Transitions<'w> {
-    startup: startup::Status<'w>,
+    startup: Option<Res<'w, startup::Startup>>,
     title: Option<Res<'w, super::timing::Ready>>,
     context: super::TitleContext<'w>,
     request: Option<Res<'w, super::new_game::Request>>,
     language: Option<Res<'w, super::language::Pending>>,
-    pending: Option<Res<'w, Pending>>,
-    field: Option<Res<'w, FieldPending>>,
     title_return: Option<Res<'w, super::game_over::Returning>>,
 }
 
@@ -656,7 +631,7 @@ impl Transitions<'_> {
     pub(super) fn loading_assets(&self) -> bool {
         self.language.is_some()
             || self.title.as_ref().is_some_and(|ready| !ready.0)
-            || !self.startup.ready() && (self.request.is_some() || self.title.is_none())
+            || self.startup.is_some() && (self.request.is_some() || self.title.is_none())
             || self.context.waiting_for_language()
     }
 }
@@ -671,10 +646,8 @@ pub(super) fn black_hold(
     mut overlays: Query<&mut Camera, With<super::FieldOverlayCamera>>,
 ) {
     let transition = transitions.loading_assets()
-        || transitions.request.is_some()
-        || transitions.title_return.is_some()
-        || transitions.pending.is_some()
-        || transitions.field.is_some();
+        || transitions.request.as_ref().is_some_and(|r| r.hold())
+        || transitions.title_return.is_some();
     let field_loading =
         !resident.active.load(Ordering::Acquire) && session.is_some() && battle.is_none();
     // The overlay camera writes the composited field into the output material’s
@@ -694,7 +667,7 @@ pub(super) fn black_hold(
         }
     }
     let held = transition || field_loading && !retain;
-    let portal = transitions.startup.ready()
+    let portal = transitions.startup.is_none()
         && transitions.title_return.is_none()
         && session
             .as_ref()
@@ -721,18 +694,50 @@ mod tests {
         let retired = Arc::downgrade(&files);
         let loads = resident.scope(files);
         let ticket = loads.ticket();
-        assert!(!loads.complete());
+        let progress = loads.progress.clone();
+        assert!(!progress.complete());
         drop(loads);
         assert_eq!(
-            resident.scoped_bytes("late.bin").unwrap().as_ref(),
+            resident.scoped_bytes("late.bin", None).unwrap().as_ref(),
             b"captured"
         );
         drop(ticket);
+        assert!(progress.complete());
         assert!(retired.upgrade().is_none());
-        assert!(resident.scoped_bytes("late.bin").is_none());
+        assert!(resident.scoped_bytes("late.bin", None).is_none());
         let next = resident.scope(Arc::new(Files::default()));
         assert_eq!(resident.scopes.lock().unwrap().len(), 1);
         drop(next);
+    }
+
+    #[test]
+    fn concurrent_previews_do_not_share_same_named_images_or_read_from_the_live_scene() {
+        let resident = Resident::default();
+        let reader = resident.reader("preview".into());
+        let image = "models/test/palette.ktx2";
+        let snapshot = |byte| {
+            let mut files = Files::default();
+            files.insert(image.into(), Arc::from([byte]));
+            Arc::new(files)
+        };
+        resident.files.install(snapshot(1));
+        let (old, first) = resident.preview(snapshot(2));
+        let ticket = old.ticket();
+        drop(old);
+        let (_new, second) = resident.preview(snapshot(3));
+        let read = |address: bevy::asset::AssetPath| {
+            bevy::tasks::block_on(async {
+                let mut file = reader.read(address.path()).await.ok()?;
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).await.ok()?;
+                Some(bytes)
+            })
+        };
+        assert_eq!(read(first(image)), Some(vec![2]));
+        assert_eq!(read(second(image)), Some(vec![3]));
+        drop(ticket);
+        assert!(read(first(image)).is_none());
+        assert_eq!(read(second(image)), Some(vec![3]));
     }
 
     use super::*;
@@ -740,41 +745,25 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn failed_preparation_keeps_job_identity_and_cause() {
-        let task = Task::<()>::spawn("field 332", |_| {
-            Err(anyhow::anyhow!("missing mesh dragon.glb"))
-        })
-        .unwrap();
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if let Some(result) = task.poll().unwrap() {
-                let error = format!("{:#}", result.unwrap_err());
-                assert!(error.contains("field 332"), "{error}");
-                assert!(error.contains("missing mesh dragon.glb"), "{error}");
-                break;
-            }
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
+    fn stopped_workers_report_job_identity_and_cause() -> Result<()> {
+        for (name, panic, reason) in [
+            ("field 332", false, "missing mesh dragon.glb"),
+            ("battle formation 77", true, "stopped"),
+        ] {
+            let task = Task::<()>::spawn(name, move |_| {
+                assert!(!panic, "broken battle preparation");
+                anyhow::bail!("missing mesh dragon.glb")
+            })?;
+            let error = crate::test_support::until(5, 1, "worker timeout", || Ok(task.result()))?
+                .unwrap_err();
+            assert!(!task.is_running() && task.result().is_none());
+            let message = format!("{error:#}");
+            assert!(
+                message.contains(name) && message.contains(reason),
+                "{message}"
+            );
         }
-    }
-
-    #[test]
-    fn panicked_preparation_identifies_the_failed_job() {
-        let task = Task::<()>::spawn("battle formation 77", |_| {
-            panic!("broken battle preparation")
-        })
-        .unwrap();
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if let Err(error) = task.poll() {
-                let error = format!("{error:#}");
-                assert!(error.contains("battle formation 77"), "{error}");
-                assert!(error.contains("stopped"), "{error}");
-                break;
-            }
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        Ok(())
     }
 
     #[test]
@@ -786,7 +775,8 @@ mod tests {
             let reader = Resident {
                 diagnostics: diagnostics.clone(),
                 ..Default::default()
-            };
+            }
+            .reader(AssetSourceId::Default);
             assert!(
                 bevy::tasks::block_on(AssetReader::read(&reader, Path::new("extra.bin"))).is_err()
             );
@@ -797,10 +787,11 @@ mod tests {
             let reader = Resident {
                 diagnostics: diagnostics.clone(),
                 ..Default::default()
-            };
+            }
+            .reader(AssetSourceId::Default);
             let mut files = Files::default();
             files.insert("prepared.bin".into(), Arc::from(b"verified".as_slice()));
-            *reader.files.write().unwrap() = Some(Arc::new(files));
+            reader.files.install(Arc::new(files));
             reader.active.store(true, Ordering::Release);
             let mut memory =
                 bevy::tasks::block_on(AssetReader::read(&reader, Path::new("prepared.bin")))

@@ -1,13 +1,8 @@
 //! Materialize one editable file from the selected library. The game itself
 //! reads the original bank and never needs these standalone copies.
-use crate::{
-    animation::Bank,
-    library::{Library, StreamReader},
-    localization,
-    preparation::{ASSET_LIMIT, JSON_LIMIT},
-};
-use anyhow::{Context, Result, ensure};
-use resonance_asset_writer::{flac, texture};
+use crate::prelude::*;
+use crate::{animation::Bank, library::StreamReader, localization};
+use resonance_formats::{flac, texture};
 use std::io::Cursor;
 
 mod glb;
@@ -17,19 +12,18 @@ pub(crate) use glb::clip;
 pub fn index_glb(bank: &str, path: &str) -> Result<Vec<u8>> {
     let source = super::Binding::file(path);
     source.validate()?;
-    ensure!(source.extension() == "glb", "expected a GLB in _packed/");
+    (source.extension() == "glb").require("expected a GLB in _packed/")?;
     let root = crate::library::Source::directory(std::path::Path::new("."))?;
-    let clips = Bank::parse(&root.read_media(path)?)?;
+    let clips = Bank::parse(root.read_media(path)?)?;
     let mut members = std::collections::BTreeMap::new();
     let mut spellings = std::collections::HashSet::new();
     for clip in clips.clip_names() {
         let name = format!("{bank}#{clip}");
         super::validate_name(&name)
             .with_context(|| format!("invalid bank or clip name {name:?}"))?;
-        ensure!(
-            spellings.insert(clip.to_ascii_lowercase()),
-            "case-conflicting clip {clip}"
-        );
+        spellings
+            .insert(clip.to_ascii_lowercase())
+            .require_with(|| format!("case-conflicting clip {clip}"))?;
         members.insert(
             name,
             super::Binding {
@@ -38,11 +32,8 @@ pub fn index_glb(bank: &str, path: &str) -> Result<Vec<u8>> {
             },
         );
     }
-    ensure!(
-        !members.is_empty(),
-        "name the animation before indexing {path}"
-    );
-    Ok(resonance_asset_writer::json::encode(&members)?)
+    (!members.is_empty()).require_with(|| format!("name the animation before indexing {path}"))?;
+    Ok(resonance_formats::json::encode(&members)?)
 }
 
 /// Keep the exported changes and the exact properties they replace together.
@@ -74,7 +65,7 @@ pub(crate) fn translation(selected: &Library, name: &str) -> Result<Translation>
         properties.push(path);
     }
     Ok(Translation {
-        bytes: resonance_asset_writer::json::encode(&changes)?.into(),
+        bytes: resonance_formats::json::encode(&changes)?.into(),
         properties,
     })
 }
@@ -93,7 +84,7 @@ pub(crate) fn document(library: &Library, name: &str) -> Result<StreamReader> {
     } else {
         serde_json::from_slice(&bytes)?
     };
-    let output = resonance_asset_writer::json::to_vec(&value)?;
+    let output = resonance_formats::json::to_vec(&value)?;
     // Whitespace alone must not make a valid document too large to reimport.
     Ok(StreamReader::from_bytes(if output.len() <= JSON_LIMIT {
         output.into()
@@ -111,7 +102,7 @@ pub(crate) fn media(
     roles: &std::collections::BTreeSet<super::links::Role>,
 ) -> Result<StreamReader> {
     if let Some(clock) = entry.silence() {
-        clock.validate()?;
+        clock.validate_speech()?;
         let mut output = Cursor::new(Vec::new());
         let mut writer = flac::Writer::new(&mut output, clock.channels, clock.sample_rate)?;
         let mut frames = clock.frames as usize;

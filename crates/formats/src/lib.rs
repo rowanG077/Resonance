@@ -1,13 +1,25 @@
-//! Package metadata shared by the loader, importer and mod catalogue.
+//! Shared file formats. The website needs only JSONC, manifests and package paths.
 use anyhow::{Result, ensure};
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "flac-encode")]
+pub mod flac;
+#[cfg(feature = "media")]
+pub mod gltf;
+#[cfg(feature = "media")]
+pub mod gpu;
 pub mod json;
+#[cfg(feature = "media")]
+pub mod ktx2;
 mod paths;
+#[cfg(feature = "saves")]
+pub mod save;
+#[cfg(feature = "media")]
+pub mod texture;
 pub use paths::{
-    PackageEntry, PackageInventory, loose_path, split_language, validate_asset_path,
-    validate_media_name, validate_path,
+    PackageEntry, PackageInventory, document_patch_target, loose_path, split_language,
+    validate_asset_path, validate_media_name, validate_path,
 };
 
 pub const MANIFEST: &str = "mod.jsonc";

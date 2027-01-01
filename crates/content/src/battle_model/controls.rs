@@ -1,17 +1,11 @@
 //! Editable appearance controls, independent of the source release's storage.
-use serde::{Deserialize, Serialize};
+use crate::prelude::*;
 use std::num::NonZeroU16;
 
-#[derive(
-    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, Default, PartialEq)]
 pub struct AttachmentAnimation {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary: Option<AttachmentTextureAnimation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub independent: Option<AttachmentTextureAnimation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect_every_ticks: Option<NonZeroU16>,
 }
 
@@ -20,8 +14,31 @@ impl AttachmentAnimation {
         self.primary.is_none() && self.independent.is_none() && self.effect_every_ticks.is_none()
     }
 
+    /// Resolve once while admitting a field or battle attachment. The runtime
+    /// sees an explicit atlas order, including for a sequential source atlas.
+    pub fn bind(
+        controls: Option<&Self>,
+        scene: &crate::ScenePart,
+        independent: bool,
+    ) -> Result<Option<AttachmentTextureAnimation>> {
+        let Some(mut channel) = controls
+            .and_then(|c| c.texture_for_layer(scene, independent))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        if let AttachmentTextureAnimation::Atlas { rows, frames, .. } = &mut channel
+            && frames.is_empty()
+        {
+            frames.extend(0..*rows);
+        }
+        let texture = channel.validate()?;
+        (texture < scene.textures.len()).require("weapon texture animation binding is missing")?;
+        Ok(Some(channel))
+    }
+
     /// Shared rig layers inherit controls unless they only draw a constant-color outline.
-    pub fn texture_for_layer(
+    fn texture_for_layer(
         &self,
         scene: &crate::ScenePart,
         independent: bool,
@@ -41,8 +58,7 @@ impl AttachmentAnimation {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(sparse(frames), kind, strict, PartialEq)]
 pub enum AttachmentTextureAnimation {
     Scroll {
         #[serde(default, skip_serializing_if = "zero")]
@@ -58,9 +74,102 @@ pub enum AttachmentTextureAnimation {
         rows: u8,
         ticks_per_frame: NonZeroU16,
         /// When omitted, visit every row in order, starting at zero.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         frames: Vec<u8>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeaponTextureFrame {
+    pub texture: usize,
+    pub offset: [f32; 2],
+    /// Unwrapped milli-UV position for interpolating between combat updates.
+    pub scroll_position: Option<[i64; 2]>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl AttachmentTextureAnimation {
+    pub fn scroll(texture: u16, offset_milli_uv: [i16; 2], step_milli_uv: [i16; 2]) -> Self {
+        Self::Scroll {
+            texture,
+            offset_milli_uv,
+            step_milli_uv,
+        }
+    }
+
+    pub fn atlas(texture: u16, rows: u8, ticks: u16, frames: impl IntoIterator<Item = u8>) -> Self {
+        Self::Atlas {
+            texture,
+            rows,
+            ticks_per_frame: NonZeroU16::new(ticks).unwrap(),
+            frames: frames.into_iter().collect(),
+        }
+    }
+}
+
+impl AttachmentTextureAnimation {
+    /// Check a prepared channel, including ones supplied directly by gameplay.
+    pub fn validate(&self) -> Result<usize> {
+        let texture = match self {
+            Self::Scroll {
+                texture,
+                step_milli_uv,
+                offset_milli_uv,
+            } => {
+                (offset_milli_uv.iter().all(|v| (-999..=999).contains(v))
+                    && step_milli_uv.iter().all(|v| (-1000..=1000).contains(v)))
+                .require("invalid weapon texture scroll")?;
+                texture
+            }
+            Self::Atlas {
+                texture,
+                rows,
+                frames,
+                ..
+            } => {
+                (*rows > 0 && !frames.is_empty() && frames.iter().all(|row| row < rows))
+                    .require("invalid weapon texture atlas")?;
+                texture
+            }
+        };
+        Ok(usize::from(*texture))
+    }
+
+    /// The field interpolates between ticks. Battle records integer positions
+    /// and applies interpolation to the published pair of frames.
+    pub fn sample(&self, age: u64, fraction: f32) -> WeaponTextureFrame {
+        match *self {
+            Self::Scroll {
+                texture,
+                offset_milli_uv: initial,
+                step_milli_uv: step,
+            } => {
+                let position = std::array::from_fn(|i| {
+                    i64::from(initial[i]) + age as i64 * i64::from(step[i])
+                });
+                WeaponTextureFrame {
+                    texture: usize::from(texture),
+                    offset: std::array::from_fn(|i| {
+                        (position[i] % 1000) as f32 / 1000. + f32::from(step[i]) * fraction / 1000.
+                    }),
+                    scroll_position: Some(position),
+                }
+            }
+            Self::Atlas {
+                texture,
+                rows,
+                ticks_per_frame,
+                ref frames,
+            } => {
+                let frame = age / u64::from(ticks_per_frame.get());
+                let row = frames[(frame % frames.len() as u64) as usize];
+                WeaponTextureFrame {
+                    texture: usize::from(texture),
+                    offset: [0., f32::from(row) / f32::from(rows)],
+                    scroll_position: None,
+                }
+            }
+        }
+    }
 }
 
 /// Prepared ribbon endpoints follow the explicit joint order in the document.
@@ -71,21 +180,17 @@ pub struct Trail {
 }
 
 /// Blade ribbon appearance; history and visibility belong to combat.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse(smooth, fixed_variant), omit_none, strict, Copy, PartialEq)]
 pub struct TrailMaterial {
     /// Sample curves densely with continuous UVs. An untextured, two-point
     /// blade uses a soft gradient with a glint at the second endpoint.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub smooth: bool,
     /// Keep the authored color and palette during arte highlights and enchantments.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fixed_variant: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture: Option<TrailTexture>,
     #[serde(default, skip_serializing_if = "zero")]
     pub palette: u8,
-    #[serde(default = "additive", skip_serializing_if = "is_additive")]
+    #[initial(true)]
     pub additive: bool,
     /// Linear RGB multipliers; 1.0 is full intensity, values above 1.0 brighten.
     pub color: [f32; 3],
@@ -94,9 +199,7 @@ pub struct TrailMaterial {
     pub uv: [i16; 4],
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Copy, PartialEq, Eq)]
 #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TrailTexture {
     Common {
@@ -118,12 +221,6 @@ fn origin(value: &[i16; 2]) -> bool {
 fn empty_rectangle(value: &[i16; 4]) -> bool {
     *value == [0; 4]
 }
-fn additive() -> bool {
-    true
-}
-fn is_additive(value: &bool) -> bool {
-    *value
-}
 
 #[cfg(test)]
 mod layer_tests {
@@ -133,14 +230,10 @@ mod layer_tests {
     fn constant_color_outlines_skip_only_inherited_texture_controls() {
         let mut scene: crate::ScenePart = serde_json::from_value(serde_json::json!({
             "mesh":"outline.glb", "outline_color":[0,0,0,127],
-            "materials":[{"meshes":[0]}]
+            "materials":[{"draw_order":0}]
         }))
         .unwrap();
-        let scroll = AttachmentTextureAnimation::Scroll {
-            texture: 0,
-            step_milli_uv: [0, 20],
-            offset_milli_uv: [0; 2],
-        };
+        let scroll = AttachmentTextureAnimation::scroll(0, [0; 2], [0, 20]);
         let controls = AttachmentAnimation {
             primary: Some(scroll.clone()),
             independent: Some(scroll.clone()),

@@ -1,18 +1,27 @@
 use crate::pair::file_hash as hash;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use hound::{SampleFormat, WavReader};
+use resonance_content::Required;
+#[cfg(test)]
+use resonance_content::observe;
 use serde::{Deserialize, Serialize};
 use std::{fs::File, io::BufReader, path::Path};
 
 pub(crate) mod gaps;
 
-#[derive(Deserialize, Serialize)]
+#[derive(clap::Args, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Window {
+    #[arg(long)]
     pub reference_start_frame: u32,
+    #[arg(long)]
     pub actual_start_frame: u32,
+    #[arg(long)]
     pub frames: u32,
+    /// Absolute error in signed 16-bit PCM units.
+    #[arg(long, default_value_t = 0.)]
     pub tolerance: f64,
+    #[arg(long, default_value_t = 0.)]
     pub max_changed_fraction: f64,
 }
 
@@ -55,40 +64,29 @@ pub(super) fn compare(
     baseline: Option<&Path>,
     window: &Window,
 ) -> Result<Report> {
-    ensure!(
-        window.frames > 0
-            && window.tolerance.is_finite()
-            && window.tolerance >= 0.
-            && (0.0..=1.0).contains(&window.max_changed_fraction),
-        "invalid audio comparison window or tolerance"
-    );
+    (window.frames > 0
+        && window.tolerance.is_finite()
+        && window.tolerance >= 0.
+        && (0.0..=1.0).contains(&window.max_changed_fraction))
+    .require("invalid audio comparison window or tolerance")?;
     let mut a = WavReader::open(reference)?;
     let mut b = WavReader::open(actual)?;
     let mut baseline_wave = baseline.map(WavReader::open).transpose()?;
     let spec = a.spec();
-    ensure!(
-        spec.sample_rate == b.spec().sample_rate && spec.channels == b.spec().channels,
-        "audio formats disagree; comparison never silently resamples or remixes"
-    );
-    ensure!(
-        u64::from(window.reference_start_frame) + u64::from(window.frames)
-            <= u64::from(a.duration())
-            && u64::from(window.actual_start_frame) + u64::from(window.frames)
-                <= u64::from(b.duration()),
-        "audio comparison window extends beyond recording"
-    );
+    (spec.sample_rate == b.spec().sample_rate && spec.channels == b.spec().channels)
+        .require("audio formats disagree; comparison never silently resamples or remixes")?;
+    (u64::from(window.reference_start_frame) + u64::from(window.frames) <= u64::from(a.duration())
+        && u64::from(window.actual_start_frame) + u64::from(window.frames)
+            <= u64::from(b.duration()))
+    .require("audio comparison window extends beyond recording")?;
     a.seek(window.reference_start_frame)?;
     b.seek(window.actual_start_frame)?;
     if let Some(wave) = &mut baseline_wave {
-        ensure!(
-            wave.spec().sample_rate == spec.sample_rate && wave.spec().channels == spec.channels,
-            "baseline audio format disagrees with reference"
-        );
-        ensure!(
-            u64::from(window.reference_start_frame) + u64::from(window.frames)
-                <= u64::from(wave.duration()),
-            "baseline comparison window extends beyond recording"
-        );
+        (wave.spec().sample_rate == spec.sample_rate && wave.spec().channels == spec.channels)
+            .require("baseline audio format disagrees with reference")?;
+        (u64::from(window.reference_start_frame) + u64::from(window.frames)
+            <= u64::from(wave.duration()))
+        .require("baseline comparison window extends beyond recording")?;
         wave.seek(window.reference_start_frame)?;
     }
     let mut a = samples(&mut a);
@@ -102,7 +100,7 @@ pub(super) fn compare(
             a -= samples.next().context("truncated baseline audio")??;
         }
         let b = b.next().context("truncated actual audio")??;
-        ensure!(a.is_finite() && b.is_finite(), "nonfinite PCM sample");
+        (a.is_finite() && b.is_finite()).require("nonfinite PCM sample")?;
         let error = (a - b).abs();
         changed += u64::from(error > window.tolerance);
         total += error;
@@ -154,8 +152,7 @@ mod tests {
         assert!(compare(&path, &path, None, &window).unwrap().passed);
         window.frames = 2;
         let report = compare(&path, &path, None, &window).unwrap();
-        assert!(!report.passed);
-        assert_eq!(report.changed_samples, 2);
+        observe!(!report.passed, report.changed_samples => 2);
         window.frames = 3;
         assert!(compare(&path, &path, None, &window).is_err());
         let _ = std::fs::remove_file(path);
@@ -195,11 +192,7 @@ mod tests {
         };
         assert!(!compare(&reference, &actual, None, &window).unwrap().passed);
         let report = compare(&reference, &actual, Some(&baseline), &window).unwrap();
-        assert!(report.passed);
-        assert_eq!(
-            report.reference_baseline_sha256,
-            Some(hash(&baseline).unwrap())
-        );
+        observe!(report.passed, report.reference_baseline_sha256 => Some(hash(&baseline).unwrap()));
         hound::WavWriter::create(&baseline, spec)
             .unwrap()
             .finalize()

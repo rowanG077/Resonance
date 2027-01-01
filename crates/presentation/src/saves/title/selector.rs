@@ -6,14 +6,14 @@ use resonance_game::{
     MenuInput, TitleSession,
     field::FieldInput,
     menu::{
-        MenuAction,
-        script::{Catalog, TitleController, UiState},
+        Menu as ScriptMenu, MenuAction,
+        script::{Catalog, Frame, UiState},
     },
 };
 use std::sync::Arc;
 
 #[derive(Clone, Resource, Deref, DerefMut)]
-pub(crate) struct Selector(TitleController);
+pub(crate) struct Selector(Box<ScriptMenu>);
 
 fn buttons(input: MenuInput) -> Buttons {
     Buttons::default()
@@ -24,7 +24,14 @@ fn buttons(input: MenuInput) -> Buttons {
 
 impl Selector {
     pub(crate) fn open(catalog: Arc<Catalog>, session: TitleSession, ui: UiState) -> Result<Self> {
-        TitleController::open(catalog, session, ui).map(Self)
+        ScriptMenu::open_title(catalog, session, ui).map(Self)
+    }
+
+    pub(crate) fn ui(&self) -> &UiState {
+        &self.0.ui
+    }
+    pub(crate) fn frame(&self) -> Option<&Frame> {
+        self.0.script_frame()
     }
 
     /// Only inline UI commands require the shared overlay. The paint pass
@@ -67,6 +74,6 @@ impl Selector {
             ],
             ..controls
         };
-        self.0.advance(state, input, sample, action)
+        self.0.advance_title(state, input, sample, action)
     }
 }

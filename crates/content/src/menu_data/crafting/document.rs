@@ -1,23 +1,14 @@
 use super::*;
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Document {
     pub labels: Labels,
 }
 impl Document {
-    pub fn prepare(&self, files: &crate::prepared::Files) -> Result<Data> {
+    pub fn prepare(&self, library: &Library) -> Result<Data> {
         Ok(Data {
             labels: self.labels.clone(),
-            recipes: files
-                .catalogue::<Recipe>()?
-                .iter()
-                .map(|(key, recipe)| (key.clone(), recipe.clone()))
-                .collect(),
-            vendors: files
-                .catalogue::<Vendor>()?
-                .iter()
-                .map(|(key, vendor)| (key.clone(), vendor.clone()))
-                .collect(),
+            recipes: library.catalogue::<Recipe>()?.clone(),
+            vendors: library.catalogue::<Vendor>()?.clone(),
         })
     }
 }

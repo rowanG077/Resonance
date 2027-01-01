@@ -3,7 +3,7 @@ use anyhow::{Result, ensure};
 use std::collections::VecDeque;
 
 mod parameters;
-pub use parameters::{Buses, Parameters, optional};
+pub use parameters::{Buses, Parameters, Presets};
 
 // Leave time for any queued input, including a delay from a previous preset.
 const MAX_PREDELAY_SECONDS: f32 = 0.1;
@@ -14,93 +14,62 @@ const AUXILIARY_RETURN_FRAMES: usize = 2 * crate::BLOCK_FRAMES;
 
 /// Parameters: coloration, mix, decay seconds, damping, pre-delay seconds.
 pub fn validate_parameters(parameters: [f32; 5]) -> Result<()> {
-    for (value, (min, max)) in parameters.into_iter().zip([
-        (0.0, 1.0),
-        (0.0, 1.0),
-        (0.01, 10.0),
-        (0.0, 1.0),
-        (0.0, MAX_PREDELAY_SECONDS),
-    ]) {
-        ensure!(
-            value.is_finite() && (min..=max).contains(&value),
-            "invalid standard-reverb parameter"
-        );
-    }
+    ensure!(valid(parameters), "invalid standard-reverb parameter");
     Ok(())
 }
 
-struct Delay {
-    data: Vec<f32>,
-    write: usize,
-    read: usize,
-    last: f32,
+fn valid([coloration, mix, decay, damping, predelay]: [f32; 5]) -> bool {
+    [coloration, mix, damping]
+        .into_iter()
+        .all(crate::volume::normalized)
+        && (0.01..=10.).contains(&decay)
+        && (0.0..=MAX_PREDELAY_SECONDS).contains(&predelay)
 }
 
+type Stereo = [f32; 2];
+
+// The two channels have identical delay lengths and advance together. The
+// previous tap participates in feedback before the next tap is read.
+struct Delay {
+    ring: VecDeque<Stereo>,
+    last: Stereo,
+}
 impl Delay {
-    fn new(delay: usize) -> Self {
+    fn new(frames: usize) -> Self {
         Self {
-            data: vec![0.0; delay + 2],
-            write: 0,
-            read: 2,
-            last: 0.0,
+            ring: vec![[0.; 2]; frames].into(),
+            last: [0.; 2],
         }
     }
-    fn advance(&mut self, input: f32) {
-        self.data[self.write] = input;
-        self.last = self.data[self.read];
-        self.write = (self.write + 1) % self.data.len();
-        self.read = (self.read + 1) % self.data.len();
+
+    fn feedback(&mut self, input: Stereo, gain: f32) -> Stereo {
+        let value = std::array::from_fn(|i| gain.mul_add(self.last[i], input[i]));
+        self.last = self.ring.pop_front().unwrap();
+        self.ring.push_back(value);
+        value
     }
-    fn comb(&mut self, input: f32, coefficient: f32) -> f32 {
-        self.advance(coefficient.mul_add(self.last, input));
-        self.last
-    }
-    fn all_pass(&mut self, input: f32, coefficient: f32) -> f32 {
-        let value = coefficient.mul_add(self.last, input);
+
+    fn all_pass(&mut self, input: Stereo, gain: f32) -> Stereo {
+        let old = self.last;
+        let value = self.feedback(input, gain);
         // At unity feedback this filter is exactly a sign inversion. Avoid
         // cancellation between large retained values when rendering tiny input.
-        let output = if coefficient == 1. {
-            -input
+        if gain == 1. {
+            input.map(|v| -v)
         } else {
-            (-coefficient).mul_add(value, self.last)
-        };
-        self.advance(value);
-        output
-    }
-}
-
-struct Channel {
-    comb: [Delay; 2],
-    all_pass: [Delay; 2],
-    low_pass: f32,
-    pending: VecDeque<f32>,
-}
-
-impl Channel {
-    fn new() -> Self {
-        Self {
-            comb: COMB_DELAYS.map(Delay::new),
-            all_pass: [Delay::new(433), Delay::new(149)],
-            low_pass: 0.0,
-            pending: VecDeque::new(),
+            std::array::from_fn(|i| (-gain).mul_add(value[i], old[i]))
         }
-    }
-
-    fn clear(&mut self) {
-        for delay in self.comb.iter_mut().chain(&mut self.all_pass) {
-            delay.data.fill(0.);
-            delay.last = 0.;
-        }
-        self.low_pass = 0.;
-        self.pending.clear();
     }
 }
 
 pub struct StandardReverb {
-    channels: [Channel; 2],
+    comb: [Delay; 2],
+    all_pass: [Delay; 2],
+    low_pass: Stereo,
+    pending: VecDeque<Stereo>,
     pre_delay: usize,
     coefficients: [f32; 2],
-    coloration: f32,
+    parameters: Parameters,
     damping: f32,
     wet: f32,
     dry: f32,
@@ -113,8 +82,7 @@ pub struct StandardReverb {
 pub struct Studio {
     effects: [StandardReverb; 2],
     returns: VecDeque<[i64; 2]>,
-    music_reverb: [f32; 5],
-    sound_parameters: [f32; 5],
+    return_tail: usize,
 }
 impl Studio {
     pub fn new(parameters: [[f32; 5]; 2]) -> Result<Self> {
@@ -124,26 +92,23 @@ impl Studio {
                 StandardReverb::new(parameters[1])?,
             ],
             returns: vec![[0; 2]; AUXILIARY_RETURN_FRAMES].into(),
-            music_reverb: parameters[0],
-            sound_parameters: parameters[1],
+            return_tail: 0,
         })
     }
     pub fn music_reverb(&self) -> [f32; 5] {
-        self.music_reverb
+        self.effects[0].parameters.into()
     }
 
     /// No effect has a remaining audible tail. Dry input is never retained.
     pub fn is_silent(&self) -> bool {
-        self.effects.iter().all(|effect| effect.remaining == 0)
-            && self.returns.iter().all(|frame| *frame == [0; 2])
+        self.return_tail == 0 && self.effects.iter().all(|effect| effect.remaining == 0)
     }
 
     /// Apply a preset without interrupting the existing effect tail.
     pub fn set_music_reverb(&mut self, parameters: [f32; 5]) -> Result<()> {
-        if self.music_reverb != parameters {
+        if self.music_reverb() != parameters {
             validate_parameters(parameters)?;
             self.effects[0].configure(parameters);
-            self.music_reverb = parameters;
         }
         Ok(())
     }
@@ -155,21 +120,23 @@ impl Studio {
             3 => [0.3, 0.6, 4.0, 0.4, 0.08],
             _ => [1.0, 0.5, 1.0, 0.8, 0.01],
         };
-        if self.sound_parameters != parameters {
+        if self.effects[1].parameters != parameters.into() {
             self.effects[1] = StandardReverb::new(parameters)?;
-            self.sound_parameters = parameters;
         }
         Ok(())
     }
 
     pub fn process(&mut self, buses: [[i32; 2]; 3]) -> [i32; 2] {
         let returned = self.returns.pop_front().unwrap();
-        let mut next = [0i64; 2];
-        for (effect, bus) in self.effects.iter_mut().zip(&buses[1..]) {
-            for (channel, sample) in next.iter_mut().zip(effect.process(*bus)) {
-                *channel += i64::from(sample);
-            }
-        }
+        let a = self.effects[0].process(buses[1]);
+        let b = self.effects[1].process(buses[2]);
+        let next = std::array::from_fn(|i| i64::from(a[i]) + i64::from(b[i]));
+        // Track the last nonzero return without scanning the delay line each frame.
+        self.return_tail = if next == [0; 2] {
+            self.return_tail.saturating_sub(1)
+        } else {
+            AUXILIARY_RETURN_FRAMES
+        };
         self.returns.push_back(next);
         std::array::from_fn(|channel| {
             (i64::from(buses[0][channel]) + returned[channel])
@@ -183,10 +150,13 @@ impl StandardReverb {
     pub fn new(parameters: [f32; 5]) -> Result<Self> {
         validate_parameters(parameters)?;
         let mut effect = Self {
-            channels: std::array::from_fn(|_| Channel::new()),
+            comb: COMB_DELAYS.map(Delay::new),
+            all_pass: [433, 149].map(Delay::new),
+            low_pass: [0.; 2],
+            pending: VecDeque::new(),
             pre_delay: 0,
             coefficients: [0.; 2],
-            coloration: 0.,
+            parameters: parameters.into(),
             damping: 0.,
             wet: 0.,
             dry: 0.,
@@ -198,12 +168,12 @@ impl StandardReverb {
     }
 
     fn configure(&mut self, parameters: [f32; 5]) {
-        let [coloration, mix, time, damping, pre_delay] = parameters;
+        self.parameters = parameters.into();
+        let [_, mix, time, damping, pre_delay] = parameters;
         // Queued input keeps its arrival frame. Only new input uses this delay.
         self.pre_delay = (crate::SOURCE_RATE as f32 * pre_delay) as usize;
         self.coefficients = COMB_DELAYS
             .map(|delay| 10.0f32.powf(-3. * delay as f32 / (crate::SOURCE_RATE as f32 * time)));
-        self.coloration = coloration;
         self.damping = 1.0 - (0.05 + 0.8 * damping.max(0.05));
         self.wet = mix * 0.6;
         self.dry = 0.6 - self.wet;
@@ -214,13 +184,19 @@ impl StandardReverb {
             + TAIL_FADE_FRAMES;
         if self.wet == 0. {
             self.clear();
+        } else if self.pending.len() <= self.pre_delay {
+            self.pending
+                .reserve(self.pre_delay + 1 - self.pending.len());
         }
     }
 
     fn clear(&mut self) {
-        for channel in &mut self.channels {
-            channel.clear();
+        for delay in self.comb.iter_mut().chain(&mut self.all_pass) {
+            delay.ring.iter_mut().for_each(|v| *v = [0.; 2]);
+            delay.last = [0.; 2];
         }
+        self.low_pass = [0.; 2];
+        self.pending.clear();
         self.remaining = 0;
     }
 
@@ -237,25 +213,24 @@ impl StandardReverb {
         }
         let fade = (self.remaining as f32 / TAIL_FADE_FRAMES as f32).min(1.);
         let wet = self.wet * fade * fade;
-        let mut next = [0; 2];
-        for (index, channel) in self.channels.iter_mut().enumerate() {
-            let sample = input[index] as f32;
-            let mut delayed = channel.pending.pop_front().unwrap_or(0.);
-            if self.pre_delay == 0 {
-                delayed += sample;
-            } else {
-                if channel.pending.len() < self.pre_delay {
-                    channel.pending.resize(self.pre_delay, 0.);
-                }
-                channel.pending[self.pre_delay - 1] += sample;
-            }
-            let comb = channel.comb[0].comb(delayed, self.coefficients[0])
-                + channel.comb[1].comb(delayed, self.coefficients[1]);
-            let low_pass = channel.all_pass[0].all_pass(comb, self.coloration) * 0.3;
-            channel.low_pass = self.damping.mul_add(channel.low_pass, low_pass);
-            let filtered = channel.all_pass[1].all_pass(channel.low_pass, self.coloration);
-            next[index] = wet.mul_add(filtered, self.dry * sample) as i32;
+        let dry = input.map(|v| v as f32);
+        // Index zero is due now, even when changing to a zero-delay preset.
+        if self.pending.len() <= self.pre_delay {
+            self.pending.resize(self.pre_delay + 1, [0.; 2]);
         }
+        for (sum, sample) in self.pending[self.pre_delay].iter_mut().zip(dry) {
+            *sum += sample;
+        }
+        let delayed = self.pending.pop_front().unwrap();
+        for (comb, gain) in self.comb.iter_mut().zip(self.coefficients) {
+            comb.feedback(delayed, gain);
+        }
+        let sum = std::array::from_fn(|i| self.comb[0].last[i] + self.comb[1].last[i]);
+        let colored = self.all_pass[0].all_pass(sum, self.parameters.coloration);
+        self.low_pass =
+            std::array::from_fn(|i| self.damping.mul_add(self.low_pass[i], colored[i] * 0.3));
+        let filtered = self.all_pass[1].all_pass(self.low_pass, self.parameters.coloration);
+        let next = std::array::from_fn(|i| wet.mul_add(filtered[i], self.dry * dry[i]) as i32);
         if self.remaining == 0 {
             self.clear();
         }
@@ -276,19 +251,15 @@ pub fn mix_studio<S: Copy + Into<i32>>(
     );
     let mut studio = Studio::new(parameters)?;
     let mut output = Vec::with_capacity(length);
-    let append = |output: &mut Vec<i16>, frame: [i32; 2]| {
-        output.extend(
-            frame.map(|sample| sample.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16),
-        );
-    };
+
     for frame in 0..length / 2 {
         let input = buses
             .each_ref()
             .map(|bus| std::array::from_fn(|channel| bus[frame * 2 + channel].into()));
-        append(&mut output, studio.process(input));
+        output.extend(crate::sequence::pcm16(studio.process(input)));
     }
     while !studio.is_silent() {
-        append(&mut output, studio.process([[0; 2]; 3]));
+        output.extend(crate::sequence::pcm16(studio.process([[0; 2]; 3])));
     }
     let audible = output
         .as_chunks::<2>()
@@ -303,12 +274,13 @@ pub fn mix_studio<S: Copy + Into<i32>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::{DRY, SILENCE};
 
     #[test]
     fn simultaneous_buses_preserve_cancellation_and_clamp_after_summing() {
         let full = [i32::MAX, i32::MIN];
         for second_aux in [full, [i32::MIN, i32::MAX]] {
-            let mut studio = Studio::new([[0., 0., 1., 0., 0.]; 2]).unwrap();
+            let mut studio = Studio::new(DRY).unwrap();
             // Exercise both saturating sums and cancellation after an
             // intermediate sum exceeds i32, in both stereo polarities.
             for _ in 0..=AUXILIARY_RETURN_FRAMES {
@@ -319,17 +291,17 @@ mod tests {
 
     #[test]
     fn studio_delays_auxiliary_returns_without_delaying_direct_audio() {
-        let mut studio = Studio::new([[0., 0., 1., 0., 0.]; 2]).unwrap();
+        let mut studio = Studio::new(DRY).unwrap();
         assert_eq!(
             studio.process([[2000, -3000], [10000, -20000], [30000, 40000]]),
             [2000, -3000]
         );
         for _ in 1..AUXILIARY_RETURN_FRAMES {
             assert!(!studio.is_silent());
-            assert_eq!(studio.process([[0; 2]; 3]), [0; 2]);
+            assert_eq!(studio.process(SILENCE), [0; 2]);
         }
         assert!(!studio.is_silent());
-        assert_eq!(studio.process([[0; 2]; 3]), [24000, 12000]);
+        assert_eq!(studio.process(SILENCE), [24000, 12000]);
         assert!(studio.is_silent());
     }
 
@@ -355,9 +327,9 @@ mod tests {
         let mut audible = false;
         // Drain the pre-delay too, so the later check exercises filter history.
         for _ in 0..4000 {
-            let expected = reference.process([[0; 2]; 3]);
+            let expected = reference.process(SILENCE);
             audible |= expected != [0; 2];
-            assert_eq!(studio.process([[0; 2]; 3]), expected);
+            assert_eq!(studio.process(SILENCE), expected);
         }
         assert!(audible);
         studio.set_music_reverb(changed).unwrap();
@@ -444,7 +416,7 @@ mod tests {
             (0.22 * crate::SOURCE_RATE as f32).ceil() as usize + AUXILIARY_RETURN_FRAMES + 1;
         while !studio.is_silent() {
             assert!(tail.len() < limit);
-            tail.push(studio.process([[0; 2]; 3]));
+            tail.push(studio.process(SILENCE));
         }
         let peak = tail
             .iter()
@@ -460,7 +432,7 @@ mod tests {
                 .all(|sample| sample.unsigned_abs() < peak / 20)
         );
         for _ in 0..crate::SOURCE_RATE / 10 {
-            assert_eq!(studio.process([[0; 2]; 3]), [0; 2]);
+            assert_eq!(studio.process(SILENCE), [0; 2]);
         }
     }
 

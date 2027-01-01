@@ -128,6 +128,26 @@ reuse imported sprites and use separate keys for launch and impact.
 A hit's impact depends on contact. An effect scheduled directly on the
 action can play even if the attack misses.
 
+## Change the flash on a fire hit
+
+Put this in `battle/effects/tints.patch.jsonc` in your mod. Land an
+unblocked Fire Ball to see the target flash orange.
+
+```json
+{
+  "elements": {
+    "fire": { "contact_color": [192, 96, 32, 255] }
+  }
+}
+```
+
+In `battle/effects/tints.jsonc`, each element has a `contact_color` for
+the target and a `contact_effect` for the extra hit particles. Set
+`contact_effect` to a common bank program number or `0` to skip it.
+`palette` and `color` affect particles that use `element_tint`. Both colors
+use the first three bytes of an RGBA array. Use `neutral` for the flash
+on hits without an element and leave `reserved` unchanged.
+
 ## Name several programs in one bank
 
 An authored bank's `programs` map gives each schedule a name. All programs
@@ -222,6 +242,29 @@ sample with `draw: -1`. Reversing the second range puts the two digits
 equally far from the center. Omit `draw` for an independent choice.
 Use **Home** to replay the same sequence.
 
+A coordinate can also add several draws. In a birth, this example adds
+two independent offsets on X and keeps the template's Y and Z.
+
+```json
+{
+  "random_draws": 2,
+  "offset": [
+    [{ "min": -2, "max": 2, "draw": 0 }, { "min": -3, "max": 3, "draw": 1 }],
+    null, null
+  ]
+}
+```
+
+Use at least two terms. Each term must be a fixed value or name a
+`draw`. This works for `offset`, `velocity`, `size`, `uv`, `vertices` and
+`vertex_velocity`. UV sums need integer terms and a result between
+−32,768 and 32,767. Quad edits use four XYZ arrays in triangle strip
+order, one per corner.
+
+Radial quads use the same `uv_layout` setting as rings and shells.
+Choose `{"kind":"repeat"}` to reuse a panel or `{"kind":"advance"}` to
+advance one panel per segment.
+
 To move an existing particle, use `set_motion` with `previous_spawn: 1`.
 That selects the last birth in playback order. Sounds and notices don't
 count. Set individual `angles` in degrees, add `angles_add` once or set
@@ -247,6 +290,13 @@ programs. Preserve empty programs so later requests keep their positions.
 Texture and palette choices are local to the bank. Keep the atlas coordinate
 size when replacing pixels at a higher resolution. Preserve repeated images,
 `null` slots and the order of `palette_sets`.
+
+Omit `palette_sets` or use `[]` to let set zero follow image order.
+An entry can be one image index for every selector or a list of image
+indices by selector. For example, `[0, [1, null, 2]]` makes set zero
+always use image zero. In set one, selectors zero and two use images one
+and two. Selector one and any higher selectors are unavailable. Use
+`[[]]` for a set with no available selectors.
 
 Each entry in `artwork.textures` can use a standalone KTX2 or a
 [named sprite](resources.md#replace-one-media-member). Prism Cross and

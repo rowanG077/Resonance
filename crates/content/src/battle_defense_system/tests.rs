@@ -1,6 +1,6 @@
 use super::*;
 
-fn fixture() -> Definition {
+pub fn fixture() -> Definition {
     Definition {
         core: FixedMember {
             enemy: 11,
@@ -12,10 +12,12 @@ fn fixture() -> Definition {
             position: [200., 0., 0.],
             heading: -90.,
         },
-        orbit: 12,
-        orbit_count: 2,
-        arm: 13,
-        arm_joints: ["arm-3", "arm-2", "arm-1", "arm-0"].map(str::to_owned),
+        parts: Components {
+            orbit: 12,
+            orbit_count: 2,
+            arm: 13,
+            arm_joints: ["arm-3", "arm-2", "arm-1", "arm-0"].map(str::to_owned),
+        },
         deployment: Deployment {
             clip: 32,
             ticks: 120,
@@ -52,11 +54,11 @@ fn composition_rejects_ambiguous_members_and_invalid_bindings() -> Result<()> {
     assert_eq!(valid.fixed_member(14), Some(valid.repair));
     assert_eq!(valid.fixed_member(13), None);
     let changes: &[fn(&mut Definition)] = &[
-        |v| v.arm = v.core.enemy,
+        |v| v.parts.arm = v.core.enemy,
         |v| v.repair.enemy = 255,
-        |v| v.orbit_count = 3,
-        |v| v.arm_joints[0] = v.arm_joints[1].clone(),
-        |v| v.arm_joints[0].clear(),
+        |v| v.parts.orbit_count = 3,
+        |v| v.parts.arm_joints[0] = v.parts.arm_joints[1].clone(),
+        |v| v.parts.arm_joints[0].clear(),
         |v| v.core.position[1] = f32::NAN,
         |v| v.repair.heading = f32::INFINITY,
         |v| v.deployment.ticks = 0,
@@ -83,6 +85,6 @@ fn composition_rejects_ambiguous_members_and_invalid_bindings() -> Result<()> {
     }
     let mut incomplete = serde_json::to_value(valid)?;
     incomplete.as_object_mut().unwrap().remove("deployment");
-    assert!(serde_json::from_value::<Definition>(incomplete).is_err());
+    crate::check::unreadable::<Definition>(&incomplete);
     Ok(())
 }

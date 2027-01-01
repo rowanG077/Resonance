@@ -30,8 +30,8 @@ Artes command and Unison loadout.
 | `battle/artes/ghost-wolf/action.jsonc` | Named motion and its reference pose, gameplay timing, movement, contacts and full sound/effect keys. |
 | `battle/artes/ghost-wolf/ghost-wolf.glb` | Exported motion deltas on named identity nodes. |
 | `battle/effects/ghost-wolf/*/effect.jsonc` | Independent launch, vapor, impact, release and finisher effects, each with a `main` program. |
-| `characters/lloyd/learning.patch.sym` | Adds this arte to Lloyd's existing learning entries without replacing them. |
-| `battle/unison.patch.sym` | Adds Ghost Wolf’s placement for Unison Attacks. |
+| `characters/lloyd/learning.patch.jsonc` | Adds this arte to Lloyd's existing learning entries without replacing them. |
+| `battle/unison.patch.jsonc` | Adds Ghost Wolf’s placement for Unison Attacks. |
 | `source/ghost-wolf.blend` | Editable animation controls, with local links to the character and reference pose. |
 
 The learning patch maps `battle/artes/ghost-wolf` to its display order.

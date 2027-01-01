@@ -1,6 +1,23 @@
 [workspace]
 resolver = "3"
-members = ["crates/formats", "crates/battle", "crates/simulation-memory", "apps/resonance", "apps/resonance-import", "apps/resonance-script", "crates/content", "crates/game", "crates/importer", "crates/steam-importer", "crates/presentation", "tools/oracle", "crates/symphonia-script", "crates/symphonia-script-vm", "crates/symphonia-script-compiler", "crates/symphonia-script-tools", "crates/resonance-events", "crates/media", "crates/audio-cook", "crates/audio", "crates/playback", "crates/audio-device", "crates/persistence", "crates/asset-writer", "crates/model-behavior", "crates/script-content", "crates/symphonia-constants", "crates/asset-schema-derive", "tools/media"]
+members = [
+    "apps/resonance",
+    "apps/resonance-script",
+    "crates/asset-schema-derive",
+    "crates/audio",
+    "crates/battle",
+    "crates/content",
+    "crates/formats",
+    "crates/game",
+    "crates/importer",
+    "crates/media",
+    "crates/presentation",
+    "crates/resonance-events",
+    "crates/script-content",
+    "crates/symphonia-constants",
+    "crates/symphonia-script",
+    "tools/oracle",
+]
 
 [workspace.package]
 version = "0.7.0"
@@ -9,40 +26,30 @@ rust-version = "1.99"
 license = "MIT"
 
 [workspace.dependencies]
+gltf = { version = "=1.4.1", default-features = false, features = ["utils", "names", "extras"] }
 resonance-formats = { path = "crates/formats" }
 symphonia-constants = { path = "crates/symphonia-constants" }
 resonance-battle = { path = "crates/battle" }
-resonance-simulation-memory = { path = "crates/simulation-memory" }
-resonance-model-behavior = { path = "crates/model-behavior" }
 resonance-script-content = { path = "crates/script-content" }
-resonance-asset-writer = { path = "crates/asset-writer" }
-resonance-persistence = { path = "crates/persistence" }
-resonance-playback = { path = "crates/playback" }
-resonance-audio-device = { path = "crates/audio-device" }
 anyhow = "1"
 resonance-media = { path = "crates/media" }
 resonance-audio = { path = "crates/audio" }
-resonance-audio-cook = { path = "crates/audio-cook" }
 thiserror = "2"
 tracing = "0.1"
 symphonia-script = { path = "crates/symphonia-script" }
-symphonia-script-vm = { path = "crates/symphonia-script-vm" }
-symphonia-script-compiler = { path = "crates/symphonia-script-compiler" }
-symphonia-script-tools = { path = "crates/symphonia-script-tools" }
 resonance-events = { path = "crates/resonance-events" }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 time = { version = "0.3.55", default-features = false, features = ["std"] }
 sha2 = "0.11.1"
-glam = { version = "0.34.1", default-features = false, features = ["std"] }
+glam = { version = "0.33.12", default-features = false, features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
-bevy = { version = "=0.20.1", default-features = false, features = ["std", "reflect_auto_register", "async_executor", "multi_threaded", "bevy_asset", "bevy_winit", "bevy_window", "bevy_render", "bevy_core_pipeline", "bevy_camera", "bevy_color", "bevy_image", "bevy_log", "bevy_gilrs", "bevy_gltf", "bevy_scene", "ktx2", "zstd_rust", "x11", "wayland"] }
+bevy = { version = "=0.20.1", default-features = false, features = ["std", "reflect_auto_register", "async_executor", "multi_threaded", "bevy_asset", "bevy_winit", "bevy_window", "bevy_render", "bevy_camera", "bevy_color", "bevy_image", "bevy_log", "bevy_gilrs", "ktx2", "zstd_rust", "x11"] }
 raw-window-handle = "0.6"
 resonance-content = { path = "crates/content" }
 resonance-game = { path = "crates/game" }
 resonance-importer = { path = "crates/importer" }
-resonance-steam-importer = { path = "crates/steam-importer" }
 resonance-presentation = { path = "crates/presentation" }
 
 [profile.dev]

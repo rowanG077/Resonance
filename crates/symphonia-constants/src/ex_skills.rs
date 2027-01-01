@@ -1,141 +1,40 @@
 //! Named retail ex-skill identities, promoted from the cooker catalogue.
-ids! {
-    pub enum ExSkillId: u16 {
-        Strong = 1 => "strong",
-        Tough = 2 => "tough",
-        Taunt = 3 => "taunt",
-        SharpEyed = 4 => "sharp-eyed",
-        Dodge = 5 => "dodge",
-        Dash = 6 => "dash",
-        Vitality = 7 => "vitality",
-        LloydPersonal = 8 => "lloyd-personal",
-        Eternal = 9 => "eternal",
-        Spirit = 10 => "spirit",
-        AddCombo = 11 => "add-combo",
-        GuardPlus = 12 => "guard-plus",
-        Immunity = 13 => "immunity",
-        SkyCombo = 14 => "sky-combo",
-        AbilityPlus = 15 => "ability-plus",
-        FollowUp = 16 => "follow-up",
-        ColettePersonal = 18 => "colette-personal",
-        Lucky = 19 => "lucky",
-        Resurrect = 20 => "resurrect",
-        StatBoost = 21 => "stat-boost",
-        AngelSong = 22 => "angel-song",
-        Magical = 23 => "magical",
-        GenisPersonal = 24 => "genis-personal",
-        Rhythm = 25 => "rhythm",
-        EGuard = 26 => "e-guard",
-        SpeedCast = 27 => "speed-cast",
-        SpellSave = 28 => "spell-save",
-        SpellCharge = 29 => "spell-charge",
-        Neutralizer = 30 => "neutralizer",
-        RainePersonal = 31 => "raine-personal",
-        ItemPro = 32 => "item-pro",
-        Happiness = 33 => "happiness",
-        SheenaPersonal = 34 => "sheena-personal",
-        Prolong = 35 => "prolong",
-        ZelosPersonal = 40 => "zelos-personal",
-        Slasher = 41 => "slasher",
-        SuperChain = 42 => "super-chain",
-        RearGuard = 43 => "rear-guard",
-        PreseaPersonal = 44 => "presea-personal",
-        Endure = 45 => "endure",
-        PCharge = 46 => "p-charge",
-        HeavyHit = 47 => "heavy-hit",
-        Savior = 48 => "savior",
-        Revive = 49 => "revive",
-        RegalPersonal = 50 => "regal-personal",
-        Guilt = 51 => "guilt",
-        Flash = 52 => "flash",
-        KratosPersonal = 53 => "kratos-personal",
-        ExAttack = 54 => "ex-attack",
-        ExDefend = 55 => "ex-defend",
-        LUnison = 56 => "l-unison",
-        Counter = 57 => "counter",
-        PhysStatus = 58 => "phys-status",
-        OverLimit = 59 => "over-limit",
-        Rebound = 60 => "rebound",
-        TGuard = 61 => "t-guard",
-        LifeUp = 62 => "life-up",
-        SpiritUp = 63 => "spirit-up",
-        TCancel = 64 => "t-cancel",
-        QuickTurn = 65 => "quick-turn",
-        BGuard = 66 => "b-guard",
-        UnisonForce = 67 => "unison-force",
-        Relax = 68 => "relax",
-        CriticalUp = 69 => "critical-up",
-        SkyAttack = 70 => "sky-attack",
-        RunAway = 71 => "run-away",
-        ExpPlus = 72 => "exp-plus",
-        JumpCombo = 73 => "jump-combo",
-        AerialGuard = 74 => "aerial-guard",
-        Technical = 75 => "technical",
-        CCombo = 76 => "c-combo",
-        SelfCure = 77 => "self-cure",
-        Regenerate = 79 => "regenerate",
-        ItemFinder = 81 => "item-finder",
-        GaldFinder = 82 => "gald-finder",
-        SuperGuard = 83 => "super-guard",
-        Reflect = 84 => "reflect",
-        Nullify = 85 => "nullify",
-        LifeThief = 87 => "life-thief",
-        SpiritThief = 88 => "spirit-thief",
-        PowHammer = 89 => "pow-hammer",
-        CCounter = 90 => "c-counter",
-        BattleCry = 91 => "battle-cry",
-        ExpPlusA = 92 => "exp-plus-a",
-        AngelsTear = 93 => "angels-tear",
-        SGuard = 94 => "s-guard",
-        Resilience = 95 => "resilience",
-        ItemGetter = 96 => "item-getter",
-        MagicBoost = 97 => "magic-boost",
-        EBlock = 98 => "e-block",
-        MagStatus = 99 => "mag-status",
-        HardHit = 100 => "hard-hit",
-        LuckySoul = 101 => "lucky-soul",
-        AirBrake = 102 => "air-brake",
-        Reducer = 103 => "reducer",
-        Randomizer = 104 => "randomizer",
-        NimbleMage = 106 => "nimble-mage",
-        Roll = 107 => "roll",
-        SpellDefense = 108 => "spell-defense",
-        BloodSpirit = 109 => "blood-spirit",
-        SpellRevenge = 110 => "spell-revenge",
-        Concentrate = 111 => "concentrate",
-        AutoAid = 113 => "auto-aid",
-        AntiElem = 114 => "anti-elem",
-        LuckyMagic = 116 => "lucky-magic",
-        QuickSpell = 117 => "quick-spell",
-        ItemMaster = 118 => "item-master",
-        MGuardian = 120 => "m-guardian",
-        SpiritHealer = 122 => "spirit-healer",
-        EPlus = 129 => "e-plus",
-        LifeDrain = 132 => "life-drain",
-        SpiritDrain = 133 => "spirit-drain",
-        SkillBoost = 134 => "skill-boost",
-        SolidGuard = 135 => "solid-guard",
-        Reprise = 136 => "reprise",
-        Landing = 137 => "landing",
-        SuperBlast = 138 => "super-blast",
-        Chivalry = 139 => "chivalry",
-        Healing = 140 => "healing",
-        ComboForce = 142 => "combo-force",
-        DashGuard = 143 => "dash-guard",
-        AerialSpell = 145 => "aerial-spell",
-        OverCharge = 146 => "over-charge",
-        PDefense = 147 => "p-defense",
-        HotShot = 148 => "hot-shot",
-        Variable = 149 => "variable",
-        GBreaker = 150 => "g-breaker",
-        Suppress = 151 => "suppress",
-        ExpPlusSt = 152 => "exp-plus-st",
-        PowerDash = 153 => "power-dash",
-        Glory = 154 => "glory",
-        Survivor = 155 => "survivor",
-        Armor = 156 => "armor",
-        HpRecover = 157 => "hp-recover",
-        HealerTaunt = 159 => "healer-taunt",
-        AerialJump = 160 => "aerial-jump",
+asset_schema_derive::catalogue! {
+    pub enum ExSkillId: u16 named {
+        1..=9: Strong, Tough, Taunt, SharpEyed, Dodge, Dash, Vitality, LloydPersonal, Eternal;
+        10..=16: Spirit, AddCombo, GuardPlus, Immunity, SkyCombo, AbilityPlus, FollowUp;
+        18..=19: ColettePersonal, Lucky;
+        20..=26: Resurrect, StatBoost, AngelSong, Magical, GenisPersonal, Rhythm, EGuard;
+        27..=29: SpeedCast, SpellSave, SpellCharge;
+        30..=35: Neutralizer, RainePersonal, ItemPro, Happiness, SheenaPersonal, Prolong;
+        40..=46: ZelosPersonal, Slasher, SuperChain, RearGuard, PreseaPersonal, Endure, PCharge;
+        47..=49: HeavyHit, Savior, Revive;
+        50..=56: RegalPersonal, Guilt, Flash, KratosPersonal, ExAttack, ExDefend, LUnison;
+        57..=59: Counter, PhysStatus, OverLimit;
+        60..=67: Rebound, TGuard, LifeUp, SpiritUp, TCancel, QuickTurn, BGuard, UnisonForce;
+        68..=69: Relax, CriticalUp;
+        70..=76: SkyAttack, RunAway, ExpPlus, JumpCombo, AerialGuard, Technical, CCombo;
+        77: SelfCure;
+        79: Regenerate;
+        81..=85: ItemFinder, GaldFinder, SuperGuard, Reflect, Nullify;
+        87..=89: LifeThief, SpiritThief, PowHammer;
+        90..=96: CCounter, BattleCry, ExpPlusA, AngelsTear, SGuard, Resilience, ItemGetter;
+        97..=99: MagicBoost, EBlock, MagStatus;
+        100..=104: HardHit, LuckySoul, AirBrake, Reducer, Randomizer;
+        106..=109: NimbleMage, Roll, SpellDefense, BloodSpirit;
+        110..=111: SpellRevenge, Concentrate;
+        113..=114: AutoAid, AntiElem;
+        116..=118: LuckyMagic, QuickSpell, ItemMaster;
+        120: MGuardian;
+        122: SpiritHealer;
+        129: EPlus;
+        132..=138: LifeDrain, SpiritDrain, SkillBoost, SolidGuard, Reprise, Landing, SuperBlast;
+        139: Chivalry;
+        140: Healing;
+        142..=143: ComboForce, DashGuard;
+        145..=149: AerialSpell, OverCharge, PDefense, HotShot, Variable;
+        150..=157: GBreaker, Suppress, ExpPlusSt, PowerDash, Glory, Survivor, Armor, HpRecover;
+        159: HealerTaunt;
+        160: AerialJump;
     }
 }

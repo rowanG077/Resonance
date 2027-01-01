@@ -2,10 +2,10 @@
 use super::travel::is_airborne;
 use super::{
     Position,
-    landmarks::Locations,
-    travel::{Mount, State},
+    landmarks::{Locations, center},
+    travel::State,
 };
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_content::overworld::{EntryPlacement, Interaction, MovementParameters};
 use std::f32::consts::TAU;
 
@@ -20,16 +20,9 @@ pub(super) fn resolve(
         .definition(key)
         .context("world return landmark is missing")?;
     let world = landmark.world;
-    let mut state = previous.cloned().unwrap_or(State {
-        world,
-        position: Position::from_map([0.; 3])?,
-        heading: 0.,
-        camera_yaw: 0.,
-        alternate_perspective: false,
-        map_display: Default::default(),
-        mount: Mount::Foot,
-        altitude: 0.,
-    });
+    let mut state = previous
+        .cloned()
+        .unwrap_or(State::standing(world, Position::from_map([0.; 3])?));
     state.world = world;
     let rule = landmark.entry_override(direction);
     match rule
@@ -38,29 +31,27 @@ pub(super) fn resolve(
             allow_disabled: false,
         }) {
         EntryPlacement::Fixed { position } => state.position = Position::from_map(position)?,
-        EntryPlacement::LandmarkCenter { height } => {
-            state.position =
-                Position::from_map([landmark.position[0], landmark.position[1], height])?;
-        }
+        EntryPlacement::LandmarkCenter { height } => state.position = center(landmark, height)?,
         EntryPlacement::Perimeter { allow_disabled } => {
             if allow_disabled
                 || locations.appearance(key).unwrap().interaction != Interaction::Disabled
             {
                 let radius = (landmark.radius + 100.).trunc();
                 let diagonal = (radius / 2.0f32.sqrt()).trunc();
+                // Native sectors advance clockwise from positive X. Diagonal
+                // offsets use truncated radius, not a floating point rotation.
+                let [x, z] = landmark.position;
+                let axis = [
+                    radius, diagonal, 0., -diagonal, -radius, -diagonal, 0., diagonal,
+                ];
                 let (dx, dz, heading) = match direction {
-                    0 => (radius, 0., 2),
-                    1 => (diagonal, diagonal, 1),
-                    2 => (0., radius, 0),
-                    3 => (-diagonal, diagonal, 7),
-                    4 => (-radius, 0., 6),
-                    5 => (-diagonal, -diagonal, 5),
-                    6 => (0., -radius, 4),
-                    7 => (diagonal, -diagonal, 3),
+                    0..=7 => {
+                        let i = direction as usize;
+                        (axis[i], axis[(i + 6) % 8], (10 - i) % 8)
+                    }
                     _ => (0., 0., 0),
                 };
-                state.position =
-                    Position::from_map([landmark.position[0] + dx, landmark.position[1] + dz, 0.])?;
+                state.position = Position::from_map([x + dx, z + dz, 0.])?;
                 state.heading = quantize(
                     TAU * heading as f32 * 0.125,
                     parameters.heading_quantization,
@@ -70,10 +61,9 @@ pub(super) fn resolve(
                     parameters.camera_yaw_quantization,
                 );
             } else {
-                ensure!(
-                    previous.is_some(),
-                    "disabled world return has no saved location"
-                );
+                previous
+                    .is_some()
+                    .require("disabled world return has no saved location")?;
             }
         }
     }
@@ -104,45 +94,41 @@ fn quantize(angle: f32, steps: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::travel::Mount;
     use super::*;
     use crate::overworld::{
         World,
         landmarks::tests::{definitions, location},
         travel::tests::{parameters, state},
     };
-    use std::sync::Arc;
 
     fn entry_definitions() -> resonance_content::overworld::Landmarks {
         let mut data = definitions();
-        for (id, json) in [
-            (
-                2,
-                serde_json::json!({"direction":6,"placement":{"kind":"fixed","position":[9770,24160,0]},"mount":null,"heading":12867./4096.,"camera_yaw":100./32.}),
-            ),
-            (
-                264,
-                serde_json::json!({"direction":null,"placement":{"kind":"perimeter","allow_disabled":true},"mount":"ship","heading":null,"camera_yaw":null}),
-            ),
-            (
-                266,
-                serde_json::json!({"direction":null,"placement":{"kind":"landmark_center","height":500},"mount":"rheairds","heading":0,"camera_yaw":0}),
-            ),
-            (
-                280,
-                serde_json::json!({"direction":null,"placement":{"kind":"fixed","position":[36930,23915,0]},"mount":null,"heading":3216./4096.,"camera_yaw":175./32.}),
-            ),
-            (
-                304,
-                serde_json::json!({"direction":null,"placement":{"kind":"landmark_center","height":0},"mount":"rheairds","heading":0,"camera_yaw":0}),
-            ),
+        use serde_json::json;
+        let fixed = |position: [u32; 3]| json!({"kind":"fixed","position":position});
+        let center = |height| json!({"kind":"landmark_center","height":height});
+        let iselia = fixed([9770, 24160, 0]);
+        let tower = fixed([36930, 23915, 0]);
+        let pier = json!({"kind":"perimeter","allow_disabled":true});
+        // Preserve the wire placement kinds. Source heading and camera steps
+        // use different fixed-point scales.
+        for (id, direction, placement, mount, steps) in [
+            (2, Some(6), iselia, None, Some([12867., 100.])),
+            (264, None, pier, Some("ship"), None),
+            (266, None, center(500), Some("rheairds"), Some([0., 0.])),
+            (280, None, tower, None, Some([3216., 175.])),
+            (304, None, center(0), Some("rheairds"), Some([0., 0.])),
         ] {
-            data.worlds
-                .iter_mut()
-                .flatten()
-                .find(|entry| entry.key == location(id))
-                .unwrap()
+            let rule = json!({
+                "direction":direction, "placement":placement, "mount":mount,
+                "heading":steps.map(|[h,_]|h/4096.),
+                "camera_yaw":steps.map(|[_,yaw]|yaw/32.)
+            });
+            let entry = &mut data.worlds[usize::from(id / 256)][usize::from(id % 256 - 1)];
+            assert_eq!(entry.key, location(id));
+            entry
                 .entry_overrides
-                .push(serde_json::from_value(json).unwrap());
+                .push(serde_json::from_value(rule).unwrap());
         }
         data
     }
@@ -153,38 +139,29 @@ mod tests {
         data.worlds[0][0].position = [1000., 2000.];
         data.worlds[0][0].radius = 400.;
         data.worlds[0][0].interaction = Interaction::Active;
-        let locations = Locations::new(Arc::new(data), crate::overworld::scripts::fixture())?;
+        let locations = Locations::from_test_data(data)?;
         let previous = state(Mount::Noishe);
+        let exit = |key, direction, saved| {
+            resolve(&locations, &parameters(), saved, &location(key), direction)
+        };
         for (direction, expected) in [
             (0, [1500., 2000., 0.]),
             (2, [1000., 2500., 0.]),
             (5, [647., 1647., 0.]),
             (6, [1000., 1500., 0.]),
         ] {
-            let next = resolve(
-                &locations,
-                &parameters(),
-                Some(&previous),
-                &location(1),
-                direction,
-            )?;
+            let next = exit(1, direction, Some(&previous))?;
             assert_eq!(next.position.map(), expected);
             assert_eq!(next.mount, Mount::Noishe);
         }
-        assert_eq!(
-            resolve(&locations, &parameters(), Some(&previous), &location(2), 0)?,
-            previous
-        );
-        assert!(resolve(&locations, &parameters(), None, &location(2), 0).is_err());
+        assert_eq!(exit(2, 0, Some(&previous))?, previous);
+        assert!(exit(2, 0, None).is_err());
         Ok(())
     }
 
     #[test]
     fn authored_special_exits_keep_their_positions_and_mount_modes() -> Result<()> {
-        let locations = Locations::new(
-            Arc::new(entry_definitions()),
-            crate::overworld::scripts::fixture(),
-        )?;
+        let locations = Locations::from_test_data(entry_definitions())?;
         let p = parameters();
         let iselia = resolve(&locations, &p, None, &location(2), 6)?;
         assert_eq!(iselia.position.map(), [9770., 24160., 0.]);
@@ -213,8 +190,7 @@ mod tests {
         };
         rule.mount = Some(Mount::Noishe);
         data.worlds[0][0].entry_overrides.push(rule.clone());
-        let locations =
-            Locations::new(Arc::new(data.clone()), crate::overworld::scripts::fixture())?;
+        let locations = Locations::from_test_data(data.clone())?;
         let previous = state(Mount::Foot);
         let next = resolve(&locations, &parameters(), Some(&previous), &location(1), 6)?;
         assert_eq!(next.position.map(), [1111., 2222., 7.]);
@@ -227,13 +203,11 @@ mod tests {
         assert_eq!(retained.position, previous.position);
         assert_eq!(retained.mount, previous.mount);
         data.worlds[0][0].entry_overrides.push(rule);
-        assert!(
-            Locations::new(Arc::new(data.clone()), crate::overworld::scripts::fixture()).is_err()
-        );
+        assert!(Locations::from_test_data(data.clone()).is_err());
         data.worlds[0][0].entry_overrides.truncate(1);
         data.worlds[0][0].entry_overrides[0].placement =
             EntryPlacement::LandmarkCenter { height: f32::NAN };
-        assert!(Locations::new(Arc::new(data), crate::overworld::scripts::fixture()).is_err());
+        assert!(Locations::from_test_data(data).is_err());
         Ok(())
     }
 }

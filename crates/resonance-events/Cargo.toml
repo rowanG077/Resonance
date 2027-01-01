@@ -9,7 +9,6 @@ encoding_rs = "0.8"
 symphonia-constants.workspace = true
 serde.workspace = true
 symphonia-script.workspace = true
-symphonia-script-vm.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 resonance-content.workspace = true
@@ -18,5 +17,5 @@ resonance-content.workspace = true
 tempfile = "3"
 resonance-script-content.workspace = true
 serde_json.workspace = true
-symphonia-script-compiler.workspace = true
+symphonia-script = { workspace = true, features = ["compiler"] }
 resonance-content = { workspace = true, features = ["test-support"] }

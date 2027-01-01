@@ -17,7 +17,7 @@ applies the change and **Cancel** returns to the same quest and page.
 Pins survive closing and reopening the menu in this session. They leave
 the game save unchanged.
 
-Use a [current Steam import](../../crates/steam-importer/README.md#rebuild-the-library)
+Use a [current Steam import](../../crates/importer/README.md#rebuild-the-library)
 and run this from the checkout.
 
 ```sh
@@ -105,10 +105,10 @@ the installed menu scripts for the party panel, layout and background.
 ```sh
 resonance --assets local/steam-assets --no-default-mods --mod mods/journal --check-mods
 RESONANCE_TEST_ASSETS="$PWD/local/steam-assets" \
-  cargo test -p resonance-game --test menu_mods -- --ignored
+  cargo test -p resonance-game --test menus -- --ignored menu_mods::
 ```
 
-The [integration test](../../crates/game/tests/menu_mods.rs) opens the
+The [integration test](../../crates/game/tests/menus/menu_mods.rs) opens the
 chooser with the journal alone and with Animated Party in both load orders.
 It checks each victory count, credited Gald, the optional chamber row,
 cursor wrapping, field notes, pinning and cancellation, return to Main and

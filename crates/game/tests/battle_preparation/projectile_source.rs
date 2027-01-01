@@ -1,72 +1,63 @@
 //! Preparation resolves source bank identities and rejects invalid gameplay data.
 use super::*;
 
-#[test]
-fn preparation_binds_gameplay_and_distinct_effect_banks() -> Result<()> {
-    let files = files();
-    let mut table = resonance_content::battle_rules::projectiles(&files)?;
-    let row = &mut table.records[0];
-    row.bindings.birth_effect.bank = 2;
-    row.contact.clashes = true;
-    row.contact.recoil_direction = resonance_battle::RecoilDirection::Travel;
-    let mut hit = fixture_hit();
-    hit.reaction.direction = resonance_battle::RecoilDirection::TowardContact;
-    hit.reaction.hitstun = 40;
-    hit.reaction.recoil.delay = 2;
-    hit.reaction.stagger = 5;
-    hit.reaction.hits_down = true;
-    let local = fixture_effect(&files)?;
-    let common = EffectResource {
-        resource: resonance_battle::ResourceId(9),
-        ..local.clone()
-    };
-    let mut resources = ActionResources::default();
-    let definition = resources.projectile(&files, row, hit, 7, &[(0, &common), (2, &local)])?;
-    assert_eq!(definition.birth.unwrap().resource, local.resource);
-    let contact = definition.contact.as_ref().unwrap();
-    assert_eq!(contact.cooldown, 7);
-    assert!(contact.clashes);
-    assert!(!contact.hit.guard.enabled);
-    assert_eq!(definition.effects.clash.unwrap().resource, common.resource);
-    assert_eq!(resources.effects[&common.resource].members, [11]);
-    assert_eq!(resources.effects[&local.resource].members, [28]);
-    let reaction = contact.hit.reaction;
-    let mut expected_reaction = hit.reaction;
-    expected_reaction.direction = resonance_battle::RecoilDirection::Travel;
-    assert_eq!(reaction, expected_reaction);
+resonance_content::scenarios! {
+    setup { let files = files(); }
+    preparation_binds_gameplay_and_distinct_effect_banks {
+        let mut table = resonance_content::battle_rules::projectiles(&files)?;
+        let row = &mut table.records[0];
+        row.bindings.birth_effect.bank = 2;
+        row.contact.clashes = true;
+        row.contact.hit = resonance_battle::RecoilDirection::Travel;
+        let mut hit = fixture_hit();
+        hit.cooldown = 7;
+        hit.recoil_direction = resonance_battle::RecoilDirection::TowardContact;
+        hit.hitstun = 40;
+        hit.recoil_delay = 2;
+        hit.stagger = 5;
+        hit.hits_down = true;
+        let (local,common) = (ResourceId(37),ResourceId(9));
+        let mut resources = fixture_banks(&files)?;
+        let definition = resources.projectile(&files, row, hit, &[(0, common), (2, local)])?;
+        assert_eq!(definition.birth.unwrap().resource, local);
+        let contact = definition.contact.as_ref().unwrap();
+        assert_eq!(contact.hit.cooldown, 7);
+        assert!(contact.clashes);
+        assert!(contact.hit.bypass_guard);
+        assert_eq!(definition.effects.clash.unwrap().resource, common);
+        assert_eq!(resources.members(common), [11]);
+        assert_eq!(resources.members(local), [28]);
+        let mut expected = hit;
+        expected.cooldown = 7;
+        expected.bypass_guard = true;
+        expected.recoil_direction = resonance_battle::RecoilDirection::Travel;
+        assert_eq!(contact.hit, expected);
 
-    let error = ActionResources::default()
-        .projectile(&files, row, hit, 7, &[])
-        .err()
-        .context("projectile accepted missing required artwork")?;
-    assert!(
-        format!("{error:#}").contains("effect 28 has no prepared bank 2"),
-        "{error:#}"
-    );
-    Ok(())
-}
+        let error = EffectBanks::default()
+            .projectile(&files, row, hit, &[])
+            .err()
+            .context("projectile accepted missing required artwork")?;
+        assert!(
+            format!("{error:#}").contains("effect 28 has no prepared bank 2"),
+            "{error:#}"
+        );
+    }
 
-#[test]
-fn preparation_rejects_unsupported_gameplay() -> Result<()> {
-    let files = files();
-    let table = resonance_content::battle_rules::projectiles(&files)?;
-    let hit = fixture_hit();
-    let bank = fixture_effect(&files)?;
-    let invalid = |row, hit| {
-        ActionResources::default()
-            .projectile(&files, row, hit, 7, &[(1, &bank)])
-            .is_err()
-    };
-    let mut unsupported = table.records[0].clone();
-    unsupported.bindings.unsupported_reason = Some("unsupported projectile".into());
-    assert!(invalid(&unsupported, hit));
-    let mut jitter = table.records[0].clone();
-    jitter.motion.velocity_jitter[0] = f32::NAN;
-    assert!(invalid(&jitter, hit));
-    let mut hit = hit;
-    hit.reaction.recoil.impulse[0] = f32::NAN;
-    assert!(invalid(&table.records[0], hit));
-    Ok(())
+    preparation_rejects_unsupported_gameplay {
+        let table = resonance_content::battle_rules::projectiles(&files)?;
+        let mut hit = fixture_hit();
+        hit.cooldown = 7;
+        let mut resources = fixture_banks(&files)?;
+        let mut invalid = |row, hit| resources.projectile(&files,row,hit,&[(1,ResourceId(37))]).is_err();
+        let mut unsupported = table.records[0].clone();
+        unsupported.bindings.unsupported_reason = Some("unsupported projectile".into());
+        assert!(invalid(&unsupported, hit));
+        let mut jitter = table.records[0].clone();
+        jitter.motion.velocity_jitter[0] = f32::NAN;
+        assert!(invalid(&jitter, hit));
+        hit.recoil.impulse[0] = f32::NAN;
+        assert!(invalid(&table.records[0], hit));
+    }
 }
 
 #[test]
@@ -77,12 +68,8 @@ fn resident_pattern_binds_each_launch_and_preserves_the_shared_template() -> Res
     let mut table = resonance_content::battle_rules::projectiles(&files)?;
     table.records[0].bindings.ground_effect.member = 11;
     table.records[0].contact.clashes = true;
-    let recoil = battle::recoil::Parameters::load(&files)?;
-    let techniques = fixture_effect(&files)?;
-    let common = EffectResource {
-        resource: ResourceId(9),
-        ..techniques.clone()
-    };
+    let recoil = resonance_content::battle_rules::recoil(&files)?;
+    let (techniques, common) = (ResourceId(37), ResourceId(9));
     let prepare = |rule: &ResidentSpell| {
         battle::resident_spells::prepare(
             &table,
@@ -90,15 +77,15 @@ fn resident_pattern_binds_each_launch_and_preserves_the_shared_template() -> Res
             &mut battle::stored_spells::SpellResources {
                 files: &files,
                 recoil: &recoil,
-                effects: &mut ActionResources::default(),
+                effects: &mut fixture_banks(&files)?,
                 sound: &mut |sound| match sound {
                     Sound::Cue(42) => Ok(Some(Sound::Cue(43))),
                     Sound::Cue(44) => Ok(Some(Sound::Named(7))),
                     Sound::Cue(45) => Ok(None),
                     _ => bail!("unexpected spell sound {sound:?}"),
                 },
-                common: &common,
-                techniques: &techniques,
+                common,
+                techniques,
             },
         )
     };
@@ -136,9 +123,9 @@ fn resident_pattern_binds_each_launch_and_preserves_the_shared_template() -> Res
     ));
     let projectile = &first.definition;
     assert_eq!(projectile.velocity, [2., 5., 6.]);
-    assert_eq!(projectile.birth.unwrap().resource, techniques.resource);
-    assert_eq!(projectile.effects.ground.unwrap().resource, common.resource);
-    assert_eq!(projectile.effects.clash.unwrap().resource, common.resource);
+    assert_eq!(projectile.birth.unwrap().resource, techniques);
+    assert_eq!(projectile.effects.ground.unwrap().resource, common);
+    assert_eq!(projectile.effects.clash.unwrap().resource, common);
     assert_eq!(last.definition.velocity, [0.; 3]);
     for shot in [first, last] {
         let contact = shot.definition.contact.as_ref().unwrap();
@@ -146,12 +133,11 @@ fn resident_pattern_binds_each_launch_and_preserves_the_shared_template() -> Res
     }
     assert_eq!(second.origin_offset, [2., 1., 0.]);
     let contact = second.definition.contact.as_ref().unwrap();
-    assert_eq!(contact.hit.sound, None);
-    assert_eq!(
-        (contact.hit.power, contact.cooldown, contact.radius),
-        (Power::Fixed(12), 8, 17.)
+    observe!("prepared projectile hit";
+        contact.hit.sound => None;
+        (contact.hit.power, contact.hit.cooldown, contact.radius) => (Power::Fixed(12), 8, 17.);
+        table.records[0].contact.radius => 10.;
     );
-    assert_eq!(table.records[0].contact.radius, 10.);
     rule.sound = Some(Sound::Stream(42));
     assert!(rule.validate().is_err());
     rule.sound = None;
@@ -227,7 +213,7 @@ fn stored_pattern_binds_only_selected_hit_sounds_before_launch() -> Result<()> {
         resonance_content::media::plain(|_| Ok(serde_json::to_vec(&scene)?.into())),
     )?;
     let selected = battle::encounter::EncounterScene {
-        bank: fixture_effect(&files)?,
+        bank: ResourceId(37),
         choreography: Arc::new(choreography),
     };
     let mut resolved = Vec::new();
@@ -235,14 +221,14 @@ fn stored_pattern_binds_only_selected_hit_sounds_before_launch() -> Result<()> {
         &selected,
         &mut battle::stored_spells::SpellResources {
             files: &files,
-            recoil: &battle::recoil::Parameters::load(&files)?,
-            effects: &mut ActionResources::default(),
+            recoil: &resonance_content::battle_rules::recoil(&files)?,
+            effects: &mut fixture_banks(&files)?,
             sound: &mut |cue| {
                 resolved.push(cue);
                 Ok((cue == Sound::Cue(64000)).then_some(Sound::Named(7)))
             },
-            common: &selected.bank,
-            techniques: &selected.bank,
+            common: selected.bank,
+            techniques: selected.bank,
         },
     )?;
     assert_eq!(resolved, [Sound::Cue(64000), Sound::Cue(64002)]);

@@ -1,4 +1,5 @@
 use super::*;
+use resonance_content::Required;
 use resonance_content::menu_data::WorldMapData;
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -21,16 +22,26 @@ pub struct Travel {
     /// Formation captured by a script, independent of later party changes.
     pub saved_formation: Vec<resonance_content::characters::Key>,
     pub current_location: Option<resonance_content::overworld::landmarks::Key>,
-    pub visited_locations: BTreeSet<resonance_content::overworld::landmarks::Key>,
-    pub visited_shops: BTreeSet<resonance_content::menu_data::world_map::ShopKey>,
+    pub visited_locations: Shared<BTreeSet<resonance_content::overworld::landmarks::Key>>,
+    pub visited_shops: Shared<BTreeSet<resonance_content::menu_data::world_map::ShopKey>>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub opened_treasures: BTreeSet<u16>,
+    pub opened_treasures: Shared<BTreeSet<u16>>,
     /// Scenario flags and named chests share a namespace separate from native slots.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub named_flags: BTreeSet<String>,
+    pub named_flags: Shared<BTreeSet<String>>,
 }
 
 impl Travel {
+    pub(crate) fn step(&mut self, input_enabled: bool) {
+        let advance = |tick: u32| tick.saturating_add(1).min(u32::MAX - 15);
+        self.scenario_ticks = advance(self.scenario_ticks);
+        self.field_countdown = self.field_countdown.saturating_sub(1);
+        if input_enabled {
+            self.field_ticks = advance(self.field_ticks);
+            self.ring_timer = self.ring_timer.saturating_sub(1);
+        }
+    }
+
     pub fn enter_field(
         &mut self,
         data: &WorldMapData,
@@ -49,19 +60,13 @@ impl Travel {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.opened_treasures.iter().all(|id| *id < 1024),
-            "invalid treasure flag"
-        );
+        self.opened_treasures
+            .iter()
+            .all(|id| *id < 1024)
+            .require("invalid treasure flag")?;
         if let Some(state) = &self.overworld {
             state.validate_shape()?;
         }
-        anyhow::ensure!(
-            self.saved_formation.len() <= MAX_FORMATION_SIZE
-                && self.saved_formation.iter().collect::<BTreeSet<_>>().len()
-                    == self.saved_formation.len(),
-            "invalid saved formation"
-        );
-        Ok(())
+        super::valid_formation(&self.saved_formation).require("invalid saved formation")
     }
 }

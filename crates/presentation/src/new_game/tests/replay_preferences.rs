@@ -1,34 +1,30 @@
 use super::*;
+use resonance_content::observe;
 
 #[test]
 #[ignore = "requires prepared field/menu assets; no output devices"]
 fn offline_restore_preserves_artes_while_user_config_applies_explicit_preferences() -> Result<()> {
     use resonance_content::input::{InputChord, PhysicalInput};
 
-    let root = asset_root();
-    let package = Arc::new(FieldPackage::prepare(
-        &root,
-        &native_field(&root, 332),
-        &mut Default::default(),
-        || false,
-    )?);
-    let files = package.files.clone();
-    let data = resonance_content::session::SessionData::load(&files)?;
-    let mut checkpoint = field_checkpoint(&files)?;
+    let package = Arc::new(Install::at(asset_root())?.field(332)?);
+    let data = &package.menu().session;
+    let mut checkpoint = field_checkpoint(data)?;
     let party = &mut checkpoint.progress.party;
     party.settings.preferences.learn_both_arte_paths = true;
     // Elemental learning isn't serialized, even when the party knows variants.
     party.settings.preferences.learn_elemental_artes = false;
     party.settings.preferences.battle_rank = 2;
-    let allowed = data.characters[&party.members[0].character]
-        .allowed_techniques
-        .clone();
-    party.members[0].techniques.extend(allowed);
+    let allowed = &data.characters[&party.members[0].character].allowed_techniques;
+    party.members[0]
+        .training
+        .techniques
+        .extend(allowed.iter().cloned());
     let mut pruned = party.clone();
     pruned.forget_opposite_path_artes();
     let opposite = party.members[0]
+        .training
         .techniques
-        .difference(&pruned.members[0].techniques)
+        .difference(&pruned.members[0].training.techniques)
         .next()
         .context("fixture has no opposite-path arte")?
         .clone();
@@ -49,9 +45,12 @@ fn offline_restore_preserves_artes_while_user_config_applies_explicit_preference
     party.members[0]
         .disabled_techniques
         .insert(opposite.clone());
-    party.members[0].technique_uses.insert(opposite.clone(), 37);
+    party.members[0]
+        .training
+        .technique_uses
+        .insert(opposite.clone(), 37);
 
-    let mut session = Session::load_prepared(package, Some(checkpoint.clone()), None)?;
+    let mut session = package.resume(&checkpoint)?;
     session.field_mut().menu = Some(resonance_game::menu::Menu::new(
         resonance_game::menu::Page::Main,
         Some(resonance_game::Checkpoint::Field(checkpoint)),
@@ -59,7 +58,7 @@ fn offline_restore_preserves_artes_while_user_config_applies_explicit_preference
     ));
     let snapshot = |session: &Session| -> Result<serde_json::Value> {
         Ok(serde_json::to_value((
-            &session.events().world.party,
+            &session.events.world.party,
             &session.menu().unwrap().checkpoint,
         ))?)
     };
@@ -78,13 +77,12 @@ fn offline_restore_preserves_artes_while_user_config_applies_explicit_preference
     world.insert_resource(session);
     crate::config::restore(&mut world);
     crate::config::update(&mut world);
-    assert!(!config.exists());
-    assert_eq!(snapshot(world.resource::<Session>())?, before);
+    observe!(!config.exists(), snapshot(world.resource::<Session>())? => before);
 
     // A first edit to an unrelated setting must keep both learning options on.
     {
         let mut session = world.resource_mut::<Session>();
-        let party = session.events_mut().world.party.as_mut().unwrap();
+        let party = session.events.world.party.as_mut().unwrap();
         party.settings.preferences.volumes.music = 42;
     }
     crate::config::update(&mut world);
@@ -101,7 +99,7 @@ fn offline_restore_preserves_artes_while_user_config_applies_explicit_preference
     let mut configured = crate::config::Preferences::load(config)?;
     configured.apply(&mut session, false);
     for party in [
-        session.events().world.party.as_ref().unwrap(),
+        session.events.world.party.as_ref().unwrap(),
         &session
             .menu()
             .unwrap()
@@ -111,18 +109,15 @@ fn offline_restore_preserves_artes_while_user_config_applies_explicit_preference
             .progress()
             .party,
     ] {
-        assert!(!party.settings.preferences.learn_both_arte_paths);
-        assert_eq!(party.settings.preferences.battle_rank, 2);
-        assert!(!party.members[0].techniques.contains(&opposite));
-        assert!(!party.members[0].disabled_techniques.contains(&opposite));
-        assert_eq!(party.members[0].shortcut(0), None);
-        assert!(
-            party.members[0]
-                .arte_bindings
-                .iter()
-                .all(|binding| binding.technique != opposite)
+        observe!(
+            !party.settings.preferences.learn_both_arte_paths,
+            party.settings.preferences.battle_rank => 2,
+            !party.members[0].training.techniques.contains(&opposite),
+            !party.members[0].disabled_techniques.contains(&opposite),
+            party.members[0].shortcut(0) => None,
+            party.members[0].training.arte_bindings.iter().all(|binding| binding.technique != opposite),
+            party.members[0].training.technique_uses[&opposite] => 37,
         );
-        assert_eq!(party.members[0].technique_uses[&opposite], 37);
     }
     Ok(())
 }

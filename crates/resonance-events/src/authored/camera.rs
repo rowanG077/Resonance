@@ -3,45 +3,15 @@ use super::*;
 use symphonia_constants::WaitCondition;
 
 // Keep read-only measurements and write-only bounds out of the editable properties.
-const PROPERTY: Type = field_enum!(
-    "game::camera::Property",
-    CameraProperty,
-    FovHundredths,
-    PositionRate,
-    TargetRate
-);
-const FLAG: Type = field_enum!(
-    "game::camera::Flag",
-    CameraProperty,
-    Follow,
-    AnchorToActor,
-    AxisX,
-    AxisY,
-    AxisZ
-);
-const MEASUREMENT: Type = field_enum!(
-    "game::camera::Measurement",
-    CameraProperty,
-    AngleX,
-    AngleZ,
-    Distance
-);
-const BOUND: Type = field_enum!(
-    "game::camera::Bound",
-    CameraProperty,
-    PositionMinX,
-    PositionMaxX,
-    PositionMinY,
-    PositionMaxY,
-    PositionMinZ,
-    PositionMaxZ,
-    TargetMinX,
-    TargetMaxX,
-    TargetMinY,
-    TargetMaxY,
-    TargetMinZ,
-    TargetMaxZ
-);
+field_types! {
+    PROPERTY: camera::Property = CameraProperty { FovHundredths, PositionRate, TargetRate }
+    FLAG: camera::Flag = CameraProperty { Follow, AnchorToActor, AxisX, AxisY, AxisZ }
+    MEASUREMENT: camera::Measurement = CameraProperty { AngleX, AngleZ, Distance }
+    BOUND: camera::Bound = CameraProperty {
+        PositionMinX, PositionMaxX, PositionMinY, PositionMaxY, PositionMinZ, PositionMaxZ,
+        TargetMinX, TargetMaxX, TargetMinY, TargetMaxY, TargetMinZ, TargetMaxZ,
+    }
+}
 
 field_api! {
     camera::get(property: PROPERTY) -> I32 => GetCameraProperty;

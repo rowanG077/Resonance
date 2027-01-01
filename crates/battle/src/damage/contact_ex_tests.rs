@@ -1,28 +1,22 @@
+use super::cases::Combat;
 use super::*;
-use crate::{Activity, Control, HitProtection, Side, tests::actor};
+use crate::tests::prelude::*;
+use crate::{ChargeLevel, HitProtection, ProtectionMode, conditions::ConditionLabel};
+use DamageKind::{Magic, Slash};
+use Draw::{Avoidance, Critical, CriticalChance, Variance};
+use Power::{Fixed, Normal};
 
-fn rule(kind: DamageKind, power: Power) -> HitRule {
-    HitRule {
-        kind,
-        power,
-        overlimit_pause: true,
-        ..crate::tests::hit()
-    }
-}
-
-fn target() -> Actor {
-    let mut target = actor(Side::Enemy);
-    target.control = Control::Manual;
-    target.hp = 1_000;
-    target.equipment.max_hp = 1_000;
-    target.guard.break_pressure = 10;
-    target
+fn physical(power: Power) -> Combat {
+    let mut c = Combat::new(Slash, power);
+    c.health(1000);
+    c.target.control = Control::Manual;
+    c.target.guard.break_pressure = 10;
+    c
 }
 
 #[test]
 fn variable_uses_hp_quarters_before_proficiency() {
-    let mut owner = actor(Side::Party);
-    owner.equipment.damage.variable_attack = true;
+    let mut owner = actor(Side::Party).with_ex([Ex::VariableAttack]);
     owner.equipment.max_hp = 2000;
     owner.equipment.stats.slash = 200;
     for (hp, expected) in [
@@ -48,267 +42,149 @@ fn variable_uses_hp_quarters_before_proficiency() {
 
 #[test]
 fn counter_guarantees_physical_criticals_against_attacking_opponents() {
-    let mut owner = actor(Side::Party);
-    owner.equipment.stats.slash = 200;
-    owner.equipment.damage.physical_counter = true;
-    let normal = resolve(
-        &owner,
-        &mut target(),
-        rule(DamageKind::Slash, Power::Normal),
-        100,
-        [0.; 3],
-        &mut neutral_roll,
-        false,
-    );
-    assert!(!normal.critical);
+    let mut c = physical(Normal);
+    c.owner.equipment.stats.slash = 200;
+    c.owner.equip_ex([Ex::PhysicalCounter]);
+    let baseline = c.probe();
+    assert!(!baseline.critical);
+    c.context.activity = Activity::Action;
+    c.target.guard.pressure = 9;
+    c.rule.guard_pressure = 1;
+    let counter = baseline.amount * 3 / 2;
     for (kind, power, breaks) in [
-        (DamageKind::Slash, Power::Normal, false),
-        (DamageKind::Slash, Power::Normal, true),
-        (DamageKind::Slash, Power::Fixed(19), false),
-        (DamageKind::Magic, Power::Fixed(19), false),
+        (Slash, Normal, false),
+        (Slash, Normal, true),
+        (Slash, Fixed(19), false),
+        (Magic, Fixed(19), false),
     ] {
-        let mut target = target();
-        target.guard.active = breaks;
-        target.guard.pressure = 9;
-        let mut hit = rule(kind, power);
-        hit.guard.pressure = 1;
-        let mut draws = Vec::new();
-        let result = resolve_with_condition(
-            &owner,
-            &mut target,
-            Activity::Action,
-            hit,
-            100,
-            [0.; 3],
-            &mut |draw| {
-                draws.push(draw);
-                neutral_roll(draw)
-            },
-            false,
-            [2; 2],
-        )
-        .0;
-        if power == Power::Normal {
-            assert!(matches!(
-                draws.as_slice(),
-                [Draw::Variance, Draw::CriticalChance, Draw::Critical]
-            ));
-            assert_eq!(result.guard == GuardResult::Broken, breaks);
-            assert_eq!(result.critical, !breaks);
-            assert_eq!(result.amount, normal.amount * 3 / 2);
+        let mut case = c.clone();
+        case.target.guard.active = breaks;
+        case.rule.kind = kind;
+        case.rule.power = power;
+        let i = case.strike();
+        if power == Normal {
+            assert_eq!(i.draws, [Variance, CriticalChance, Critical]);
+            assert_eq!(i.hit.guard == GuardResult::Broken, breaks);
+            assert_eq!((i.hit.critical, i.hit.amount), (!breaks, counter));
         } else {
-            assert!(draws.is_empty());
-            assert!(!result.critical);
-            assert_eq!(result.amount, 19);
+            observe!(i.draws.is_empty(), (i.hit.critical, i.hit.amount) => (false, 19));
         }
     }
 }
 
 #[test]
 fn late_physical_bonuses_compound_without_consuming_charge() {
-    let mut owner = actor(Side::Party);
-    owner.equipment.stats.slash = 200;
-    owner.equipment.stats.accuracy = 25;
-    owner.equipment.contact.technique_balance = 100;
-    owner.control_ex_state.charge = crate::ChargeLevel::Strong;
-    owner.equipment.damage.elemental_physical_boost = true;
-    owner.equipment.damage.weapon_species = Some(crate::Species::Human);
-    let mut recipient = target();
-    recipient.species = crate::Species::Human;
-    let mut hit_rule = rule(DamageKind::Slash, Power::Normal);
-    hit_rule.element = HitElement::Element(Element::Fire);
+    let mut c = physical(Normal);
+    c.owner.equipment.stats.slash = 200;
+    c.owner.equipment.stats.accuracy = 25;
+    c.owner.equipment.technique_balance = 100;
+    c.owner.control_ex_state.charge = ChargeLevel::Strong;
+    c.owner.equip_ex([Ex::ElementalPhysicalBoost]);
+    c.owner.equipment.damage.weapon_species = Some(crate::Species::Human);
+    c.target.species = crate::Species::Human;
+    c.rule.element = HitElement::Element(Element::Fire);
     // Each stage truncates: 100 -> 105 -> 147 -> 161 -> 181.
-    for (reduced, expected) in [(false, 181), (true, 163)] {
-        recipient.equipment.damage.damage_reduction = reduced;
-        let hit = resolve(
-            &owner,
-            &mut recipient.clone(),
-            hit_rule,
-            100,
-            [0.; 3],
-            &mut neutral_roll,
-            false,
-        );
-        assert_eq!(hit.amount, expected);
-        assert!(hit.boosted && !hit.critical);
-        assert_eq!(owner.control_ex_state.charge, crate::ChargeLevel::Strong);
+    let bonus = |c: &Combat, i: cases::Impact| {
+        observe!(c.owner.control_ex_state.charge => ChargeLevel::Strong, !i.hit.critical);
+        (i.hit.amount, i.hit.boosted)
+    };
+    for (reduced, amount) in [(false, 181), (true, 163)] {
+        let mut case = c.clone();
+        case.target.equipment.ex.set(Ex::DamageReduction, reduced);
+        let i = case.strike();
+        assert_eq!(bonus(&case, i), (amount, true), "{reduced}");
     }
-    recipient.equipment.damage.damage_reduction = false;
-    owner.side = Side::Enemy;
-    assert_eq!(
-        resolve(
-            &owner,
-            &mut recipient.clone(),
-            hit_rule,
-            100,
-            [0.; 3],
-            &mut neutral_roll,
-            false
-        )
-        .amount,
-        173
-    );
+    c.owner.side = Side::Enemy;
+    assert_eq!(c.probe().amount, 173);
     // Fixed physical hits skip early defenses, while the shared reduction still applies.
-    recipient.conditions = crate::conditions::Conditions::new(crate::conditions::Layers {
-        base: Condition::Guard.into(),
-        ..Default::default()
-    });
-    recipient.equipment.damage.physical_damage_reduction = true;
-    for (kind, power, reduced, expected, boosted) in [
-        (DamageKind::Slash, 40, false, 68, true),
-        (DamageKind::Slash, 40, true, 62, true),
-        (DamageKind::Magic, 40, false, 40, false),
-        (DamageKind::Magic, 40, true, 36, false),
-        (DamageKind::Magic, 9, true, 9, false),
+    c.target.conditions = Conditions::from_base(Condition::Guard.into());
+    c.target.equipment.damage.physical_damage_reduction = true;
+    for (kind, power, reduced, amount, boosted) in [
+        (Slash, 40, false, 68, true),
+        (Slash, 40, true, 62, true),
+        (Magic, 40, false, 40, false),
+        (Magic, 40, true, 36, false),
+        (Magic, 9, true, 9, false),
     ] {
-        hit_rule.kind = kind;
-        hit_rule.power = Power::Fixed(power);
-        recipient.equipment.damage.damage_reduction = reduced;
-        let hit = resolve(
-            &owner,
-            &mut recipient.clone(),
-            hit_rule,
-            100,
-            [0.; 3],
-            &mut neutral_roll,
-            false,
-        );
-        assert_eq!(hit.amount, expected);
-        assert_eq!(hit.boosted, boosted);
-        assert!(!hit.critical);
-        assert_eq!(owner.control_ex_state.charge, crate::ChargeLevel::Strong);
-    }
-}
-
-#[test]
-fn nullification_reports_avoided_hits_and_keeps_failed_hits() {
-    let owner = actor(Side::Party);
-    for (avoidance, avoided) in [(4, true), (5, false)] {
-        let mut target = target();
-        target.equipment.damage.nullify_damage = true;
-        let (hit, label) = resolve_with_condition(
-            &owner,
-            &mut target,
-            Activity::Idle,
-            rule(DamageKind::Slash, Power::Fixed(8)),
-            100,
-            [0.; 3],
-            &mut |draw| match draw {
-                Draw::Avoidance => avoidance,
-                _ => neutral_roll(draw),
-            },
-            false,
-            [2; 2],
-        );
-        assert_eq!(hit.protection == HitProtection::Avoided, avoided);
-        assert_eq!(hit.hp_change, if avoided { 0 } else { -8 });
+        let mut case = c.clone();
+        case.rule.kind = kind;
+        case.rule.power = Fixed(power);
+        case.target.equipment.ex.set(Ex::DamageReduction, reduced);
+        let i = case.strike();
         assert_eq!(
-            label,
-            avoided.then_some(crate::conditions::ConditionLabel::ExSkillEffect)
+            bonus(&case, i),
+            (amount, boosted),
+            "{kind:?} {power} {reduced}"
         );
     }
 }
 
-#[test]
-fn nullification_preserves_defenses_and_blocks_ailments() {
-    let owner = actor(Side::Party);
-    let mut target = target();
-    target.equipment.damage.nullify_damage = true;
-    target.reaction.armor.threshold = 10;
-    target.reaction.protection.mode = crate::ProtectionMode::Down;
-    target.reaction.stagger.window = 1;
-    target.guard.active = true;
-    let mut hit_rule = rule(DamageKind::Slash, Power::Fixed(64));
-    hit_rule.reaction.armor_damage = 3;
-    hit_rule.condition = Some(HitCondition {
-        condition: resonance_content::battle_action::Condition::Curse,
-        chance: 100,
-        value: 0,
-    });
-    let (hit, label) = resolve_with_condition(
-        &owner,
-        &mut target,
-        Activity::Idle,
-        hit_rule,
-        100,
-        [0.; 3],
-        &mut |draw| match draw {
-            Draw::Avoidance => 0,
-            _ => neutral_roll(draw),
-        },
-        false,
-        [2; 2],
-    );
-    assert_eq!((hit.amount, hit.hp_change), (0, 0));
-    assert_eq!(target.reaction.armor.received, 0);
-    assert!(
-        hit.protection == HitProtection::Avoided
-            && hit.suppresses_reaction()
-            && target.guard.active
-    );
-    assert_eq!(hit.guard, GuardResult::None);
-    assert!(!hit.is_unblocked_damage());
-    assert!(target.conditions.effective().is_empty());
-    assert_eq!(
-        label,
-        Some(crate::conditions::ConditionLabel::ExSkillEffect)
-    );
-}
-
-#[test]
-fn suppression_checks_damage_after_guard_and_all_divide_before_stagger() {
-    let owner = actor(Side::Party);
-    for (raw, breaks, divide, avoided) in [
-        (9, true, false, true),
-        (10, true, false, false),
-        (19, true, true, true),
-        (20, true, true, false),
-        (20, false, false, true),
-        (50, false, false, false),
-        (99, false, true, true),
-        (100, false, true, false),
-    ] {
-        let mut target = target();
-        target.equipment.damage.suppress_small_hits = true;
-        target.guard.active = true;
-        target.guard.reduction = 80;
-        let mut rule = rule(DamageKind::Slash, Power::Fixed(raw));
-        rule.guard.breaks = breaks;
-        rule.guard.pressure = 1;
-        rule.reaction.stagger = 3;
-        let (hit, label) = resolve_with_condition(
-            &owner,
-            &mut target,
-            Activity::Idle,
-            rule,
-            100,
-            [0.; 3],
-            &mut neutral_roll,
-            divide,
-            [2; 2],
-        );
-        assert_eq!(hit.protection == HitProtection::Avoided, avoided);
-        assert_eq!(hit.hp_change, if avoided { 0 } else { -10 });
-        assert_eq!(
-            hit.guard,
-            if !breaks {
-                GuardResult::Blocked {
-                    first: true,
-                    special: false,
-                }
-            } else if avoided {
-                GuardResult::None
-            } else {
-                GuardResult::Broken
-            }
-        );
-        assert_eq!(target.guard.active, !breaks);
-        assert_eq!(target.guard.pressure, 1);
-        assert_eq!(
-            target.reaction.stagger.received,
-            if breaks && !avoided { 3 } else { 0 }
-        );
-        assert_eq!(hit.is_unblocked_damage(), breaks && !avoided);
-        assert_eq!(label, None);
+resonance_content::scenarios! {
+    nullification_reports_avoided_hits_and_keeps_failed_hits(
+        c = physical(Fixed(8)); (roll, avoided, change, label) in [
+            (4, true, 0, Some(ConditionLabel::ExSkillEffect)), (5, false, -8, None),
+        ]
+    ) {
+        {
+            c.target.equip_ex([Ex::NullifyDamage]);
+            c.rolls.push((Avoidance, roll));
+            let i = c.strike();
+        } => [(i.hit.protection == HitProtection::Avoided) => avoided,
+              i.hit.hp_change => change, i.label => label];
+    }
+    nullification_preserves_defenses_and_blocks_ailments(c = physical(Fixed(64))) {
+        {
+            c.target.equip_ex([Ex::NullifyDamage]);
+            c.target.reaction.armor.threshold = 10;
+            c.target.reaction.protection.mode = ProtectionMode::Down;
+            c.target.reaction.stagger.window = 1;
+            c.target.guard.active = true;
+            c.rule.armor_damage = 3;
+            c.rule.condition = Some(certain_condition(Condition::Curse));
+            c.rolls.push((Avoidance, 0));
+            let i = c.strike();
+            let hit = i.hit;
+        } => [
+            hit.amount => 0, hit.hp_change => 0, c.target.reaction.armor.received => 0,
+            hit.protection => HitProtection::Avoided, hit.suppresses_reaction(),
+            c.target.guard.active, hit.guard => GuardResult::None, !hit.is_unblocked_damage(),
+            c.target.conditions.effective().is_empty(), i.label => Some(ConditionLabel::ExSkillEffect),
+        ];
+    }
+    suppression_checks_damage_after_guard_and_all_divide_before_stagger(
+        c = physical(Fixed(0)); (breaks, divide, below, threshold) in [
+            (true, false, 9, 10), (true, true, 19, 20),
+            // The unscaled guarded sample deliberately falls well below the threshold.
+            (false, false, 20, 50), (false, true, 99, 100),
+        ]
+    ) {
+        {
+            c.target.equip_ex([Ex::SuppressSmallHits]);
+            c.target.guard.active = true;
+            c.target.guard.reduction = 80;
+            c.rule.guard_pressure = 1;
+            c.rule.stagger = 3;
+            c.rule.breaks_guard = breaks;
+            c.context.scale.divide = divide;
+            let sample = |power| {
+                let mut case = c.clone();
+                case.rule.power = Fixed(power);
+                let i = case.strike();
+                assert_eq!(case.target.guard.active, !breaks);
+                assert_eq!(case.target.guard.pressure, 1);
+                assert_eq!(i.label, None);
+                (i.hit, case.target.reaction.stagger.received)
+            };
+            let (hit, stagger) = sample(below);
+        } => [
+            hit.protection => HitProtection::Avoided, hit.hp_change => 0,
+            hit.guard => if breaks { GuardResult::None } else { GuardResult::FIRST_BLOCK },
+            !hit.is_unblocked_damage(), stagger => 0,
+        ];
+        { let (hit, stagger) = sample(threshold); } => [
+            hit.protection != HitProtection::Avoided, hit.hp_change => -10,
+            hit.guard => if breaks { GuardResult::Broken } else { GuardResult::FIRST_BLOCK },
+            hit.is_unblocked_damage() => breaks, stagger => if breaks { 3 } else { 0 },
+        ];
     }
 }

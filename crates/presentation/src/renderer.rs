@@ -1,5 +1,8 @@
 //! Backend selection, scheduling and draw configuration for Resonance's authored shaders.
 mod backend;
+mod shaders;
+pub use shaders::FrameShaders;
+pub(super) mod fullscreen;
 mod transforms;
 pub(crate) use transforms::{SerialTransformPlugin, Stats as TransformStats};
 mod uploads;
@@ -42,49 +45,24 @@ pub fn render_plugins(render: bevy::render::RenderPlugin) -> bevy::app::PluginGr
         .add(crate::texture::TexturePlugin)
         .add_before::<bevy::transform::TransformPlugin>(SerialTransformPlugin)
         .disable::<bevy::transform::TransformPlugin>()
-        // The native frame renderer draws every camera; Bevy's camera render
-        // graphs are not installed.
-        .disable::<bevy::core_pipeline::CorePipelinePlugin>()
         .add(FramePlugin)
 }
 
-/// What the native frame renderer uses of Bevy's core pipeline: the
-/// fullscreen triangle effects import, the blit pipeline SMAA writes its output
-/// with, and submission of the frame's command buffers.
+/// The native frame owns every camera, the shader library and command submission.
 struct FramePlugin;
 
 impl Plugin for FramePlugin {
     fn build(&self, app: &mut App) {
-        // Registered under Bevy's path, as its core pipeline does, so its
-        // import and `FullscreenShader` resolve.
-        let path = std::path::Path::new("bevy_core_pipeline/fullscreen_vertex_shader.wesl");
-        app.world()
-            .resource::<bevy::asset::io::embedded::EmbeddedAssetRegistry>()
-            .insert_asset(
-                concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/src/fullscreen_vertex_shader.wesl"
-                )
-                .into(),
-                path,
-                include_bytes!("fullscreen_vertex_shader.wesl").as_slice(),
-            );
-        let shader: Handle<bevy::shader::Shader> = app
-            .world()
-            .resource::<AssetServer>()
-            .load(bevy::asset::AssetPath::from_path(path).with_source("embedded"));
-        app.add_plugins(bevy::core_pipeline::blit::BlitPlugin)
-            // Cameras have no render graph of Bevy's to run; the native frame
-            // draws them. The label only satisfies Bevy's camera hook.
-            .register_required_components_with::<Camera, bevy::render::camera::CameraRenderGraph>(
-                || bevy::render::camera::CameraRenderGraph::new(NativeFrame),
-            );
-        let Some(render) = app.get_sub_app_mut(RenderApp) else {
+        // The label satisfies Bevy's camera hook. The native frame draws all cameras.
+        app.register_required_components_with::<Camera, bevy::render::camera::CameraRenderGraph>(
+            || bevy::render::camera::CameraRenderGraph::new(NativeFrame),
+        );
+        if app.get_sub_app(RenderApp).is_none() {
             return;
-        };
-        render
-            .insert_resource(FullscreenShaderLibrary(shader))
-            .init_resource::<bevy::core_pipeline::FullscreenShader>()
+        }
+        let shaders = FrameShaders::load(&mut app.world_mut().resource_mut::<Assets<Shader>>());
+        app.sub_app_mut(RenderApp)
+            .insert_resource(shaders)
             .add_systems(
                 RenderGraph,
                 submit_commands.in_set(RenderGraphSystems::Submit),
@@ -126,10 +104,6 @@ impl Plugin for FramePlugin {
 /// The render graph label of every camera; nothing runs it.
 #[derive(bevy::ecs::schedule::ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash)]
 struct NativeFrame;
-
-/// Keeps the fullscreen shader library loaded for the imports that use it.
-#[derive(Resource)]
-struct FullscreenShaderLibrary(#[allow(dead_code)] Handle<bevy::shader::Shader>);
 
 /// Submit the frame's recorded command buffers, as Bevy's core pipeline does.
 /// Exclusive, so the render systems' deferred command buffers are applied

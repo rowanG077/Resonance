@@ -39,17 +39,10 @@ the notification appears and what happens after the skit ends.
 ## Change the notification title
 
 Run `./resonance mod init workshop/stranger`, then save this as
-`workshop/stranger/skits/an-assassin/skit.patch.sym`.
+`workshop/stranger/skits/an-assassin/skit.patch.jsonc`.
 
-```text
-script assets;
-use assets::Skit;
-
-pub fn patch(original: Skit) -> Skit {
-    let mut skit = original;
-    skit.title = "A Mysterious Stranger";
-    return skit;
-}
+```json
+{ "title": "A Mysterious Stranger" }
 ```
 
 ```sh
@@ -61,10 +54,10 @@ you see it. For a first viewing, finish the Unison Attack tutorial at
 Ossa Trail and step onto the Sylvarant world map. Entering the map is
 the `entry` trigger. Here's how to read the other requirements.
 
-- `party` requires Lloyd and Colette in the formation.
-- `story` runs from `UnisonAttackTutorialComplete` (1403000) through
-  `AifreadDepartureRumorHeard` (1502000), inclusive.
-- `condition` combines four `not` checks with `all`. Sheena must be out
+- The `party` check requires Lloyd and Colette in the formation.
+- The `story_progress` range runs from `UnisonAttackTutorialComplete`
+  (1403000) through `AifreadDepartureRumorHeard` (1502000), inclusive.
+- Four `not` checks in the `all` group require Sheena to be out
   of the formation and flags 201–203 must all be clear. Look up those
   numbers in `scripts/std/story.sym` under `StoryFlag`. They mark the
   defeat of the Water, Wind and Light Seal guardians.
@@ -91,15 +84,18 @@ into a separate mod.
 ```
 
 Open `workshop/pass-skit/skits/an-assassin/skit.jsonc`.
-In `notification`, replace `"location": "sylvarant"` with
-`"location": {"field": "fields/moonlit-pass"}`. Enable Moonlit Pass
-and your new mod together. The story and party requirements still apply.
+In `notification.condition.all`, replace `"sylvarant"` with
+`{"fields": ["fields/moonlit-pass"]}`. Enable Moonlit Pass and your
+new mod together. The story and party requirements still apply.
 
 | Inside `notification` | Choices |
 | --- | --- |
 | `trigger` | `entry` for arrival or `exploration` for periodic checks during free movement |
-| `location` | A `field` key, a `fields` array of keys, `"any_field"`, `"overworld"`, `"sylvarant"` or `"tethe_alla"`. Omit for anywhere. |
-| `condition` | Combine `all`, `any` and `not` with checks such as `flag`, `viewed`, `member`, `item` and `title`. |
+| `condition` | Combine `all`, `any` and `not` with checks such as `flag`, `viewed`, `member`, `item` and `title`. Omit for an unconditional prompt. |
+
+A `party` check names the characters required in the formation. A `fields`
+check lists the maps where the skit can appear. For broader areas, use
+`"any_field"`, `"overworld"`, `"sylvarant"` or `"tethe_alla"` as a condition.
 
 Use `range` with a `min`, a `max` or both to test story progress,
 level, time or affinity rank. For `affinity_rank`, list the comparison
@@ -140,7 +136,7 @@ time it stays on screen. Changing the words leaves the voice, talking animation
 and media waits intact. To refine the wording, edit the existing diff
 and press R.
 
-Keep the timing instructions, voice cues and `media.speed` when editing
+Keep the timing instructions, voice cues and `speed` when editing
 [translated lines](localization.md#translate-dialogue). Even a
 [silent voice](audio.md#replace-one-voice) can time a wait.
 To add a skit, give it a `skits/<name>/skit.jsonc`,
@@ -278,8 +274,13 @@ named track replaces the current named track. Placing a cutout with
 ### Try the blink
 
 Put the portrait and its three KTX2 files in `workshop/stranger`.
-In your title patch, add `skit.script = "skits/an-assassin/blink.sym";`
-before `return skit;`. Save this short test as
+Add a `script` field to the title patch in `skits/an-assassin/skit.patch.jsonc`.
+
+```json
+{ "title": "A Mysterious Stranger", "script": "skits/an-assassin/blink.sym" }
+```
+
+Save this short test as
 `workshop/stranger/skits/an-assassin/blink.sym`. A `script field;` task
 can play a named track directly inside a skit.
 
@@ -305,5 +306,5 @@ operations in the entry task and its helpers. Preview and gameplay run
 the same check before playback.
 
 Reload `skits/an-assassin` in the preview. Look for two blinks
-in 400 ticks. Remove the `skit.script` assignment to restore
+in 400 ticks. Remove the `script` field from your patch to restore
 the dialogue and the original numbered timelines.

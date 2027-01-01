@@ -1,13 +1,22 @@
 //! Public media names survive changes to the layout of an import.
 //! A preparation captures the selected mapping separately from the shared file.
+use crate::prelude::*;
 use crate::{field_audio::speech::Clock, library::validate_path};
-use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 
 #[cfg(feature = "media-export")]
 pub mod export;
 pub(crate) mod links;
+
+/// Validate JSON or GLB and keep an embedded buffer borrowed from the input.
+pub fn gltf_document(data: &[u8]) -> Result<(gltf::Document, Option<&[u8]>)> {
+    let (json, bin) = if data.starts_with(b"glTF") {
+        resonance_formats::gltf::glb_chunks(data)?
+    } else {
+        (data, None)
+    };
+    let doc = gltf::Document::from_json(gltf::json::deserialize::from_slice(json)?)?;
+    Ok((doc, bin))
+}
 
 /// Identity of one file in a capture. Only the library can qualify a file
 /// with its supplying layer. The declaration on disk is always a plain path.
@@ -16,7 +25,7 @@ pub(crate) mod links;
 pub struct StorageKey {
     #[serde(skip)]
     pub(crate) layer: Option<usize>,
-    pub(crate) path: String,
+    pub(crate) path: Arc<str>,
 }
 
 impl StorageKey {
@@ -29,15 +38,12 @@ impl StorageKey {
     }
 }
 
-impl From<String> for StorageKey {
-    fn from(path: String) -> Self {
-        Self { layer: None, path }
-    }
-}
-
-impl From<&str> for StorageKey {
-    fn from(path: &str) -> Self {
-        path.to_owned().into()
+impl<T: Into<Arc<str>>> From<T> for StorageKey {
+    fn from(path: T) -> Self {
+        Self {
+            layer: None,
+            path: path.into(),
+        }
     }
 }
 
@@ -48,7 +54,7 @@ impl std::fmt::Display for StorageKey {
 }
 
 /// The importer, library and prepared snapshots all use the same selection.
-/// The snapshot qualifies the source key with the layer that supplied it.
+/// The library qualifies the source key once, when it admits the layer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "Fields")]
 pub struct Binding {
@@ -62,7 +68,7 @@ pub struct Binding {
 #[serde(rename_all = "lowercase")]
 pub enum Selector {
     Whole,
-    Clip(String),
+    Clip(Arc<str>),
     Region([u32; 4]),
     Silence(Clock),
 }
@@ -80,7 +86,7 @@ impl Selector {
 struct Fields {
     #[serde(default)]
     source: String,
-    clip: Option<String>,
+    clip: Option<Arc<str>>,
     region: Option<[u32; 4]>,
     silence: Option<Clock>,
 }
@@ -120,41 +126,31 @@ impl Binding {
     /// Check a declaration in a collection. Loose files don't supply selectors.
     pub fn validate(&self) -> Result<()> {
         if let Some(clock) = self.silence() {
-            ensure!(
-                self.source.is_empty(),
-                "silent media must contain only a clock"
-            );
-            return clock.validate();
+            self.source
+                .is_empty()
+                .require("silent media must contain only a clock")?;
+            return clock.validate_speech();
         }
         let path = self.source.as_str();
         validate_path(path)?;
-        ensure!(
-            path.starts_with("_packed/") && !path.split('/').any(|p| p.starts_with('.')),
-            "expected a private media source under _packed/"
-        );
-        ensure!(
-            matches!(self.extension(), "glb" | "flac" | "ktx2"),
-            "unsupported source {}",
-            self.source
-        );
+        (path.starts_with("_packed/") && !path.split('/').any(|p| p.starts_with('.')))
+            .require("expected a private media source under _packed/")?;
+        matches!(self.extension(), "glb" | "flac" | "ktx2")
+            .require_with(|| format!("unsupported source {}", self.source))?;
         if let Some(clip) = self.clip() {
-            ensure!(
-                self.extension() == "glb"
-                    && !clip.trim().is_empty()
-                    && !clip.contains('#')
-                    && !clip.chars().any(char::is_control),
-                "invalid GLB clip {clip:?}"
-            );
+            (self.extension() == "glb"
+                && !clip.trim().is_empty()
+                && !clip.contains('#')
+                && !clip.chars().any(char::is_control))
+            .require_with(|| format!("invalid GLB clip {clip:?}"))?;
         }
         if let Some([x, y, w, h]) = self.region() {
-            ensure!(
-                self.extension() == "ktx2"
-                    && w > 0
-                    && h > 0
-                    && x.checked_add(w).is_some()
-                    && y.checked_add(h).is_some(),
-                "invalid sprite rectangle"
-            );
+            (self.extension() == "ktx2"
+                && w > 0
+                && h > 0
+                && x.checked_add(w).is_some()
+                && y.checked_add(h).is_some())
+            .require("invalid sprite rectangle")?;
         }
         Ok(())
     }
@@ -178,11 +174,8 @@ impl Binding {
         }
     }
     pub fn motion(self) -> Result<crate::animation::MotionRef> {
-        ensure!(
-            self.extension() == "glb",
-            "expected a motion, got {}",
-            self.source
-        );
+        (self.extension() == "glb")
+            .require_with(|| format!("expected a motion, got {}", self.source))?;
         let clip = match self.selector {
             Selector::Clip(clip) => Some(clip),
             Selector::Whole => None,
@@ -206,13 +199,10 @@ pub fn validate_reference(reference: &str) -> Result<()> {
         return validate_name(reference);
     }
     validate_path(reference)?;
-    ensure!(
-        !["media/", "_packed/"]
-            .iter()
-            .any(|p| reference.starts_with(p)),
-        "use a bank#member reference for {reference}"
-    );
-    Ok(())
+    (!["media/", "_packed/"]
+        .iter()
+        .any(|p| reference.starts_with(p)))
+    .require_with(|| format!("use a bank#member reference for {reference}"))
 }
 
 /// Read from a live capture, prepared files, or a standalone evidence bundle.
@@ -220,14 +210,36 @@ pub fn validate_reference(reference: &str) -> Result<()> {
 pub trait Reader {
     fn read(&mut self, path: &str) -> Result<Arc<[u8]>>;
     fn resolve(&mut self, name: &str) -> Result<Binding>;
+
+    /// Read an ordinary file within its byte budget. Snapshots can enforce
+    /// the limit before allocating. Callback readers check the returned bytes.
+    fn read_file(&mut self, path: &str, limit: usize) -> Result<Arc<[u8]>> {
+        validate_path(path)?;
+        let bytes = self.read(path)?;
+        (bytes.len() <= limit)
+            .require_with(|| format!("content resource exceeds {limit} bytes: {path}"))?;
+        Ok(bytes)
+    }
+
+    /// Optional source of already decoded metadata. Evidence and arbitrary
+    /// callback readers supply their own bytes without a library.
+    fn admissions(&self) -> Option<&crate::library::Library> {
+        None
+    }
 }
 
 impl<T: Reader + ?Sized> Reader for &mut T {
+    fn read_file(&mut self, path: &str, limit: usize) -> Result<Arc<[u8]>> {
+        (**self).read_file(path, limit)
+    }
     fn read(&mut self, path: &str) -> Result<Arc<[u8]>> {
         (**self).read(path)
     }
     fn resolve(&mut self, name: &str) -> Result<Binding> {
         (**self).resolve(name)
+    }
+    fn admissions(&self) -> Option<&crate::library::Library> {
+        (**self).admissions()
     }
 }
 
@@ -259,12 +271,22 @@ pub fn plain(read: impl FnMut(&str) -> Result<Arc<[u8]>>) -> impl Reader {
     reader(read, |name| anyhow::bail!("no media collection for {name}"))
 }
 
-impl Reader for crate::library::Snapshot {
+impl Reader for crate::library::Snapshot<'_> {
+    fn read_file(&mut self, path: &str, limit: usize) -> Result<Arc<[u8]>> {
+        // Snapshot checks cancellation and validates ordinary paths on read.
+        if path.contains('#') {
+            validate_path(path)?;
+        }
+        self.read(path, limit)
+    }
     fn read(&mut self, path: &str) -> Result<Arc<[u8]>> {
         self.read(path, crate::preparation::ASSET_LIMIT)
     }
     fn resolve(&mut self, name: &str) -> Result<Binding> {
         self.resolve(name)
+    }
+    fn admissions(&self) -> Option<&crate::library::Library> {
+        Some(self.library())
     }
 }
 
@@ -275,21 +297,7 @@ impl Reader for &crate::prepared::Files {
     fn resolve(&mut self, name: &str) -> Result<Binding> {
         crate::prepared::Files::resolve(self, name)
     }
-}
-
-impl crate::library::Snapshot {
-    pub fn reader<'a>(&'a mut self, cancelled: &'a impl Fn() -> bool) -> impl Reader + 'a {
-        struct Checked<'a>(&'a mut crate::library::Snapshot, &'a dyn Fn() -> bool);
-        impl Reader for Checked<'_> {
-            fn read(&mut self, path: &str) -> Result<Arc<[u8]>> {
-                ensure!(!(self.1)(), "asset preparation cancelled");
-                self.0.read(path, crate::preparation::ASSET_LIMIT)
-            }
-            fn resolve(&mut self, name: &str) -> Result<Binding> {
-                ensure!(!(self.1)(), "asset preparation cancelled");
-                self.0.resolve(name)
-            }
-        }
-        Checked(self, cancelled)
+    fn admissions(&self) -> Option<&crate::library::Library> {
+        self.library()
     }
 }

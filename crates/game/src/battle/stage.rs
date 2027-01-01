@@ -1,103 +1,91 @@
 //! Verify a selected arena's complete dependency closure before activation.
-use anyhow::{Result, ensure};
+use crate::prelude::*;
 use resonance_content::{
+    animation::{
+        Motion, Skeleton,
+        pose::{self, Palette},
+    },
     battle_stage::{self, Stage},
-    prepared::Files,
 };
-use std::collections::BTreeMap;
 
 /// Prepare a named arena independently. Its capture operation also accepts a
 /// caller-owned snapshot for the full encounter preparation boundary.
 pub fn prepare_named(
     library: &resonance_content::library::Library,
     arena: &battle_stage::document::Key,
-
     diagnostics: resonance_content::diagnostics::Diagnostics,
-    cancelled: impl Fn() -> bool,
+    cancelled: impl Fn() -> bool + Sync,
 ) -> Result<(Files, Stage)> {
-    let mut snapshot = library.snapshot();
-    let stage = battle_stage::document::capture(&mut snapshot, arena, &diagnostics, &cancelled)?;
+    let mut snapshot = library.prepare(diagnostics, &cancelled);
+    let stage = battle_stage::document::capture(&mut snapshot, arena)?;
     if let Some(reason) = &stage.unsupported_reason {
         anyhow::bail!("battle stage {arena} presentation is not prepared: {reason}");
     }
-    let files = Files::from_snapshot(snapshot, cancelled, diagnostics)?;
+    let files = Files::from_snapshot(snapshot)?;
     Model::load(&files, &stage)?;
     Ok((files, stage))
 }
 
 /// Scene-owned animation uses the same indexed, affine-capable poses as actors.
 pub struct Model {
-    pub skeleton: resonance_content::animation::Skeleton,
-    motion: Option<resonance_content::animation::Motion>,
+    pub skeleton: Skeleton,
+    motion: Option<Motion>,
     rate: f32,
 }
 impl Model {
     pub fn load(files: &Files, stage: &Stage) -> Result<BTreeMap<u8, Self>> {
-        stage
-            .layers
-            .iter()
-            .enumerate()
-            .map(|(index, layer)| {
-                let slot = u8::try_from(index)?;
-                let skeleton = resonance_content::animation::Skeleton::from_glb(
-                    &files.read(&layer.model.scene.mesh)?,
-                )?;
-                ensure!(
-                    skeleton
-                        .bones
-                        .iter()
-                        .map(|b| &b.name)
-                        .eq(layer.model.scene.bone_names.iter()),
-                    "stage bone indices differ from its mesh"
-                );
-                let motion = layer
-                    .model
-                    .selected_clip()?
-                    .map(|(_, clip)| {
-                        let motion = clip.read_for_skeleton(files, &skeleton)?;
-                        motion.validate(&skeleton)?;
-                        Ok::<_, anyhow::Error>(motion)
-                    })
-                    .transpose()?;
-                Ok((
-                    slot,
-                    Self {
-                        skeleton,
-                        motion,
-                        rate: layer.animation_rate.unwrap_or(0.5),
-                    },
-                ))
-            })
-            .collect()
+        let mut models = BTreeMap::new();
+        for (index, layer) in stage.layers.iter().enumerate() {
+            let slot = u8::try_from(index)?;
+            let scene = &layer.model.scene;
+            let skeleton = scene.skeleton(&files.read(&scene.mesh)?)?;
+            scene
+                .matches_skeleton(&skeleton)
+                .require("stage bone indices differ from its mesh")?;
+            let motion = if let Some((_, clip)) = layer.model.selected_clip()? {
+                let motion = clip.read_for_skeleton(files, &skeleton)?;
+                motion.validate(&skeleton)?;
+                Some(motion)
+            } else {
+                None
+            };
+            let rate = layer.animation_rate.unwrap_or(0.5);
+            models.insert(
+                slot,
+                Self {
+                    skeleton,
+                    motion,
+                    rate,
+                },
+            );
+        }
+        Ok(models)
     }
-    pub fn pose(&self, tick: u64) -> Result<resonance_content::animation::pose::Palette> {
+    pub fn pose(&self, tick: u64) -> Result<Palette> {
         let Some(motion) = &self.motion else {
-            return resonance_content::animation::pose::Palette::bind(&self.skeleton);
+            return Palette::bind(&self.skeleton);
         };
         let time = if motion.duration_frames > 0. {
             (tick as f32 * self.rate).rem_euclid(motion.duration_frames)
         } else {
             0.
         };
-        let local = resonance_content::animation::pose::sample(&self.skeleton, motion, time)?
+        let local = pose::sample(&self.skeleton, motion, time)?
             .into_iter()
             .map(|bone| bone.value())
             .collect();
-        resonance_content::animation::pose::Palette::new(&self.skeleton, local)
+        Palette::new(&self.skeleton, local)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::Context;
 
     #[test]
     #[ignore = "requires RESONANCE_TEST_ASSETS; samples existing arena GLBs on the CPU"]
     fn installed_arenas_sample_every_named_layer_and_attachment() -> Result<()> {
-        let root =
-            std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?;
-        let library = resonance_content::library::Library::open(std::path::Path::new(&root), &[])?;
+        let library = crate::battle::fixtures::installed_assets()?;
         let mappings = library.document::<resonance_content::resources::NativeBindings<
             battle_stage::document::Definition,
         >>(battle_stage::document::MAPPINGS)?;
@@ -106,10 +94,9 @@ mod tests {
         let mut joints = 0;
         let mut thoda_foreground = Vec::new();
         for (id, key) in mappings.iter() {
-            let mut snapshot = library.snapshot();
-            let stage =
-                battle_stage::document::capture(&mut snapshot, key, &diagnostics, &|| false)?;
-            let files = Files::from_snapshot(snapshot, || false, diagnostics.clone())?;
+            let mut snapshot = library.prepare(diagnostics.clone(), &|| false);
+            let stage = battle_stage::document::capture(&mut snapshot, key)?;
+            let files = Files::from_snapshot(snapshot)?;
             let models = Model::load(&files, &stage)?;
             for tick in [0, 1, 120] {
                 let poses = models
@@ -117,10 +104,11 @@ mod tests {
                     .map(|(&slot, model)| Ok((slot, model.pose(tick)?)))
                     .collect::<Result<BTreeMap<_, _>>>()?;
                 for (&slot, pose) in &poses {
-                    ensure!(
-                        pose.iter().flatten().flatten().all(|v| v.is_finite()),
-                        "nonfinite arena pose"
-                    );
+                    pose.iter()
+                        .flatten()
+                        .flatten()
+                        .all(|v| v.is_finite())
+                        .require("nonfinite arena pose")?;
                     assert_eq!(
                         pose.len(),
                         stage.layers[usize::from(slot)].model.scene.bone_names.len()

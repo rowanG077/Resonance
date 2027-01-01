@@ -1,4 +1,4 @@
-import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
+import resonance_presentation::fullscreen_vertex_shader::FullscreenVertexOutput;
 @group(0) @binding(0) var scene: texture_2d<f32>;
 @group(0) @binding(1) var border: texture_2d<f32>;
 @group(0) @binding(2) var linear_sampler: sampler;

@@ -1,5 +1,10 @@
-use crate::Movement;
-use anyhow::{Result, ensure};
+use crate::prelude::*;
+use crate::{HitRule, Movement};
+use resonance_content::{
+    battle_action::RecoilRequest,
+    battle_profile::{ProfileTraits, RecoilWeight},
+    battle_recoil::Table,
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RecoilKind {
@@ -35,43 +40,34 @@ impl RecoilKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RecoilRule {
-    pub impulse: [f32; 2],
-    pub delay: u8,
-    pub knock_down: bool,
-    pub launch: bool,
-    pub lift_guard: bool,
-    pub guard_speed: f32,
-    /// Prepared planar range for the controlled leader's contact suppression.
-    pub suppression_distance: f32,
-}
-
-impl Default for RecoilRule {
-    fn default() -> Self {
-        Self {
-            impulse: [0.; 2],
-            delay: 0,
-            knock_down: false,
-            launch: false,
-            lift_guard: false,
-            guard_speed: 3.,
-            suppression_distance: 0.,
-        }
+state_record! {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct RecoilRule {
+        fn default() -> Self {}
+        pub impulse: [f32; 2],
+        pub guard_speed: f32 = 3.,
+        /// Prepared planar range for the controlled leader's contact suppression.
+        pub suppression_distance: f32,
     }
 }
 
 impl RecoilRule {
+    pub fn resolve(table: &Table, request: RecoilRequest) -> Result<Self> {
+        Ok(Self {
+            impulse: *table
+                .impulses
+                .get(usize::from(request))
+                .context("missing action recoil impulse")?,
+            guard_speed: table.guard_speed,
+            suppression_distance: table.suppression_distance,
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.impulse.iter().all(|v| v.is_finite()) && self.guard_speed.is_finite(),
-            "invalid recoil impulse"
-        );
-        ensure!(
-            self.suppression_distance.is_finite() && self.suppression_distance >= 0.,
-            "invalid recoil suppression distance"
-        );
-        Ok(())
+        (self.impulse.iter().all(|v| v.is_finite()) && self.guard_speed.is_finite())
+            .require("invalid recoil impulse")?;
+        (self.suppression_distance.is_finite() && self.suppression_distance >= 0.)
+            .require("invalid recoil suppression distance")
     }
 }
 
@@ -82,30 +78,39 @@ pub enum VerticalRecoil {
     Grounded,
 }
 
-/// Prepared actor properties; a grounded actor also cannot launch.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RecoilProfile {
-    pub vertical: VerticalRecoil,
-    pub can_knock_down: bool,
-    pub can_launch: bool,
-    pub clear_pending: bool,
-}
-
-impl Default for RecoilProfile {
-    fn default() -> Self {
-        Self {
-            vertical: VerticalRecoil::Unchanged,
-            can_knock_down: true,
-            can_launch: true,
-            clear_pending: false,
-        }
+state_record! {
+    /// Prepared actor properties; a grounded actor also cannot launch.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct RecoilProfile {
+        fn default() -> Self {}
+        pub vertical: VerticalRecoil = VerticalRecoil::Unchanged,
+        pub can_knock_down: bool = true,
+        pub can_launch: bool = true,
+        pub clear_pending: bool,
     }
 }
 
 impl RecoilProfile {
+    /// Resolve defensive traits once, using the same table as the hit impulses.
+    pub fn resolve(table: &Table, weight: RecoilWeight, traits: &ProfileTraits) -> Self {
+        Self {
+            vertical: match weight {
+                RecoilWeight::Light => VerticalRecoil::Scale(table.light_vertical_scale),
+                RecoilWeight::Heavy => VerticalRecoil::Scale(table.heavy_vertical_scale),
+                RecoilWeight::Grounded => VerticalRecoil::Grounded,
+                RecoilWeight::Normal => VerticalRecoil::Unchanged,
+            },
+            can_knock_down: !traits.knockdown_immune,
+            can_launch: !traits.knockdown_immune
+                && !traits.launch_immune
+                && weight != RecoilWeight::Grounded,
+            clear_pending: traits.clear_pending_on_hit,
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         if let VerticalRecoil::Scale(scale) = self.vertical {
-            ensure!(scale.is_finite(), "invalid recoil scale");
+            scale.is_finite().require("invalid recoil scale")?;
         }
         Ok(())
     }
@@ -126,7 +131,7 @@ impl Recoil {
     pub fn start(
         &mut self,
         movement: &mut Movement,
-        rule: RecoilRule,
+        rule: HitRule,
         profile: RecoilProfile,
         guarded: bool,
         suppressed: bool,
@@ -141,11 +146,11 @@ impl Recoil {
             self.kind = RecoilKind::Launched;
             allowed = true;
         }
-        self.pending = rule.impulse;
+        self.pending = rule.recoil.impulse;
         if !allowed {
             self.pending[0] = 0.;
         }
-        self.delay = rule.delay;
+        self.delay = rule.recoil_delay;
         [movement.forward, movement.vertical] = if self.delay == 0 {
             self.pending
         } else {
@@ -165,7 +170,7 @@ impl Recoil {
         if guarded && !rule.lift_guard {
             movement.vertical = 0.;
             if allowed {
-                movement.forward = rule.guard_speed;
+                movement.forward = rule.recoil.guard_speed;
                 self.kind = RecoilKind::Normal;
             }
         }

@@ -1,0 +1,19 @@
+snapshots	result = (memory::i32[0x0810] = globals[story::GlobalId::Story]);	memory::i32[0x0810] = globals[story::GlobalId::Story]
+snapshots	result = (globals[story::GlobalId::Story] = 1305000);	globals[story::GlobalId::Story] =
+snapshots	result = (memory::i8[0x0814] = 0);	memory::i8[0x0814] = 0
+snapshots	result = (memory::i32[0x0810] == 1304000);	memory::i32[0x0810] == story::StoryStage::FirstAngelNightCampPending
+snapshots	result = (memory::i32[0x0818] = globals[story::GlobalId::ColetteAngelProgress]);	memory::i32[0x0818] = globals[story::GlobalId::ColetteAngelProgress]
+snapshots	result = (memory::i32[0x0818] == 301);	memory::i32[0x0818] == story::ColetteAngelStage::FourthSealNightComplete
+snapshots	result = (memory::i32[0x0820] = globals[story::GlobalId::WindSealProgress]);	memory::i32[0x0820] = globals[story::GlobalId::WindSealProgress]
+snapshots	result = (memory::i32[0x0820] == s32(21000));	memory::i32[0x0820] == s32(story::WindSealStage::SealReleaseConversationComplete)
+snapshots	result = (memory::i32[0x0824] = globals[story::GlobalId::WaterSealProgress]);	memory::i32[0x0824] = globals[story::GlobalId::WaterSealProgress]
+snapshots	result = (memory::i32[0x0824] == 21000);	memory::i32[0x0824] == story::WaterSealStage::SealReleaseConversationComplete
+copies	result = (memory::i32[0x0808] = u16(115));	memory::i32[0x0808] = u16(items::ItemId::Kirima)
+copies	result = (memory::i32[0x080c] = memory::i32[0x0808]);	memory::i32[0x080C] = memory::i32[0x0808]
+copies	result = native::get_item_count(memory::i32[0x080c]);	get_item_count(item_id: memory::i32[0x080C])
+copies	result = (memory::i32[0x0810] = s16(104));	memory::i32[0x0810] = s16(story::StoryFlag::ManualMovementLearned)
+copies	native::set_event_bit(memory::i32[0x0810]);	set_event_bit(bit: memory::i32[0x0810])
+calculated_ids	result = (memory::i32[0x0808] = (110 + 5));	encoded(items::ItemId::Kirima, 110 + 5)
+calculated_ids	result = native::get_item_count(memory::i32[0x0808]);	get_item_count(item_id: memory::i32[0x0808])
+calculated_ids	result = (memory::i32[0x0810] = -(s16(-104)));	encoded(story::StoryFlag::ManualMovementLearned, -s16(-104))
+calculated_ids	native::set_event_bit(memory::i32[0x0810]);	set_event_bit(bit: memory::i32[0x0810])

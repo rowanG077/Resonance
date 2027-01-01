@@ -51,11 +51,29 @@ impl Heading {
     }
 }
 
+#[derive(serde::Serialize)]
 struct Row {
     text: String,
     overflow: bool,
     character: Option<CharacterKey>,
+    #[serde(skip)]
     heading: Heading,
+}
+
+impl Row {
+    fn item(award: &resonance_game::battle::rewards::ItemAward, name: &str) -> Self {
+        let text = if award.count == 1 {
+            name.to_owned()
+        } else {
+            format!("{name} x{}", award.count)
+        };
+        Self {
+            text,
+            overflow: award.overflow,
+            character: None,
+            heading: Heading::Items,
+        }
+    }
 }
 
 pub(super) struct Results {
@@ -303,7 +321,8 @@ impl Artwork {
         }
     }
 
-    fn draw_spoken_line(&self, background: &mut Batch, lettering: &mut Batch) -> Result<()> {
+    fn draw_spoken_line(&mut self) -> Result<()> {
+        let [background, lettering, ..] = &mut self.ui.results;
         let Some(line) = self.spoken_line.as_ref().filter(|line| !line.hidden) else {
             return Ok(());
         };
@@ -353,19 +372,12 @@ impl Artwork {
     }
     pub(crate) fn results_diagnostic(&self) -> Option<serde_json::Value> {
         let state = self.results.as_ref()?;
-        let rows: Vec<_> = state
-            .rows
-            .iter()
-            .map(|row| {
-                serde_json::json!({
-                    "text": row.text, "overflow": row.overflow,
-                    "character": row.character,
-                })
-            })
-            .collect();
-        Some(
-            serde_json::json!({"page": state.page, "pages": state.pages(), "ready": state.ready(), "rows": rows, "chef": state.model.cook_prompt.as_ref().map(|p| &p.name), "slide_age": state.slide_age, "age": state.age, "experience": state.experience(), "bonus": state.remaining_bonus, "grade": state.grade}),
-        )
+        Some(serde_json::json!({
+            "page": state.page, "pages": state.pages(), "ready": state.ready(),
+            "rows": state.rows, "chef": state.model.cook_prompt.as_ref().map(|p| &p.name),
+            "slide_age": state.slide_age, "age": state.age, "experience": state.experience(),
+            "bonus": state.remaining_bonus, "grade": state.grade,
+        }))
     }
     pub fn results_on_last_page(&self) -> bool {
         self.results.as_ref().is_none_or(Results::ready)
@@ -384,111 +396,84 @@ impl Artwork {
     }
     fn prepare_results(&mut self, model: &Model) -> Result<()> {
         let captions = &self.art.captions;
-        let recipient = |pattern: &str, character: &CharacterKey| -> Result<String> {
-            if !pattern.contains("%s") {
-                return Ok(pattern.to_owned());
-            }
-            let name = model
-                .names
-                .get(character)
-                .context("missing reward recipient name")?;
-            Ok(pattern.replace("%s", name))
-        };
         let mut rows = Vec::new();
         for award in &model.rewards.items {
-            let name = &self.menu_data.item_text(&award.item)?.name;
-            rows.push(Row {
-                text: if award.count == 1 {
-                    name.clone()
-                } else {
-                    format!("{name} x{}", award.count)
-                },
-                overflow: award.overflow,
-                character: None,
-                heading: Heading::Items,
-            });
+            let name = &self.session.rules.item_text(&award.item)?.name;
+            rows.push(Row::item(award, name));
         }
+        use ResultNotice::*;
+        use resonance_game::battle::rewards::MaximumVital::{Hp, Tp};
+        let menu = &self.session.rules;
         for notice in &model.notices {
-            let (character, message) = match notice {
+            let who = notice.character();
+            let name = model.names.get(who);
+            let recipient = |pattern: &str| -> Result<_> {
+                if pattern.contains("%s") {
+                    let name = name.context("missing reward recipient name")?;
+                    Ok(pattern.replace("%s", name))
+                } else {
+                    Ok(pattern.to_owned())
+                }
+            };
+            let bonus = |pattern: &str, amount: u32| -> Result<_> {
+                Ok((
+                    Heading::ExSkill,
+                    format!("{} +{amount}", recipient(pattern)?),
+                ))
+            };
+            let (heading, text) = match notice {
                 // Active members get overhead level markers. A reserve's
                 // level can add a technique notice without announcing the level.
-                ResultNotice::Level { .. } | ResultNotice::TpRecovery { .. } => continue,
-                ResultNotice::MaximumVital {
-                    character,
-                    vital,
-                    amount,
-                } => {
-                    use resonance_game::battle::rewards::MaximumVital;
+                Level { .. } | TpRecovery { .. } => continue,
+                MaximumVital { vital, amount, .. } => {
                     let pattern = match vital {
-                        MaximumVital::Hp => &captions.max_hp,
-                        MaximumVital::Tp => &captions.max_tp,
+                        Hp => &captions.max_hp,
+                        Tp => &captions.max_tp,
                     };
-                    (
-                        character,
-                        format!("{} +{amount}", recipient(pattern, character)?),
-                    )
+                    bonus(pattern, u32::from(*amount))?
                 }
-                ResultNotice::HappinessExperience { character, amount } => (
-                    character,
-                    format!(
-                        "{} +{amount}",
-                        recipient(&captions.bonus_experience, character)?
-                    ),
-                ),
-                ResultNotice::HappinessGald { character, amount } => (
-                    character,
-                    format!("{} +{amount}", recipient(&captions.bonus_gald, character)?),
-                ),
-                ResultNotice::Technique {
-                    character,
-                    name,
-                    technique,
-                } => {
+                HappinessExperience { amount, .. } => bonus(&captions.bonus_experience, *amount)?,
+                HappinessGald { amount, .. } => bonus(&captions.bonus_gald, *amount)?,
+                Technique { technique, .. } => {
+                    let name = name.map_or(who.as_str(), String::as_str);
                     // Insert literal player names only after resolving the second placeholder.
                     let (before, after) = captions
                         .learned_technique
                         .split_once("%s")
                         .context("missing technique recipient placeholder")?;
-                    let technique = &self.menu_data.technique_text(technique)?.name;
+                    let technique = &menu.technique_text(technique)?.name;
                     (
-                        character,
+                        Heading::Info,
                         format!("{before}{name}{}", after.replace("%s", technique)),
                     )
                 }
-                ResultNotice::Title { character, title } => (
-                    character,
-                    captions
+                Title { title, .. } => {
+                    let text = captions
                         .earned_title
-                        .replace("%s", &self.menu_data.title_text(title)?.name),
-                ),
-                ResultNotice::CompoundEx { character } => {
-                    (character, recipient(&captions.compound_ex, character)?)
+                        .replace("%s", &menu.title_text(title)?.name);
+                    (Heading::Info, text)
                 }
-                ResultNotice::Cooking {
-                    character,
-                    recipe,
-                    success,
+                CompoundEx { .. } => (Heading::Info, recipient(&captions.compound_ex)?),
+                Cooking {
+                    recipe, success, ..
                 } => {
                     let pattern = if *success {
                         &captions.cooked
                     } else {
                         &captions.cooking_failed
                     };
-                    let recipe = &self.menu_data.cooking_text()?.recipe(recipe)?.name;
-                    (character, pattern.replace("%s", recipe))
+                    let recipe = &menu.recipe_text(recipe)?.name;
+                    (
+                        Heading::Cook { success: *success },
+                        pattern.replace("%s", recipe),
+                    )
                 }
             };
             rows.push(Row {
-                text: message,
+                text,
                 overflow: false,
-                character: Some(character.clone()),
-                heading: match notice {
-                    ResultNotice::Cooking { success, .. } => Heading::Cook { success: *success },
-                    ResultNotice::MaximumVital { .. }
-                    | ResultNotice::HappinessExperience { .. }
-                    | ResultNotice::HappinessGald { .. } => Heading::ExSkill,
-                    _ => Heading::Info,
-                },
+                character: Some(who.clone()),
+                heading,
             });
         }
         for text in rows
@@ -551,12 +536,12 @@ impl Artwork {
             state.advance(elapsed);
         }
     }
-    fn draw_results(&self, fraction: f32) -> Result<[Batch; 5]> {
-        let mut batches: [Batch; 5] = Default::default();
-        let [bars, dialogue, lettering, _, shine] = &mut batches;
-        self.draw_spoken_line(bars, dialogue)?;
+    fn draw_results(&mut self, fraction: f32) -> Result<()> {
+        layers::clear(&mut self.ui.results);
+        self.draw_spoken_line()?;
+        let [bars, dialogue, lettering, button, shine] = &mut self.ui.results;
         let Some(state) = &self.results else {
-            return Ok(batches);
+            return Ok(());
         };
         stats::draw(
             state,
@@ -571,90 +556,66 @@ impl Artwork {
             let Some(first) = rows.first() else { continue };
             let [x, y, _, _] = state.panel(page, offset);
             let advance = if items { 12. } else { 14. };
-            for (shift, colors) in [(2., [[0, 0, 0, 128]; 2]), (0., self.art.result_colors[2])] {
-                text::italic(
-                    &mut batches[2],
-                    &self.art.font,
-                    &first.heading.label(&self.art.captions),
-                    [x + 8. + shift, y - HEADING_OFFSET + shift],
-                    [16., 16.],
-                    advance,
-                    0.,
-                    colors,
-                )?;
-            }
+            lettering.shadowed(
+                &self.art.font,
+                &first.heading.label(&self.art.captions),
+                [x + 8., y - HEADING_OFFSET],
+                ([16., 16.], advance, 0.),
+                (2., [0, 0, 0, 128]),
+                self.art.result_colors[2],
+            )?;
             for (index, row) in rows.iter().enumerate() {
-                text::fit_aspect(
-                    &mut batches[1],
-                    &self.font,
-                    &row.text,
-                    [
-                        x + if items {
-                            8. + (index % 2) as f32 * 264.
-                        } else {
-                            40.
-                        },
-                        y + if items {
-                            10. + (index / 2) as f32 * 26.
-                        } else {
-                            14.
-                        },
-                        if items { 242. } else { 472. },
-                        if items { 24. } else { 20. },
-                    ],
-                    if row.overflow {
-                        [128, 85, 70, 255]
-                    } else {
-                        [128, 128, 128, 255]
-                    },
-                    if items { 18. / 24. } else { 16. / 20. },
-                )?;
+                let (bounds, aspect) = if items {
+                    let left = x + (8. + (index % 2) as f32 * 264.);
+                    let top = y + (10. + (index / 2) as f32 * 26.);
+                    ([left, top, 242., 24.], 18. / 24.)
+                } else {
+                    ([x + 40., y + 14., 472., 20.], 16. / 20.)
+                };
+                let color = if row.overflow {
+                    [128, 85, 70, 255]
+                } else {
+                    [128, 128, 128, 255]
+                };
+                text::fit_aspect(dialogue, &self.font, &row.text, bounds, color, aspect)?;
             }
         }
         if state.model.cook_prompt.is_some() {
-            let rect = crate::input_icons::action_rect_state(
-                self.windows.input_atlas(),
+            let uv = prompt(
+                &self.windows,
                 &self.settings.keymap,
-                resonance_content::input::StandardAction::Alternate,
+                StandardAction::Alternate,
                 false,
-                self.windows.prompt_device(),
             );
-            batches[3].quad([512., 420., 536., 444.], glyph_uv(rect), [1.; 4]);
+            button.quad([512., 420., 536., 444.], uv, [1.; 4]);
             text::fit(
-                &mut batches[1],
+                dialogue,
                 &self.font,
                 &self.art.captions.cook_prompt,
                 [536., 420., 84., 32.],
                 [128, 128, 128, 255],
             )?;
         }
-        Ok(batches)
+        Ok(())
     }
     pub(super) fn render_results(&mut self, fraction: f32, commands: &mut Commands) -> Result<()> {
         let result = (|| {
-            let batches = self.draw_results(fraction)?;
+            self.draw_results(fraction)?;
             if let Some(state) = &self.results {
                 self.windows.render_battle_results_panel(
                     state
                         .visible_pages(fraction)
                         .map(|(page, offset)| state.panel(page, offset)),
-                    &self.font,
-                    &self.dialogue,
                     &self.settings,
                     commands,
                 )?;
-            }
-            for (layer, batch) in self.ui.results.iter_mut().zip(batches) {
-                layer.upload(batch, commands)?;
             }
             Ok(())
         })();
         if result.is_err() {
             self.results = None;
             self.windows.clear_page(commands);
-            for layer in &mut self.ui.results {
-                layer.show(false, commands);
-            }
+            layers::clear(&mut self.ui.results);
         }
         result
     }
@@ -663,33 +624,39 @@ impl Artwork {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use resonance_content::observe;
     use resonance_game::battle::rewards::{ItemAward, Rewards};
 
-    fn awards(count: u16) -> Vec<ItemAward> {
-        (1..=count)
-            .map(|item| ItemAward {
-                item: resonance_content::items::Key::new(format!("items/{item}")).unwrap(),
-                overflow: false,
-                count: 1,
-                discoveries: Vec::new(),
-            })
-            .collect()
+    fn award(item: resonance_content::items::Key, count: u16, overflow: bool) -> ItemAward {
+        ItemAward {
+            item,
+            count,
+            overflow,
+            discoveries: Vec::new(),
+        }
     }
 
+    fn lloyd() -> CharacterKey {
+        CharacterKey::new("characters/lloyd").unwrap()
+    }
     fn results_with_meal(item_count: u16) -> Results {
+        let item = |id| resonance_content::items::Key::new(format!("items/{id}")).unwrap();
+        let items = (1..=item_count)
+            .map(|id| award(item(id), 1, false))
+            .collect();
         let model = Model {
             names: Default::default(),
             rewards: Rewards {
                 experience: 100,
                 combo_experience: 123,
                 gald: 0,
-                items: awards(item_count),
+                items,
             },
             grade: -25,
             maximum_combo: 0,
             combat_ticks: 0,
             notices: vec![ResultNotice::Cooking {
-                character: CharacterKey::new("characters/lloyd").unwrap(),
+                character: lloyd(),
                 recipe: resonance_content::cooking::Key::new("cooking/recipes/sandwich").unwrap(),
                 success: true,
             }],
@@ -699,22 +666,13 @@ mod tests {
             .rewards
             .items
             .iter()
-            .map(|award| Row {
-                text: award
-                    .item
-                    .as_str()
-                    .strip_prefix("items/")
-                    .unwrap()
-                    .to_string(),
-                overflow: false,
-                character: None,
-                heading: Heading::Items,
-            })
+            .zip(1..)
+            .map(|(award, id)| Row::item(award, &id.to_string()))
             .collect();
         rows.push(Row {
             text: "Cooked Sandwich".into(),
             overflow: false,
-            character: Some(CharacterKey::new("characters/lloyd").unwrap()),
+            character: Some(lloyd()),
             heading: Heading::Cook { success: true },
         });
         Results::new(&model, rows, 640., Vec::new())
@@ -735,73 +693,54 @@ mod tests {
             state.sounds.clear();
             state.age = state.first_notice_at;
             state.advance(1);
-            state.next_page();
-            assert!(!state.ready());
-            assert_eq!(
-                state.visible_pages(0.).collect::<Vec<_>>(),
-                [(0, 0.), (1, width)]
-            );
-            state.next_page();
-            state.advance(0);
-            assert_eq!(state.slide_age, Some(0));
-            assert!(state.sounds.is_empty());
-            state.advance(10);
-            assert_eq!(
-                state.visible_pages(0.5).collect::<Vec<_>>(),
-                [(0, -width * 0.525), (1, width - width * 0.525)]
-            );
-            assert_eq!(
-                state.page_characters(0.5).collect::<Vec<_>>(),
-                [(
-                    &CharacterKey::new("characters/lloyd").unwrap(),
-                    width - width * 0.525
-                )]
-            );
-            state.next_page();
-            state.advance(10);
-            assert!(!state.ready());
-            assert_eq!(
-                state.visible_pages(0.).collect::<Vec<_>>(),
-                [(0, -width), (1, 0.)]
-            );
+            // Confirm during a slide cannot skip the incoming page.
+            for (elapsed, fraction, progress) in [(0, 0., 0.), (10, 0.5, 0.525), (10, 0., 1.)] {
+                state.next_page();
+                state.advance(elapsed);
+                let travel = width * progress;
+                let offset = width - travel;
+                observe!(format_args!("viewport {width}, travel {travel}");
+                    !state.ready();
+                    state.visible_pages(fraction).collect::<Vec<_>>() => [(0, -travel), (1, offset)];
+                    state.page_characters(fraction).collect::<Vec<_>>() => [(&lloyd(), offset)];
+                );
+                if elapsed == 0 {
+                    state.next_page();
+                    observe!(state.slide_age => Some(0), state.sounds.is_empty());
+                }
+            }
             // Both pages start/end outside the complete viewport, including sidebands.
             assert!(96. + width > 320. + width / 2.);
             assert!(616. - width < 320. - width / 2.);
             state.advance(1);
-            assert!(state.ready());
-            assert_eq!(state.visible_pages(0.).collect::<Vec<_>>(), [(1, 0.)]);
+            observe!(state.ready(), state.visible_pages(0.).collect::<Vec<_>>() => [(1, 0.)]);
             state.next_page();
-            assert!(state.sounds.is_empty());
-            assert_eq!(state.model.rewards.items[0].count, 1);
+            observe!(state.sounds.is_empty(), state.model.rewards.items[0].count => 1);
         }
     }
 
     #[test]
     fn reward_counters_reveal_experience_and_grade_in_sequence() {
         let mut state = results_with_meal(1);
-        state.advance(151);
-        assert_eq!((state.experience(), state.remaining_bonus), (100, 123));
-        state.advance(0);
-        assert_eq!((state.experience(), state.remaining_bonus), (100, 123));
-        for (expected, grade) in [
-            ((211, 12), -9),
-            ((222, 1), -18),
-            ((223, 0), -17),
-            ((223, 0), -16),
-            ((223, 0), -15),
-            ((223, 0), -25),
+        for (elapsed, bonus, grade) in [
+            (151, 123, 0),
+            (0, 123, 0),
+            (1, 12, -9),
+            (1, 1, -18),
+            (1, 0, -17),
+            (1, 0, -16),
+            (1, 0, -15),
+            (1, 0, -25),
         ] {
-            state.advance(1);
-            assert_eq!((state.experience(), state.remaining_bonus), expected);
-            assert_eq!(state.grade, grade);
+            state.advance(elapsed);
+            observe!(format_args!("transfer tick {}",state.tick());
+                state.experience() => 223 - bonus;
+                state.remaining_bonus => bonus;
+                state.grade => grade;
+            );
         }
-        assert_eq!(
-            (
-                state.model.rewards.experience,
-                state.model.rewards.combo_experience
-            ),
-            (100, 123)
-        );
+        let rewards = &state.model.rewards;
+        assert_eq!((rewards.experience, rewards.combo_experience), (100, 123));
         let mut state = results_with_meal(1);
         state.model.grade = 25;
         state.advance(151);
@@ -837,54 +776,31 @@ mod tests {
         state.advance(ITEM_HOLD_TICKS - 2);
         assert_eq!(state.page, 3);
         state.advance(1);
-        assert_eq!(state.slide_age, Some(0));
-        assert_eq!(state.page, 4);
-        assert!(!state.ready());
+        observe!(state.slide_age => Some(0), state.page => 4, !state.ready());
         state.advance(PAGE_SLIDE_TICKS + 1);
-        assert!(state.ready());
-        assert_eq!(
-            state.page_characters(0.).collect::<Vec<_>>(),
-            [(&CharacterKey::new("characters/lloyd").unwrap(), 0.)]
-        );
+        observe!(state.ready(), state.page_characters(0.).collect::<Vec<_>>() => [(&lloyd(), 0.)]);
     }
 
     #[test]
     #[ignore = "requires current font and item/technique catalogues; CPU drawing only"]
     fn result_pages_fit_literal_names_and_cooking_and_failed_displays_can_finish() -> Result<()> {
         use resonance_content::diagnostics::Diagnostics;
-        use resonance_game::battle::rewards::{ItemAward, MaximumVital, Rewards};
-        let (mut hud, materials, _app) = test_artwork()?;
-        let namespace = hud
-            .session
-            .namespace
-            .as_ref()
-            .context("missing HUD namespace")?
-            .clone();
-        let character = |role: Character| {
-            namespace.native_key::<resonance_content::characters::Entry>(role as u32)
-        };
-        let [lloyd, regal, genis, raine, kratos] = [
-            Character::Lloyd,
-            Character::Regal,
-            Character::Genis,
-            Character::Raine,
-            Character::Kratos,
-        ]
-        .map(character);
-        let (lloyd, regal, genis, raine, kratos) = (lloyd?, regal?, genis?, raine?, kratos?);
+        use resonance_game::battle::rewards::MaximumVital;
+        let (mut hud, _app) = test_artwork()?;
+        let namespace = hud.session.namespace.clone();
+        use Character::{Genis, Kratos, Lloyd, Raine, Regal};
+        let [lloyd, regal, genis, raine, kratos]: [CharacterKey; 5] =
+            fixtures::party_keys(&hud, &[Lloyd, Regal, Genis, Raine, Kratos])?
+                .try_into()
+                .unwrap();
         let recipe = namespace.native_key::<resonance_content::cooking::Recipe>(0)?;
         let mut model = Model {
-            names: Default::default(),
+            names: [(regal.clone(), "R%s".into())].into(),
             rewards: Rewards {
                 experience: 100,
                 combo_experience: 30,
                 gald: 50,
-                items: vec![ItemAward {
-                    item: namespace.native_key::<resonance_content::items::Entry>(1)?,
-                    count: 2,
-                    overflow: true,
-                    discoveries: Vec::new(),
-                }],
+                items: vec![award(namespace.native_key(1)?, 2, true)],
             },
             grade: -25,
             maximum_combo: 2,
@@ -892,7 +808,6 @@ mod tests {
             notices: vec![
                 ResultNotice::Technique {
                     character: regal.clone(),
-                    name: "R%s".into(),
                     technique: namespace
                         .native_key::<resonance_content::arte::document::Entry>(201)?,
                 },
@@ -933,45 +848,37 @@ mod tests {
         };
         let diagnostics = Diagnostics::new(true);
         hud.synchronize_results(&model, &diagnostics)?;
-        assert_eq!(
-            hud.results.as_ref().unwrap().rows[1].text,
-            "R%s acquired \"Mirage\""
-        );
-        assert_eq!(hud.results.as_ref().unwrap().rows.len(), 7);
-        assert!(hud.results.as_ref().unwrap().rows[0].overflow);
+        let rows = &hud.results.as_ref().unwrap().rows;
+        assert_eq!(rows[1].text, "R%s acquired \"Mirage\"");
+        assert_eq!(rows.len(), 7);
+        assert!(rows[0].overflow);
         assert!(!hud.results_on_last_page());
-        let default_prompts = hud.draw_results(0.)?;
-        assert_eq!(default_prompts[3].positions.len(), 4);
-        hud.settings.keymap.assign(
-            resonance_content::input::StandardAction::Alternate,
-            resonance_content::input::PhysicalInput::Key("F11".into()),
-        );
-        hud.settings.keymap.assign(
-            resonance_content::input::StandardAction::Alternate,
-            resonance_content::input::PhysicalInput::Button("RightTrigger2".into()),
-        );
-        let remapped_prompts = hud.draw_results(0.)?;
+        hud.draw_results(0.)?;
+        let original = hud.ui.results[3].uv();
+        assert_eq!(hud.ui.results[3].len(), 1);
+        use resonance_content::input::{PhysicalInput::*, StandardAction::Alternate};
+        for input in [Key("F11".into()), Button("RightTrigger2".into())] {
+            hud.settings.keymap.assign(Alternate, input);
+        }
+        hud.draw_results(0.)?;
         assert_ne!(
-            default_prompts[3].uv, remapped_prompts[3].uv,
+            original,
+            hud.ui.results[3].uv(),
             "Cook must follow the configured input"
         );
         let mut two_items = model.clone();
-        two_items.rewards.items.push(ItemAward {
-            item: namespace.native_key(2)?,
-            overflow: false,
-            count: 1,
-            discoveries: Vec::new(),
-        });
-        let mut frame = fixtures::frame(fixtures::actor(Default::default()));
+        two_items
+            .rewards
+            .items
+            .push(award(namespace.native_key(2)?, 1, false));
+        let mut frame = fixtures::frame(1, 0);
         frame.victory_results_active = true;
         // Count HUD updates from synchronization, including that first update.
         // The one-item panel leaves earlier because it entered over a shorter distance.
         for (rewards, first_moving_update) in [(&two_items, 173), (&model, 165)] {
             hud.results = None;
             hud.synchronize_results(rewards, &diagnostics)?;
-            for _ in 1..first_moving_update - 1 {
-                hud.advance(&frame, false)?;
-            }
+            hud.advance_ticks(&frame, first_moving_update - 2, false)?;
             hud.next_result_page();
             assert_eq!(hud.results.as_ref().unwrap().page, 0);
             hud.advance(&frame, false)?;
@@ -985,8 +892,7 @@ mod tests {
             hud.next_result_page();
             hud.advance_results(PAGE_SLIDE_TICKS + 1);
         }
-        assert!(hud.results_on_last_page());
-        assert_eq!(hud.take_result_sounds(), [1, 38].repeat(pages - 2));
+        observe!(hud.results_on_last_page(), hud.take_result_sounds() => [1, 38].repeat(pages - 2));
         let meal = ResultNotice::Cooking {
             character: regal.clone(),
             recipe: recipe.clone(),
@@ -1000,52 +906,41 @@ mod tests {
         hud.synchronize_results(&model, &diagnostics)?;
         assert!(hud.take_result_sounds().is_empty());
         hud.next_result_page();
-        assert_eq!(hud.take_result_sounds(), [1, 7, 38]);
-        assert!(!hud.results_on_last_page());
+        observe!(hud.take_result_sounds() => [1, 7, 38], !hud.results_on_last_page());
         hud.advance_results(PAGE_SLIDE_TICKS + 1);
         assert!(hud.results_on_last_page());
-        assert!(
-            hud.results
-                .as_ref()
-                .unwrap()
-                .rows
-                .last()
-                .unwrap()
-                .text
-                .starts_with("Failed to cook ")
-        );
+        let rows = &hud.results.as_ref().unwrap().rows;
+        assert!(rows.last().unwrap().text.starts_with("Failed to cook "));
         model.maximum_combo = u16::MAX;
         hud.synchronize_results(&model, &diagnostics)?;
         for page in 0..hud.results.as_ref().unwrap().pages() {
             hud.results.as_mut().unwrap().page = page;
-            let draw = hud.draw_results(0.)?;
-            assert!(draw[..3].iter().all(|b| !b.indices.is_empty()));
+            hud.draw_results(0.)?;
+            let draw = &hud.ui.results;
+            assert!(draw[..3].iter().all(|b| !b.is_empty()));
             assert!(
                 draw[2]
-                    .uv
                     .iter()
+                    .flat_map(|q| &q.uv)
                     .all(|uv| !(uv[0] >= 384. && uv[0] < 512. && uv[1] >= 64. && uv[1] < 128.)),
                 "no native face-button UVs in result font batch"
             );
-            assert!(
-                draw[1..3]
-                    .iter()
-                    .flat_map(|b| &b.positions)
-                    .all(|p| (-320. ..=320.).contains(&p[0]) && (-240. ..=240.).contains(&p[1]))
+            fixtures::assert_bounds(
+                draw[1..3].iter().map(|layer| &layer.batch),
+                [-320., -240., 320., 240.],
             );
         }
         let mut haul = model.clone();
-        haul.rewards.items = awards(37);
-        for (index, award) in haul.rewards.items.iter_mut().enumerate() {
-            award.item = namespace.native_key(u32::try_from(index + 1)?)?;
-        }
+        haul.rewards.items = (1..=37)
+            .map(|id| Ok(award(namespace.native_key(id)?, 1, false)))
+            .collect::<Result<_>>()?;
         haul.notices.clear();
         hud.results = None;
         hud.synchronize_results(&haul, &diagnostics)?;
         let rows = &hud.results.as_ref().unwrap().rows;
         assert_eq!(rows.len(), haul.rewards.items.len());
         for (row, award) in rows.iter().zip(&haul.rewards.items) {
-            assert_eq!(row.text, hud.menu_data.item_text(&award.item)?.name);
+            assert_eq!(row.text, hud.session.rules.item_text(&award.item)?.name);
         }
         hud.advance_results(200);
         for _ in 1..hud.results.as_ref().unwrap().pages() {
@@ -1057,50 +952,39 @@ mod tests {
         hud.synchronize_results(&haul, &diagnostics)?;
         assert!(!hud.results_on_last_page());
         hud.advance_results(ITEM_HOLD_TICKS + PAGE_SLIDE_TICKS + 1);
-        assert!(hud.results_on_last_page());
-        assert_eq!(hud.results.as_ref().unwrap().page, 4);
+        observe!(hud.results_on_last_page(), hud.results.as_ref().unwrap().page => 4);
         hud.results = None;
-        let mut world = World::new();
-        world.insert_resource(materials);
-        let mut queue = bevy::ecs::world::CommandQueue::default();
-        hud.prepare(
-            &mut Commands::new(&mut queue, &world),
-            crate::Resolution::default(),
-        );
-        queue.apply(&mut world);
+        let mut world = hud.prepare_world();
+
         for paranoid in [false, true] {
             let diagnostics = Diagnostics::new(paranoid);
             model.cook_prompt = Some(resonance_game::battle::results::CookPrompt {
                 character: regal.clone(),
                 name: "\u{10ffff}".into(),
             });
-            assert_eq!(
-                hud.synchronize_results(&model, &diagnostics).is_err(),
-                paranoid
+            observe!(
+                hud.synchronize_results(&model, &diagnostics).is_err() => paranoid,
+                diagnostics.has_errors() && hud.results.is_none() && hud.results_on_last_page(),
+                hud.party_portrait(&frame, 0, None).row => 3,
             );
-            assert!(
-                diagnostics.has_errors() && hud.results.is_none() && hud.results_on_last_page()
-            );
-            assert_eq!(hud.party_portrait(&frame, 0, None).row, 3);
             model.cook_prompt.as_mut().unwrap().name = "R%s".into();
             hud.synchronize_results(&model, &Diagnostics::new(true))?;
-            hud.render_results(0., &mut Commands::new(&mut queue, &world))?;
-            queue.apply(&mut world);
+            hud.render_results(0., &mut world.commands())?;
+            world.flush();
             let glyph = std::sync::Arc::make_mut(&mut hud.font)
                 .glyphs
                 .remove(&'C')
                 .unwrap();
-            let rendered = hud.render_results(0., &mut Commands::new(&mut queue, &world));
-            queue.apply(&mut world);
-            assert_eq!(
-                diagnostics.attempt("battle HUD", rendered).is_err(),
-                paranoid
+            let rendered = hud.render_results(0., &mut world.commands());
+            world.flush();
+            observe!(
+                diagnostics.attempt("battle HUD", rendered).is_err() => paranoid,
+                hud.results.is_none() && hud.results_on_last_page(),
             );
-            assert!(hud.results.is_none() && hud.results_on_last_page());
-            assert!(hud.ui.results.iter().all(|layer| {
-                world.get::<Visibility>(layer.rendered.as_ref().unwrap().entity)
-                    == Some(&Visibility::Hidden)
-            }));
+            hud.publish(&mut world.commands())?;
+            world.flush();
+            assert!(hud.ui.results.iter().all(|layer| layer.is_empty()));
+            assert!(hud.canvas.as_ref().unwrap().data.draws().is_empty());
             std::sync::Arc::make_mut(&mut hud.font)
                 .glyphs
                 .insert('C', glyph);

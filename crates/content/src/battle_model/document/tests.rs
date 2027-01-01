@@ -1,154 +1,97 @@
 use super::*;
-use crate::{animation::transform_point, media::plain};
+use crate::observe;
+use crate::{
+    animation::{
+        Interpolation, NodeTrack, Skeleton,
+        fixture::{clip, keys},
+        transform_point,
+    },
+    check::mesh,
+    library::tests::{Fixture, expect_failure},
+    prepared::Files,
+};
 use serde_json::json;
-use std::sync::Arc;
 
 #[test]
 fn costume_animation_groups_share_edits_and_keep_independent_parts_explicit() -> Result<()> {
-    let mut definition: PartyDefinition = serde_json::from_value(json!({
-        "parts": [
-            {"resource":0,"mesh":"body.glb","textures":[],"materials":[]},
-            {"resource":1,"mesh":"outline.glb","textures":[],"materials":[]},
-            {"resource":2,"mesh":"accessory.glb","textures":[],"materials":[]}
-        ],
-        "animations":[
-            {"parts":[0,1],"clips":[{"slots":[0],"motion":"idle.glb","pose_chains":["cape-left","cape-right"]}]},
-            {"parts":[2],"clips":[{"slots":[0],"motion":"accessory.glb"}]}
+    let idle =
+        json!({"resource_slot":0,"motion":"idle.glb","pose_chains":["cape-left","cape-right"]});
+    let source = json!({
+        "parts":[
+            {"mesh":"body.glb","clips":[idle]},
+            {"mesh":"outline.glb","resource":1,"clips":[idle]},
+            {"mesh":"accessory.glb","resource":2,"clips":[{"resource_slot":0,"motion":"accessory.glb"}]}
         ],
         "victory":{"file":"victory.json","costume":"formal"}
-    }))?;
-    let before = definition.clone().take_model_parts()?;
-    definition.animations[0].clips[0].motion = "edited.glb".into();
-    definition.animations[0].clips[0].pose_chains = vec!["hair".into()];
-    let after = definition.clone().take_model_parts()?;
-    for index in [0, 1] {
-        assert_eq!(before[index].clips[0].motion, "idle.glb");
-        assert_eq!(after[index].clips[0].motion, "edited.glb");
-        assert_eq!(after[index].clips[0].pose_chains, ["hair"]);
+    });
+    let mut definition: PartyDefinition = crate::check::compare(source.clone())?;
+    let before = definition.parts.clone();
+    for part in &mut definition.parts[..2] {
+        part.clips[0].motion = "edited.glb".into();
+        part.clips[0].pose_chains = vec!["hair".into()];
     }
-    assert_eq!(after[2].clips, before[2].clips);
-    let mut republished = after;
-    let groups = take_part_animations(&mut republished);
-    assert_eq!(groups.len(), 2);
-    assert_eq!(groups[0].parts, [0, 1]);
-    assert!(republished.iter().all(|part| part.clips.is_empty()));
-    definition.animations[1].parts.push(0);
-    assert!(
-        definition
-            .clone()
-            .take_model_parts()
-            .unwrap_err()
-            .to_string()
-            .contains("multiple animation groups")
-    );
-    definition.animations[1].parts = vec![3];
-    assert!(
-        definition
-            .clone()
-            .take_model_parts()
-            .unwrap_err()
-            .to_string()
-            .contains("missing party animation part")
-    );
-    definition.animations[1].parts.clear();
-    assert!(definition.clone().take_model_parts().is_err());
-    definition.animations[1].parts = vec![2];
-    definition.parts[0].clips = before[0].clips.clone();
-    assert!(
-        definition
-            .clone()
-            .take_model_parts()
-            .unwrap_err()
-            .to_string()
-            .contains("animations section")
+    let published: PartyDefinition = crate::check::decoded(crate::check::wire(&definition)?)?;
+    for (old, part) in before.iter().zip(&published.parts).take(2) {
+        assert_eq!(old.clips[0].motion, "idle.glb");
+        assert_eq!(part.clips[0].motion, "edited.glb");
+        assert_eq!(part.clips[0].pose_chains, ["hair"]);
+    }
+    assert_eq!(published.parts[0].clips, published.parts[1].clips);
+    assert_eq!(published.parts[2].clips, before[2].clips);
+    assert_eq!(published.parts.len(), 3);
+    // Each binding now has a structural owner. An extra grouping section
+    // cannot redirect a clip or add another declaration of the same slot.
+    crate::check::reject_changes::<PartyDefinition>(
+        &source,
+        [
+            ("/parts/0/clips", json!([idle, idle])),
+            ("/parts/1/clips/0/resource_slot", json!(65536)),
+            ("/parts/2/clips", json!([{}])),
+            ("/animations", json!([{"parts":[0,1],"clips":[idle]}])),
+        ],
     );
 
     // The selected wings are a complete admitted field Model, including owner
     // metadata; battle projects its parts without reparsing a smaller wire.
-    let root = tempfile::tempdir()?;
+    let f = Fixture::new();
     let wings = crate::field::document::ModelKey::new("models/field/test-wings")?;
     let party = PartyKey::new("battle/party/test")?;
-    for (path, value) in [
-        (
-            crate::library::DESCRIPTOR.to_owned(),
-            json!({
-                "version":crate::library::VERSION,"game":crate::library::GAME
-            }),
-        ),
-        (
-            "characters/test/character.jsonc".into(),
-            json!({"name":"Test"}),
-        ),
-        (
-            party.entry_path(),
-            json!({
+    crate::check::install! { f, "base";
+        "characters/test/character.jsonc" => json {"name":"Test"};
+        party.entry_path() => json {
             "parts":[{"mesh":"body.glb"}], "wings":wings,
-                "victory":{"file":"victory.jsonc","costume":"default"}
-            }),
-        ),
-        (
-            wings.entry_path(),
-            json!({
-                "character":"characters/test", "native_resource":131428,
-                "parts":[{"mesh":"wings.glb","clips":[{
-                    "motion":"wings-motion.glb","slots":[12,36,40],"duration_seconds":99
-                }]}]
-            }),
-        ),
-    ] {
-        let path = root.path().join(path);
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        std::fs::write(path, serde_json::to_vec(&value)?)?;
+            "victory":{"file":"victory.jsonc","costume":"default"}
+        };
+        wings.entry_path() => json {
+            "character":"characters/test", "native_resource":131428,
+            "parts":[{"mesh":"wings.glb","clips":([12,36,40].map(|slot|json!({
+                "motion":"wings-motion.glb","resource_slot":slot,"duration_seconds":99
+            })))}]
+        };
     }
-    let geometry = resonance_asset_writer::gltf::pack_glb(
-        &json!({"asset":{"version":"2.0"},"nodes":[{
-            "name":"root","extras":{"resonance_bone":0}
-        }]}),
-        &[],
-    )?;
-    for mesh in ["body.glb", "wings.glb"] {
-        std::fs::write(root.path().join(mesh), &geometry)?;
+    let geometry = mesh(&["root"])?;
+    for path in ["base/body.glb", "base/wings.glb"] {
+        f.write(path, &geometry);
     }
-    std::fs::write(
-        root.path().join("wings-motion.glb"),
-        crate::animation::Motion {
-            duration_frames: 30.,
-            tracks: vec![],
-        }
-        .encode(&crate::animation::Skeleton::single("root"))?,
-    )?;
-    let library = crate::library::Library::open(root.path(), &[])?;
-    let mut snapshot = library.snapshot();
-    let (_, captured) = capture_party(&mut snapshot, &party, &Diagnostics::new(true), &|| false)?;
+    f.write(
+        "base/wings-motion.glb",
+        clip(30., []).encode(&Skeleton::single("root"))?,
+    );
+    let mut snapshot = f.open(&[])?.prepare(Diagnostics::new(true), &|| false);
+    let captured = capture_party(&mut snapshot, &party)?;
     let wing = captured.wings.context("selected wings were not prepared")?;
     assert_eq!(wing.bone_names, ["root"]);
-    assert_eq!(
-        wing.clips
-            .iter()
-            .map(|clip| clip.resource_slot)
-            .collect::<Vec<_>>(),
-        [12, 36, 40]
-    );
-    assert!(wing.clips.iter().all(|clip| clip.duration_seconds == 1.));
-    assert!(snapshot.contains_key(&wings.entry_path()));
+    let slots: Vec<_> = wing
+        .clips
+        .iter()
+        .map(|clip| (clip.resource_slot, clip.duration_seconds))
+        .collect();
+    observe!(slots => [(12, 1.), (36, 1.), (40, 1.)], snapshot.contains_key(&wings.entry_path()));
     Ok(())
 }
 
 #[test]
 fn trail_edits_follow_named_joints_and_shared_or_inline_materials() -> Result<()> {
-    let geometry = |names: [&str; 2]| -> Result<Arc<[u8]>> {
-        Ok(resonance_asset_writer::gltf::pack_glb(
-            &json!({
-                "asset":{"version":"2.0"},
-                "nodes":[
-                    {"name":names[0], "extras":{"resonance_bone":0}},
-                    {"name":names[1], "extras":{"resonance_bone":1}}
-                ]
-            }),
-            &[],
-        )?
-        .into())
-    };
     let mut definition = json!({
         "parts":{"0":{"layers":[{
             "resource":0,"mesh":"blade.glb","textures":[],"materials":[],
@@ -156,41 +99,25 @@ fn trail_edits_follow_named_joints_and_shared_or_inline_materials() -> Result<()
         }]}},
         "trails":{"0":{"joints":["blade-base","blade-tip"],"material":"blue"}}
     });
-    let mut files = BTreeMap::from([
-        ("blade.glb", geometry(["blade-tip", "blade-base"])?),
-        (
-            trails::MATERIALS,
-            Arc::<[u8]>::from(serde_json::to_vec(&json!({
-                "blue":{"color":[0.25,0.25,0.75]}
-            }))?),
-        ),
-    ]);
-    let load = |definition: &serde_json::Value,
-                files: &BTreeMap<&str, Arc<[u8]>>,
-                diagnostics: &Diagnostics| {
+    let mut files = Files::default();
+    let palette = |color| serde_json::to_vec(&json!({"blue":{"color":color}})).map(Into::into);
+    files.insert("blade.glb".into(), mesh(&["blade-tip", "blade-base"])?);
+    files.insert(trails::MATERIALS.into(), palette([0.25, 0.25, 0.75])?);
+    let load = |definition: &serde_json::Value, files: &Files, diagnostics: &Diagnostics| {
         read_weapon(
             serde_json::from_value(definition.clone())?,
             diagnostics,
-            plain(|path| {
-                files
-                    .get(path)
-                    .cloned()
-                    .with_context(|| format!("missing file {path}"))
-            }),
+            files,
         )
     };
     let strict = Diagnostics::new(true);
     let before = load(&definition, &files, &strict)?;
     assert_eq!(before.trails[&0].bones, [1, 0]);
     assert_eq!(before.trails[&0].material.color, [0.25, 0.25, 0.75]);
-    files.insert("blade.glb", geometry(["blade-base", "blade-tip"])?);
-    files.insert(
-        trails::MATERIALS,
-        serde_json::to_vec(&json!({"blue":{"color":[1,0,0]}}))?.into(),
-    );
+    files.insert("blade.glb".into(), mesh(&["blade-base", "blade-tip"])?);
+    files.insert(trails::MATERIALS.into(), palette([1., 0., 0.])?);
     let edited = load(&definition, &files, &strict)?;
-    assert_eq!(edited.trails[&0].bones, [0, 1]);
-    assert_eq!(edited.trails[&0].material.color, [1., 0., 0.]);
+    observe!(edited.trails[&0].bones => [0, 1], edited.trails[&0].material.color => [1., 0., 0.]);
 
     // An inline custom material needs no palette file. Ordered repeated points
     // remain useful for a tapered ribbon and must not be sorted or deduplicated.
@@ -198,35 +125,26 @@ fn trail_edits_follow_named_joints_and_shared_or_inline_materials() -> Result<()
     definition["trails"]["0"]["material"] = json!({"color":[0,1,0],"additive":false});
     definition["trails"]["0"]["joints"] = json!(["blade-tip", "blade-base", "blade-tip"]);
     let custom = load(&definition, &files, &strict)?;
-    assert_eq!(custom.trails[&0].bones, [1, 0, 1]);
-    assert!(!custom.trails[&0].material.additive);
+    observe!(custom.trails[&0].bones => [1, 0, 1], !custom.trails[&0].material.additive);
     definition["trails"]["0"]["joints"][0] = "missing".into();
     let tolerant = Diagnostics::default();
     let broken = load(&definition, &files, &tolerant)?;
     assert!(broken.trails.is_empty() && !broken.parts.is_empty());
     assert!(tolerant.has_errors());
-    assert!(
-        format!("{:#}", load(&definition, &files, &strict).unwrap_err())
-            .contains("absent joint missing")
-    );
-    definition["trails"]["0"]["joints"] = json!(["blade-tip", "blade-tip"]);
-    files.insert("blade.glb", geometry(["blade-tip", "blade-tip"])?);
-    assert!(
-        format!("{:#}", load(&definition, &files, &strict).unwrap_err())
-            .contains("ambiguous joint blade-tip")
-    );
-    files.insert("blade.glb", geometry(["blade-base", "blade-tip"])?);
+    let reject = |files: &Files, definition: &serde_json::Value, reason: &str| {
+        expect_failure(load(definition, files, &strict), &[reason]);
+    };
+    reject(&files, &definition, "absent joint missing");
+    let trail = &mut definition["trails"]["0"];
+    trail["joints"] = json!(["blade-tip", "blade-tip"]);
+    files.insert("blade.glb".into(), mesh(&["blade-tip", "blade-tip"])?);
+    reject(&files, &definition, "ambiguous joint blade-tip");
+    files.insert("blade.glb".into(), mesh(&["blade-base", "blade-tip"])?);
     definition["trails"]["0"]["material"] = "unknown".into();
-    files.insert(trails::MATERIALS, Arc::from(&b"{}"[..]));
-    assert!(
-        format!("{:#}", load(&definition, &files, &strict).unwrap_err())
-            .contains("unknown trail material unknown")
-    );
-    assert!(
-        load(&definition, &files, &Diagnostics::default())?
-            .trails
-            .is_empty()
-    );
+    files.insert(trails::MATERIALS.into(), (&b"{}"[..]).into());
+    reject(&files, &definition, "unknown trail material unknown");
+    let tolerant = load(&definition, &files, &Diagnostics::default())?;
+    assert!(tolerant.trails.is_empty());
     Ok(())
 }
 
@@ -240,12 +158,7 @@ fn model_edits_supply_combat_rigs_and_named_attachments_without_sidecars() -> Re
             {"name":"hilt", "extras":{"resonance_bone":0}, "children":[0], "translation":[5,0,0]}
         ]
     });
-    let glow = resonance_asset_writer::gltf::pack_glb(
-        &json!({
-            "asset":{"version":"2.0"}, "nodes":[{"name":"glow", "extras":{"resonance_bone":0}}]
-        }),
-        &[],
-    )?;
+    let glow = mesh(&["glow"])?;
     let mut definition = json!({
         "attachment_nodes":{"0":"blade-tip"}, "independent_layers":[3],
         "layers":[
@@ -257,29 +170,21 @@ fn model_edits_supply_combat_rigs_and_named_attachments_without_sidecars() -> Re
     });
     let load =
         |definition: &serde_json::Value, geometry: &serde_json::Value| -> Result<ModelPart> {
-            let files: BTreeMap<&str, Arc<[u8]>> = [
-                ("model.json", serde_json::to_vec(definition)?.into()),
-                (
-                    "blade.glb",
-                    resonance_asset_writer::gltf::pack_glb(geometry, &[])?.into(),
-                ),
-                ("glow.glb", glow.clone().into()),
-            ]
-            .into();
-            serde_json::from_value::<Model>(definition.clone())?.prepare(plain(|path| {
-                files
-                    .get(path)
-                    .cloned()
-                    .with_context(|| format!("unexpected file {path}"))
-            }))
+            let mut files = Files::default();
+            files.insert("model.json".into(), serde_json::to_vec(definition)?.into());
+            files.insert(
+                "blade.glb".into(),
+                resonance_formats::gltf::pack_glb(geometry, &[])?.into(),
+            );
+            files.insert("glow.glb".into(), glow.clone());
+            serde_json::from_value::<Model>(definition.clone())?.prepare(&files)
         };
     let original = load(&definition, &geometry)?;
-    assert_eq!(original.rig.attachments[&0], 1);
-    assert_eq!(
-        original.layer_skeletons.keys().copied().collect::<Vec<_>>(),
-        [3]
+    crate::observe!("base attachments and layer skeletons";
+        original.rig.attachments[&0] => 1;
+        original.layer_skeletons.keys().copied().collect::<Vec<_>>() => [3];
+        original.layer_skeletons[&3].bones[0].name => "glow";
     );
-    assert_eq!(original.layer_skeletons[&3].bones[0].name, "glow");
     let position = |model: &ModelPart| -> Result<[f32; 3]> {
         Ok(transform_point(
             model.rig.skeleton.bind_pose()?.global[usize::from(model.rig.attachments[&0])],
@@ -291,13 +196,12 @@ fn model_edits_supply_combat_rigs_and_named_attachments_without_sidecars() -> Re
     let edited = load(&definition, &geometry)?;
     assert_eq!(position(&edited)?, [27., 0., 0.]);
     let published = serde_json::to_value(Model::try_from(edited)?)?;
-    assert!(published.get("model").is_none() && published.get("rig").is_none());
-    assert_eq!(
-        published["attachment_nodes"],
-        definition["attachment_nodes"]
+    crate::observe!("editable model has no prepared rig";
+        published.get("model").is_none() && published.get("rig").is_none();
+        published["attachment_nodes"] => definition["attachment_nodes"];
+        published["independent_layers"] => json!([3]);
+        !serde_json::to_string(&published)?.contains("bones");
     );
-    assert_eq!(published["independent_layers"], json!([3]));
-    assert!(!serde_json::to_string(&published)?.contains("bones"));
 
     // Ordinary editor group nodes stay in the hierarchy even though gameplay
     // indexes only the actual joints. Their transforms also survive animation.
@@ -310,54 +214,37 @@ fn model_edits_supply_combat_rigs_and_named_attachments_without_sidecars() -> Re
     let grouped = load(&definition, &geometry)?;
     assert_eq!(grouped.rig.skeleton.bones[1].parent, Some(0));
     assert_eq!(position(&grouped)?, [137., 0., 0.]);
-    use crate::animation::{Channel, Interpolation, Motion, NodeTrack, Track, Transform};
-    let motion = Motion {
-        duration_frames: 30.,
-        tracks: vec![Track {
-            bone: 0,
-            nodes: vec![std::sync::Arc::new(NodeTrack {
-                visibility: None,
-                translation: Some(Channel {
-                    interpolation: Interpolation::Linear,
-                    times: vec![0., 1.],
-                    values: vec![[25., 0., 0.], [35., 0., 0.]],
-                }),
-                ..NodeTrack::new(Transform::default())
-            })],
+    let motion = clip(
+        30.,
+        [NodeTrack {
+            translation: Some(keys(
+                Interpolation::Linear,
+                [0., 1.],
+                [[25., 0., 0.], [35., 0., 0.]],
+            )),
+            ..Default::default()
         }],
-    };
-    assert_eq!(
-        grouped
-            .rig
-            .skeleton
-            .sample_point(&motion, 30., 1, [0.; 3])?,
-        [147., 0., 0.]
     );
-    assert_eq!(
-        grouped
-            .rig
-            .skeleton
-            .sample(&motion, 30.)?
-            .point(1, [0.; 3])?,
-        [147., 0., 0.]
+    let skeleton = &grouped.rig.skeleton;
+    crate::observe!("attachment point at frame 30";
+        skeleton.sample_point(&motion, 30., 1, [0.; 3])? => [147., 0., 0.];
+        transform_point(crate::animation::pose::Palette::sample(skeleton, &motion, 30.)?[1], [0.; 3]) => [147., 0., 0.];
     );
-
-    let mut cyclic = geometry.clone();
-    cyclic["nodes"][2]["children"] = json!([1, 2]);
-    assert!(load(&definition, &cyclic).is_err());
-    let mut multiple_parents = geometry.clone();
-    multiple_parents["nodes"][2]["children"] = json!([1, 0]);
-    assert!(load(&definition, &multiple_parents).is_err());
-
+    for children in [[1, 2], [1, 0]] {
+        let mut invalid = geometry.clone();
+        invalid["nodes"][2]["children"] = json!(children);
+        assert!(
+            load(&definition, &invalid).is_err(),
+            "accepted children {children:?}"
+        );
+    }
     definition["attachment_nodes"]["0"] = "missing".into();
-    assert!(
-        format!("{:#}", load(&definition, &geometry).unwrap_err()).contains("absent joint missing")
-    );
+    expect_failure(load(&definition, &geometry), &["absent joint missing"]);
     definition["attachment_nodes"]["0"] = "blade-tip".into();
     definition["independent_layers"] = json!([99]);
-    assert!(
-        format!("{:#}", load(&definition, &geometry).unwrap_err())
-            .contains("independent layer is absent")
+    expect_failure(
+        load(&definition, &geometry),
+        &["independent layer is absent"],
     );
     definition["independent_layers"] = json!([3]);
     geometry["nodes"][0]["matrix"][4] = 0.5.into();

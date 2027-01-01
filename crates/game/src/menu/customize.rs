@@ -1,5 +1,4 @@
 use super::*;
-use resonance_content::input::StandardAction;
 use resonance_content::localization::TextLanguage;
 use resonance_content::menu_data::{
     ANTI_ALIASING_OPTION, AntiAliasing, CustomizeSettings, DISPLAY_RESOLUTIONS, DisplayMode,
@@ -29,8 +28,7 @@ pub struct DisplayPreview {
 #[derive(Clone, Debug, Default)]
 pub struct Customize {
     pub draft: CustomizeSettings,
-    text_languages: LanguageChoices,
-    audio_languages: LanguageChoices,
+    languages: [Arc<[TextLanguage]>; 2],
     /// Session-only host shortcut, shown and cycled without changing saved settings.
     pub display_mode_override: Option<DisplayMode>,
     anti_aliasing_choices: Vec<AntiAliasing>,
@@ -47,46 +45,53 @@ pub struct Customize {
     /// Signal to persist the title's draft after the transaction succeeds.
     pub committed: bool,
 }
-#[derive(Clone, Debug, Default)]
-struct LanguageChoices(Arc<[TextLanguage]>);
-impl LanguageChoices {
-    fn visible(&self) -> bool {
-        self.0.len() > 1
-    }
+fn language_label<'a>(choices: &'a [TextLanguage], id: &'a str) -> &'a str {
+    let choice = choices.iter().find(|language| language.id == id);
+    choice.map_or(id, |language| &language.label)
+}
 
-    fn index(&self, id: &str) -> Option<usize> {
-        self.0.iter().position(|language| language.id == id)
-    }
+// The device may advertise no choices. Resolve both the script index
+// and the public selector from the same fallback in that case.
+macro_rules! graphics {
+    ($($id:ident: $field:ident => $choices:ident: $ty:ty = $fallback:expr;)+) => {
+        impl Customize {
+            $(pub fn $choices(&self) -> &[$ty] {
+                if self.$choices.is_empty() { $fallback } else { &self.$choices }
+            })+
 
-    fn label<'a>(&'a self, id: &'a str) -> &'a str {
-        self.index(id).map_or(id, |index| &self.0[index].label)
-    }
-
-    // Keep preferences for other libraries when a selector is hidden or
-    // the configured default is unavailable in this one.
-    fn check_default(&self, id: &mut String, original: &str) {
-        if !self.visible() || self.index(id).is_none() {
-            original.clone_into(id);
+            pub(super) fn graphics_options(&self, option: usize) -> Option<(usize, Option<usize>)> {
+                match option {
+                    $($id => {
+                        let choices = self.$choices();
+                        Some((choices.len(), choices.iter().position(|v| *v == self.draft.$field)))
+                    })+
+                    _ => None,
+                }
+            }
         }
-    }
+    };
+}
+graphics! {
+    RESOLUTION_OPTION: resolution => resolution_choices: [u32; 2] = &DISPLAY_RESOLUTIONS;
+    ANTI_ALIASING_OPTION: anti_aliasing => anti_aliasing_choices: AntiAliasing = &AntiAliasing::ALL;
+    GRAPHICS_BACKEND_OPTION: graphics_backend => backend_choices: GraphicsBackend = &[GraphicsBackend::Automatic];
 }
 
 impl Customize {
     pub fn set_languages(&mut self, text: &[TextLanguage], audio: &[TextLanguage]) {
-        self.text_languages = LanguageChoices(text.into());
-        self.audio_languages = LanguageChoices(audio.into());
+        self.languages = [text.into(), audio.into()];
     }
 
     pub fn text_language_label(&self) -> &str {
-        self.text_languages.label(&self.draft.text_language)
+        language_label(&self.languages[0], &self.draft.text_language)
     }
 
     pub fn audio_language_label(&self) -> &str {
-        self.audio_languages.label(&self.draft.audio_language)
+        language_label(&self.languages[1], &self.draft.audio_language)
     }
 
     pub(super) fn languages(&self) -> [&[TextLanguage]; 2] {
-        [&self.text_languages.0, &self.audio_languages.0]
+        self.languages.each_ref().map(AsRef::as_ref)
     }
 
     pub fn display_mode(&self) -> DisplayMode {
@@ -123,14 +128,6 @@ impl Customize {
         }
     }
 
-    pub fn backend_choices(&self) -> &[GraphicsBackend] {
-        if self.backend_choices.is_empty() {
-            &[GraphicsBackend::Automatic]
-        } else {
-            &self.backend_choices
-        }
-    }
-
     pub fn set_backend_choices(
         &mut self,
         choices: &[GraphicsBackend],
@@ -142,28 +139,6 @@ impl Customize {
         self.backend_override = overridden;
     }
 
-    fn backend_choice(&self, selected: GraphicsBackend) -> GraphicsBackend {
-        if self.backend_choices().contains(&selected) {
-            selected
-        } else {
-            GraphicsBackend::Automatic
-        }
-    }
-
-    pub fn anti_aliasing_choices(&self) -> &[AntiAliasing] {
-        if self.anti_aliasing_choices.is_empty() {
-            &AntiAliasing::ALL
-        } else {
-            &self.anti_aliasing_choices
-        }
-    }
-    pub fn resolution_choices(&self) -> &[[u32; 2]] {
-        if self.resolution_choices.is_empty() {
-            &DISPLAY_RESOLUTIONS
-        } else {
-            &self.resolution_choices
-        }
-    }
     pub fn native_resolution(&self) -> Option<[u32; 2]> {
         self.native_resolution
     }
@@ -203,29 +178,11 @@ impl Customize {
             }
             GRAPHICS_BACKEND_OPTION => {
                 let choices = self.backend_choices();
-                choices.iter().position(|v| *v as i32 == value).or_else(|| {
-                    choices
-                        .iter()
-                        .position(|v| *v == GraphicsBackend::Automatic)
-                })
+                let index = |tag| choices.iter().position(|v| *v as i32 == tag);
+                index(value).or_else(|| index(GraphicsBackend::Automatic as i32))
             }
             _ => None,
         }
-    }
-
-    pub(super) fn graphics_options(&self, option: usize) -> Option<(usize, Option<usize>)> {
-        fn options<T: PartialEq>(choices: &[T], applied: T) -> (usize, Option<usize>) {
-            (
-                choices.len(),
-                choices.iter().position(|choice| *choice == applied),
-            )
-        }
-        Some(match option {
-            RESOLUTION_OPTION => options(self.resolution_choices(), self.draft.resolution),
-            ANTI_ALIASING_OPTION => options(self.anti_aliasing_choices(), self.draft.anti_aliasing),
-            GRAPHICS_BACKEND_OPTION => options(self.backend_choices(), self.draft.graphics_backend),
-            _ => return None,
-        })
     }
 
     pub fn set_anti_aliasing_choices(&mut self, choices: &[AntiAliasing]) {
@@ -233,14 +190,10 @@ impl Customize {
         self.normalize_anti_aliasing();
     }
     fn normalize_anti_aliasing(&mut self) {
-        self.draft.anti_aliasing = self
-            .draft
-            .anti_aliasing
-            .supported_or_fallback(self.anti_aliasing_choices());
-        self.original.anti_aliasing = self
-            .original
-            .anti_aliasing
-            .supported_or_fallback(self.anti_aliasing_choices());
+        let options = self.anti_aliasing_choices();
+        let current = self.draft.anti_aliasing.supported_or_fallback(options);
+        self.original.anti_aliasing = self.original.anti_aliasing.supported_or_fallback(options);
+        self.draft.anti_aliasing = current;
     }
 
     /// Returns true while physical input belongs to the recorder.
@@ -253,32 +206,38 @@ impl Customize {
         let Some((action, capture)) = &mut drafts.key_capture else {
             return false;
         };
-        if let Some(chord) = capture.sample(held) {
-            let action = *action;
-            let result = if chord.0.len() != 1 {
-                Err("keymap_single")
-            } else if chord.validate_shape().is_err() {
-                Err("keymap_unsupported")
-            } else {
-                self.draft.keymap.can_assign(action, &chord.0[0])
-            };
-            if let Err(key) = result {
-                self.binding_message = labels.get(key).cloned();
-                drafts.binding_error.clone_from(&self.binding_message);
-            } else {
-                self.draft.keymap.assign(action, chord.0[0].clone());
-                self.binding_message = labels.get("keymap_assigned").cloned();
-            }
-            drafts.key_capture = None;
+        let Some(chord) = capture.sample(held) else {
+            return true;
+        };
+        let action = *action;
+        let result = if chord.0.len() != 1 {
+            Err("keymap_single")
+        } else if chord.validate_shape().is_err() {
+            Err("keymap_unsupported")
+        } else {
+            self.draft.keymap.can_assign(action, &chord.0[0])
+        };
+        if let Err(key) = result {
+            self.binding_message = labels.get(key).cloned();
+            drafts.binding_error.clone_from(&self.binding_message);
+        } else {
+            self.draft.keymap.assign(action, chord.0[0].clone());
+            self.binding_message = labels.get("keymap_assigned").cloned();
         }
+        drafts.key_capture = None;
         true
     }
 
+    fn forgotten(&self) -> (bool, bool) {
+        let (original, edited) = (&self.original, &self.draft);
+        (
+            original.learn_elemental_artes && !edited.learn_elemental_artes,
+            original.learn_both_arte_paths && !edited.learn_both_arte_paths,
+        )
+    }
+
     pub fn forget_confirmation_key(&self) -> Option<&'static str> {
-        match (
-            self.original.learn_elemental_artes && !self.draft.learn_elemental_artes,
-            self.original.learn_both_arte_paths && !self.draft.learn_both_arte_paths,
-        ) {
+        match self.forgotten() {
             (true, true) => Some("forget_artes"),
             (true, false) => Some("forget_elemental_artes"),
             (false, true) => Some("forget_arte_paths"),
@@ -312,46 +271,27 @@ impl Customize {
         };
         self.normalize_anti_aliasing();
         if defaults {
-            self.text_languages
-                .check_default(&mut self.draft.text_language, &self.original.text_language);
-            self.audio_languages.check_default(
-                &mut self.draft.audio_language,
-                &self.original.audio_language,
-            );
-            self.draft.graphics_backend = self.backend_choice(self.draft.graphics_backend);
+            // Keep preferences for other libraries when a selector is hidden
+            // or its configured default is unavailable in this one.
+            let draft = &mut self.draft;
+            let source = &self.original;
+            let [text, audio] = &self.languages;
+            for (choices, id, original) in [
+                (text, &mut draft.text_language, &source.text_language),
+                (audio, &mut draft.audio_language, &source.audio_language),
+            ] {
+                if choices.len() < 2 || !choices.iter().any(|language| language.id == *id) {
+                    id.clone_from(original);
+                }
+            }
+            if !self
+                .backend_choices()
+                .contains(&self.draft.graphics_backend)
+            {
+                self.draft.graphics_backend = GraphicsBackend::Automatic;
+            }
         }
         self.preview_display_change(previous_display);
-    }
-
-    pub(super) fn record_binding(&mut self, drafts: &mut Drafts, action: StandardAction) {
-        use resonance_content::input::{Keymap, StandardAction};
-        drafts.key_capture = Some((
-            action,
-            super::input_capture::Capture::after_opening(
-                Keymap::default()
-                    .get(StandardAction::Confirm)
-                    .iter()
-                    .cloned(),
-            ),
-        ));
-        self.binding_message = None;
-    }
-
-    pub(super) fn clear_binding(
-        &mut self,
-        data: &options::Prepared,
-        action: StandardAction,
-    ) -> bool {
-        let result = self.draft.keymap.clear(action);
-        self.binding_message = result
-            .err()
-            .and_then(|key| data.document.labels.get(key).cloned());
-        result.is_ok()
-    }
-
-    pub(super) fn reset_bindings(&mut self, data: &options::Prepared) {
-        self.draft.keymap = Default::default();
-        self.binding_message = data.document.labels.get("keymap_reset").cloned();
     }
 }
 impl Menu {
@@ -364,14 +304,8 @@ impl Menu {
         let mut menu = Self::new(Page::Customize, None, false);
         menu.customize = Customize::opening(preferences);
         menu.direct = true;
-        menu.customize_data = Some(data);
+        menu.optional.customize_data = Some(Arc::new(data));
         Ok(menu)
-    }
-
-    pub fn customize_data(&self) -> anyhow::Result<&options::Prepared> {
-        self.customize_data
-            .as_ref()
-            .context("customization page has not been prepared")
     }
 
     pub fn preferences(&self) -> Option<&CustomizeSettings> {
@@ -380,9 +314,7 @@ impl Menu {
         {
             Some(&self.customize.draft)
         } else {
-            self.checkpoint
-                .as_ref()
-                .map(|c| &c.progress().party.settings.preferences)
+            self.progress().map(|p| &p.party.settings.preferences)
         }
     }
     pub(super) fn open_customize(&mut self) {
@@ -395,14 +327,11 @@ impl Menu {
     pub(super) fn commit_customize(&mut self) {
         if let Some(checkpoint) = &mut self.checkpoint {
             let party = &mut checkpoint.progress_mut().party;
-            if self.customize.original.learn_elemental_artes
-                && !self.customize.draft.learn_elemental_artes
-            {
+            let (elemental, opposite_path) = self.customize.forgotten();
+            if elemental {
                 party.forget_elemental_artes();
             }
-            if self.customize.original.learn_both_arte_paths
-                && !self.customize.draft.learn_both_arte_paths
-            {
+            if opposite_path {
                 party.forget_opposite_path_artes();
             }
             party.settings.preferences = self.customize.draft.clone();

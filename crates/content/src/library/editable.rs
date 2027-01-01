@@ -4,22 +4,45 @@ use super::*;
 use crate::{
     action::Effect,
     media::{self, Binding, export},
-    resources::Resource,
 };
 
-/// Physical patch scripts are layer operations. Only their targets are assets.
+/// Physical patches are layer operations. Only their targets are assets.
 fn public(name: &str) -> bool {
     !matches!(name, DESCRIPTOR | MANIFEST | "overlay.sym")
         && !name.ends_with(COLLECTION_SUFFIX)
         && !name.ends_with(".patch.sym")
+        && !name.ends_with(".patch.jsonc")
         && !name.ends_with(".patch")
 }
 
 mod check;
+mod describe;
 mod destination;
 
 pub use crate::media::links::Role;
 pub use check::check_mods;
+pub use describe::describe;
+
+fn document_hint(registry: &Registry, key: &str) -> String {
+    if let Some(target) = resonance_formats::document_patch_target(key) {
+        return format!("Use the target document {target}");
+    }
+    if !key.ends_with(".jsonc") {
+        let path = format!("{key}.jsonc");
+        if registry.owner(&path).is_ok() {
+            return format!("Try {path}");
+        }
+        let paths = registry
+            .descriptors
+            .iter()
+            .filter_map(|owner| owner.pattern.path(key).ok())
+            .collect::<Vec<_>>();
+        if !paths.is_empty() {
+            return format!("Use a document path such as {}", paths.join(" or "));
+        }
+    }
+    "Choose a public path from assets list".into()
+}
 
 pub enum Kind {
     File,
@@ -49,10 +72,8 @@ impl Kind {
             return Ok((Self::Media(entry.clone()), key.into()));
         }
         if key.contains('#') {
-            ensure!(
-                name == key && key.starts_with(Effect::ROOT),
-                "unknown media {name}"
-            );
+            (name == key && key.starts_with(Effect::ROOT))
+                .require_with(|| format!("unknown media {name}"))?;
             let bank = library.resource_entry(Effect::FAMILY, key)?;
             return Ok((Self::Program, bank));
         }
@@ -73,15 +94,15 @@ pub fn list(root: &Path, mods: &[PathBuf]) -> Result<BTreeSet<String>> {
     for inventory in &inputs.inventories {
         for (path, kind) in &inventory.entries {
             if matches!(kind, selection::Kind::Text | selection::Kind::Audio) {
-                names.insert(path.strip_suffix(".patch").unwrap_or(path).to_owned());
+                names.insert(selection::localized_target(path));
             }
         }
     }
     let english = Language::English.name();
     let library = inputs.select(Some((english, english)))?;
     for (name, file) in &library.index.files {
-        if public(name) && (file.layer.is_some() || file.resolved.is_some()) {
-            names.insert(name.clone());
+        if public(name) && (file.layer.is_some() || file.document.is_some()) {
+            names.insert(name.to_string());
         }
     }
     for (bank, effect) in library.catalogue::<Effect>()?.iter() {
@@ -114,12 +135,12 @@ impl Asset {
             (Some(id), path) if !path.ends_with(".messages") => (Some(id), path),
             _ => (None, name),
         };
-        ensure!(
-            public(key)
-                && !(language.is_some()
-                    && (key.ends_with(".sym") || key.starts_with("localization/"))),
-            "{name} is a layer input. Choose a public asset from assets list"
-        );
+        (public(key)
+            && (!(language.is_some()
+                && (key.ends_with(".sym") || key.starts_with("localization/")))))
+        .require_with(|| {
+            format!("{name} is a layer input. Choose a public asset from assets list")
+        })?;
         let english = Language::English.name();
         let audio = localization::audio_resource(key);
         let (text, dub) = match language {
@@ -147,7 +168,7 @@ impl Asset {
             } else {
                 library.language()
             };
-            ensure!(selected == id, "unknown language {id:?} for {key}");
+            (selected == id).require_with(|| format!("unknown language {id:?} for {key}"))?;
         }
         let (mut roles, consumers) = library.asset_usage(key);
         let file = match &kind {
@@ -160,9 +181,12 @@ impl Asset {
             }
             _ => owner.clone(),
         };
-        let source = library
-            .provenance(&owner, "$")
-            .with_context(|| format!("unknown asset {name}"))?;
+        let source = library.provenance(&owner, "$").with_context(|| {
+            format!(
+                "unknown asset {name}. {}",
+                document_hint(library.index.registry, key)
+            )
+        })?;
         let replacement = match language {
             Some(id) => format!("localization/{id}/{file}"),
             None => file,
@@ -187,7 +211,7 @@ impl Asset {
     }
 
     pub fn overrides(&self) -> &[Override] {
-        self.library.index.files[&self.owner]
+        self.library.index.files[self.owner.as_str()]
             .overrides
             .as_deref()
             .map_or(&[], Vec::as_slice)

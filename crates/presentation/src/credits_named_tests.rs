@@ -1,212 +1,126 @@
 use super::*;
-use resonance_content::{
-    credits::document,
-    diagnostics::Diagnostics,
-    game_over,
-    library::{Library, Mod},
-    prepared::Files,
-};
-use std::path::{Path, PathBuf};
+use crate::test_support::prelude::*;
+use crate::test_support::{Overlay, capture};
+use resonance_content::{credits::document, game_over, prepared::Files};
+use resonance_game::{game_over::Assets as GameOver, screen_resources::capture_program};
 
-fn write(root: &Path, path: &str, bytes: &[u8]) -> Result<()> {
-    let path = root.join(path);
-    fs::create_dir_all(path.parent().unwrap())?;
-    fs::write(path, bytes)?;
-    Ok(())
-}
-fn json(root: &Path, path: &str, value: serde_json::Value) -> Result<()> {
-    write(root, path, &serde_json::to_vec_pretty(&value)?)
-}
+const SCENARIO: &str = "fields/ending/scenario.sym";
+const TEAM: &str = "ui/credits/team.ktx2";
+const MUSIC: &str = "audio/music/credits.flac";
+const FONT: &str = "fonts/dialogue/font.jsonc";
+const END: &str = game_over::document::PATH;
+const BACKGROUND: &str = "ui/game-over/background.ktx2";
+
 fn wave(rate: u32, frames: u32) -> Result<Vec<u8>> {
-    resonance_asset_writer::flac::encode(2, rate, &[2000, -1000].repeat(frames as usize), None)
+    resonance_formats::flac::encode(2, rate, &[2000, -1000].repeat(frames as usize), None)
 }
-fn picture(size: u32) -> Result<Vec<u8>> {
-    Ok(resonance_asset_writer::ktx2::encode_rgba8(
-        size,
-        size,
-        &vec![255; (size * size * 4) as usize],
+fn picture(width: u32, height: u32) -> Result<Vec<u8>> {
+    Ok(resonance_formats::ktx2::encode_rgba8(
+        width,
+        height,
+        &vec![255; (width * height * 4) as usize],
     )?)
 }
-fn script(body: &str) -> Result<Vec<u8>> {
-    Ok(format!(
+fn script(command: &str) -> String {
+    format!(
         "script scenario; use std::scenario;
         events {{ entry entry; }}
-        task entry() {{ {body} end; }}"
+        task entry() {{ native::configure_session(scenario::SessionCommand::{command}, 0); end; }}"
     )
-    .into_bytes())
 }
-fn fixture() -> Result<tempfile::TempDir> {
-    let root = tempfile::tempdir()?;
-    let p = root.path();
-    write(
-        p,
-        resonance_content::library::DESCRIPTOR,
-        &serde_json::to_vec(&resonance_content::library::Descriptor {
-            version: resonance_content::library::VERSION,
-            game: resonance_content::library::GAME.into(),
-        })?,
-    )?;
-    resonance_importer::cook_scripts(p)?;
+
+fn fixture() -> Result<Overlay> {
+    let root = Overlay::base()?;
+    for (name, source) in resonance_script_content::definitions() {
+        root.write(format!("scripts/{name}"), source)?;
+    }
     let characters: String = (32u8..=126).map(char::from).collect();
-    json(
-        p,
-        "fonts/dialogue/font.jsonc",
-        serde_json::json!({"texture":"fonts/dialogue.ktx2",
-        "width":1,"height":1,"line_height":1,"glyph_size":[1,1],"advance":1,
-        "glyphs":[{"characters":characters,"position":[0,0]}]}),
+    root.save(
+        FONT,
+        json!({"texture":"fonts/dialogue.ktx2",
+        "width":1,"height":1,"line_height":1,
+        "glyphs":[{"characters":characters,"rect":[0,0,1,1],"advance":1}]}),
     )?;
-    write(p, "fonts/dialogue.ktx2", &picture(1)?)?;
-    let texture = serde_json::json!({"image":"ui/unused.ktx2","size":[16,16]});
-    json(
-        p,
-        "ui/dialogue.jsonc",
-        serde_json::json!({"font":"fonts/dialogue/font.jsonc",
-        "symbols":texture,"shading":texture,"patterns":vec![texture.clone();5],
-        "lined_fill":texture,"plain_fill":texture,"cursor":texture,"default_style":"plain",
-        "selection":{"color":[255,255,255,255],"row_offsets":vec![0;9],"bob_amplitude":0,"bob_radians_per_tick":0}}),
+    root.write("fonts/dialogue.ktx2", picture(1, 1)?)?;
+    let texture = json!({"image":"ui/unused.ktx2","size":[16,16]});
+    root.save("ui/dialogue.jsonc",
+        json!({"font":FONT,
+        "textures":vec![texture.clone();9],"cursor":texture,
+        "selection":{"mode":0,"color":[255,255,255,255],"row_offsets":vec![0;9],"bob_amplitude":0,"bob_step":0}}),
     )?;
-    json(
-        p,
-        game_over::document::PATH,
-        serde_json::json!({
-        "background":{"image":"ui/game-over/background.ktx2","size":[640,480]},
-        "font":"fonts/dialogue/font.jsonc","caption":"Try again", "choices":{"load":"Load","title":"Quit"}}),
+    root.save(
+        END,
+        json!({
+        "background":{"image":BACKGROUND,"size":[640,480]},
+        "font":FONT,"caption":"Try again", "choices":["Load","Quit"]}),
     )?;
-    write(
-        p,
-        "ui/game-over/background.ktx2",
-        &resonance_asset_writer::ktx2::encode_rgba8(640, 480, &vec![255; 640 * 480 * 4])?,
-    )?;
-    json(
-        p,
+    root.write(BACKGROUND, picture(640, 480)?)?;
+    root.save(
         document::PATH,
-        serde_json::json!({
+        json!({
         "style":{"glyph_size":[16,16],"color":[255,255,255,255],"line_height":20,"tab_width":32},
         "scroll":{"height_pixels":1000,"speed_divisor_ticks":100,"stop_margin_pixels":100},
-        "blocks":[{"lines":["Credits"],"align":"left"},{"image":"ui/credits/team.ktx2","size":[16,16]}],
-        "music":{"path":"audio/music/credits.flac"},"final_hold_ticks":180}),
+        "blocks":[{"lines":["Credits"],"align":"left"},{"image":TEAM,"size":[16,16]}],
+        "music":{"path":MUSIC},"final_hold_ticks":180}),
     )?;
-    write(p, "ui/credits/team.ktx2", &picture(16)?)?;
-    write(p, "audio/music/credits.flac", &wave(32000, 320)?)?;
-    write(
-        p,
-        "fields/ending/scenario.sym",
-        &script("native::configure_session(scenario::SessionCommand::Credits, 0);")?,
-    )?;
+    root.write(TEAM, picture(16, 16)?)?;
+    root.write(MUSIC, wave(32000, 320)?)?;
+    root.write(SCENARIO, script("Credits"))?;
     Ok(root)
 }
 fn prepare(library: &Library, diagnostics: Diagnostics) -> Result<Files> {
-    let mut snapshot = library.snapshot();
-    resonance_game::screen_resources::capture_program(
-        &mut snapshot,
-        "fields/ending/scenario.sym",
-        &diagnostics,
-        &|| false,
-    )?;
-    Files::from_snapshot(snapshot, || false, diagnostics)
+    let mut snapshot = library.prepare(diagnostics, &|| false);
+    capture_program(&mut snapshot, SCENARIO)?;
+    Files::from_snapshot(snapshot)
 }
-fn audio(manifest: &Manifest, files: &Files) -> Result<Audio> {
-    Ok(Audio {
-        clip: Arc::new(crate::field_audio::Clip::prepare(
-            files.read(&manifest.music.path)?,
-            &manifest.music,
-        )?),
-        rate: manifest.music.sample_rate,
-        gain: 1.,
-        mono: false,
-    })
-}
-
 #[test]
 fn named_screens_capture_mod_text_art_and_current_recording_clocks() -> Result<()> {
     let root = fixture()?;
-    let base = Library::open(root.path(), &[])?;
+    let base = root.library()?;
     let first = prepare(&base, Diagnostics::new(true))?;
     let original = Manifest::load(&first)?;
-    assert_eq!(
-        (original.music.frames, original.music.sample_rate),
-        (320, 32000)
+    observe!("initial playback";
+        (original.music.frames,original.music.sample_rate) => (320,32000);
+        GameOver::from_prepared(first.clone())?.art.caption => "Try again";
     );
-    assert_eq!(
-        resonance_game::game_over::Assets::from_prepared(first.clone())?
-            .art
-            .caption,
-        "Try again"
-    );
-    let modification = tempfile::tempdir()?;
-    write(
-        modification.path(),
-        "audio/music/credits.flac",
-        &wave(16000, 1600)?,
-    )?;
-    write(modification.path(), "ui/credits/team.ktx2", &picture(24)?)?;
-    let mut credit_text: serde_json::Value =
-        serde_json::from_slice(&fs::read(root.path().join(document::PATH))?)?;
-    credit_text["blocks"][0] =
-        serde_json::json!({"lines":["Edited credits", "Mod author"],"line_spacing":36});
-    json(modification.path(), document::PATH, credit_text)?;
-    let mut game_over: serde_json::Value =
-        serde_json::from_slice(&fs::read(root.path().join(game_over::document::PATH))?)?;
+    let modification = Overlay::empty()?;
+    modification.write(MUSIC, wave(16000, 1600)?)?;
+    modification.write(TEAM, picture(24, 24)?)?;
+
+    let mut credit_text = root.read::<serde_json::Value>(document::PATH)?;
+    credit_text["blocks"][0] = json!({"lines":["Edited credits", "Mod author"],"line_spacing":36});
+    modification.save(document::PATH, credit_text)?;
+    let mut game_over = root.read::<serde_json::Value>(END)?;
     game_over["caption"] = "A different ending".into();
-    game_over["choices"] = serde_json::json!({"load":"Resume", "title":"Return"});
-    json(modification.path(), game_over::document::PATH, game_over)?;
-    let modified = Library::open(
-        root.path(),
-        &[Mod {
-            name: "ending".into(),
-            root: modification.path().into(),
-        }],
-    )?;
+    game_over["choices"] = json!(["Resume", "Return"]);
+    modification.save(END, game_over)?;
+    let modified = root.modded("ending", &modification)?;
     let second = prepare(&modified, Diagnostics::new(true))?;
     let changed = Manifest::load(&second)?;
-    assert_eq!(
-        (changed.music.frames, changed.music.sample_rate),
-        (1600, 16000)
+    let game_over = GameOver::from_prepared(second.clone())?;
+    let texture = resonance_formats::texture::ktx2;
+    observe!("translated screens";
+        (changed.music.frames, changed.music.sample_rate) => (1600, 16000);
+        texture(&*second.read(TEAM)?)? => texture(&picture(24, 24)?)?;
+        game_over.art.caption => "A different ending";
+        game_over.art.choices => ["Resume", "Return"];
+        &*first.read(TEAM)? => picture(16, 16)?;
     );
-    let replacement = second.read("ui/credits/team.ktx2")?;
-    assert_eq!(
-        resonance_asset_writer::texture::ktx2(&replacement)?,
-        resonance_asset_writer::texture::ktx2(&picture(24)?)?
-    );
-    let game_over = resonance_game::game_over::Assets::from_prepared(second.clone())?;
-    assert_eq!(game_over.art.caption, "A different ending");
-    assert_eq!(game_over.art.choices, ["Resume", "Return"]);
-    assert_eq!(&*first.read("ui/credits/team.ktx2")?, picture(16)?);
-    assert_eq!(
-        [original.pictures[0].width, original.pictures[0].height],
-        [16, 16]
-    );
-    assert_eq!(
-        [changed.pictures[0].width, changed.pictures[0].height],
-        [16, 16]
-    );
-    assert!(
-        changed
-            .program
-            .operations
-            .iter()
-            .any(|op| matches!(op, Operation::Text { text } if text=="Mod author"))
-    );
-    let font: BitmapFont = second.json("fonts/dialogue/font.jsonc")?;
+    for picture in [&original.pictures[0], &changed.pictures[0]] {
+        assert_eq!([picture.width, picture.height], [16, 16]);
+    }
+    assert!(changed.roll.lines().any(|text| text == "Mod author"));
+    let font: BitmapFont = second.json(FONT)?;
     let batches = layout(&changed, &font, &Default::default())?;
-    assert_eq!(batches[2].positions[0][1], 240. - 56.);
-    assert!(
-        second
-            .overrides()
-            .iter()
-            .any(|change| change.path == document::PATH || change.path.ends_with("credits.flac"))
-    );
-    let first_pcm = audio(&original, &first)?.decoder().count();
-    let second_pcm = audio(&changed, &second)?.decoder().count();
-    assert!(
-        second_pcm > first_pcm * 9,
-        "replacement duration did not affect actual playback"
-    );
-    assert_eq!(
-        Manifest::load(&prepare(&base, Diagnostics::new(true))?)?
-            .music
-            .frames,
-        320
+    assert_eq!(batches[2][0].positions[0][1], 240. - 56.);
+    let frames =
+        |manifest, files| -> Result<_> { Ok(Audio::prepare(manifest, files)?.decoder().count()) };
+    let credit_edit = |path: &str| path == document::PATH || path.ends_with("credits.flac");
+    let restored = Manifest::load(&prepare(&base, Diagnostics::new(true))?)?;
+    observe!("credit override";
+        second.overrides().iter().any(|change| credit_edit(&change.path));
+        frames(&changed,&second)? > frames(&original,&first)?*9, "replacement duration did not affect actual playback";
+        restored.music.frames => 320;
     );
     Ok(())
 }
@@ -214,64 +128,45 @@ fn named_screens_capture_mod_text_art_and_current_recording_clocks() -> Result<(
 #[test]
 fn reentry_rechecks_screen_dependencies_with_the_edited_program() -> Result<()> {
     let root = fixture()?;
-    let library = Library::open(root.path(), &[])?;
-    let path = "fields/ending/scenario.sym";
-    let diagnostics = Diagnostics::new(true);
-    let load = |snapshot: &mut resonance_content::library::Snapshot| {
-        resonance_game::screen_resources::capture_program(snapshot, path, &diagnostics, &|| false)
+    let library = root.library()?;
+    let load = |reuse: Option<Arc<Files>>| {
+        capture(&library, |snapshot| {
+            if let Some(files) = reuse {
+                snapshot.reuse(files)?;
+            }
+            capture_program(snapshot, SCENARIO)
+        })
     };
-    let mut snapshot = library.snapshot();
-    let original = load(&mut snapshot)?;
-    let files = Arc::new(Files::from_snapshot(
-        snapshot,
-        || false,
-        diagnostics.clone(),
-    )?);
+    let (files, original) = load(None)?;
     assert!(Manifest::captured(&files));
-    write(
-        root.path(),
-        path,
-        &script("native::configure_session(scenario::SessionCommand::ReturnToTitle, 0);")?,
-    )?;
-    let mut next = library.snapshot();
-    next.reuse(files.clone())?;
-    let replacement = load(&mut next)?;
-    let changed = Files::from_snapshot(next, || false, diagnostics.clone())?;
+    let files = Arc::new(files);
+    root.write(SCENARIO, script("ReturnToTitle"))?;
+    let (changed, replacement) = load(Some(files.clone()))?;
     assert!(!Manifest::captured(&changed));
-    assert_ne!(
-        replacement.instruction(replacement.entry()),
-        original.instruction(original.entry())
-    );
-    write(root.path(), path, b"invalid scenario source")?;
-    let mut invalid = library.snapshot();
-    invalid.reuse(files)?;
-    assert!(load(&mut invalid).is_err());
+    let entry = |program: &symphonia_script::Program| program.instruction(program.entry());
+    assert_ne!(entry(&replacement), entry(&original));
+    root.write(SCENARIO, b"invalid scenario source")?;
+    assert!(load(Some(files)).is_err());
     Ok(())
 }
 
 #[test]
 fn screen_discovery_follows_edited_branches_and_retains_dynamic_choices() -> Result<()> {
     let root = fixture()?;
-    let path = "fields/ending/scenario.sym";
-    write(
-        root.path(),
-        path,
-        &script("native::configure_session(scenario::SessionCommand::ReturnToTitle, 0);")?,
-    )?;
+    let path = SCENARIO;
+    root.write(path, script("ReturnToTitle"))?;
     fs::remove_file(root.path().join(document::PATH))?;
-    let library = Library::open(root.path(), &[])?;
+    let library = root.library()?;
     assert!(!Manifest::captured(&prepare(
         &library,
         Diagnostics::new(true)
     )?));
     // Even a currently unselected branch must prepare its valid screen choice.
-    let branched =
-        script("if (1) { end; } native::configure_session(scenario::SessionCommand::Credits, 0);")?;
-    for bytes in [
-        script("native::configure_session(memory::i32[0x800], 0);")?,
-        branched,
-    ] {
-        write(root.path(), path, &bytes)?;
+    let branch = script("Credits").replace("native::", "if (1) { end; } native::");
+    let dynamic =
+        script("Credits").replace("scenario::SessionCommand::Credits", "memory::i32[0x800]");
+    for contents in [dynamic, branch] {
+        root.write(path, contents)?;
         let error = prepare(&library, Diagnostics::new(false))
             .err()
             .context("missing credits were ignored")?;
@@ -287,90 +182,63 @@ fn screen_discovery_follows_edited_branches_and_retains_dynamic_choices() -> Res
 #[test]
 fn screen_capture_rejects_invalid_media_and_preserves_optional_background_policy() -> Result<()> {
     let root = fixture()?;
-    let library = Library::open(root.path(), &[])?;
+    let library = root.library()?;
     let first = prepare(&library, Diagnostics::new(true))?;
-    write(root.path(), "audio/music/credits.flac", b"invalid FLAC")?;
-    let error = prepare(&library, Diagnostics::new(true))
-        .err()
-        .context("invalid music was reused")?;
-    assert!(format!("{error:#}").contains("credits.flac"));
-    assert_eq!(Manifest::load(&first)?.music.frames, 320);
-    write(root.path(), "audio/music/credits.flac", &wave(32000, 320)?)?;
-    write(root.path(), "ui/credits/team.ktx2", b"broken KTX2")?;
-    let error = prepare(&library, Diagnostics::new(true))
-        .err()
-        .context("invalid image was accepted")?;
-    assert!(format!("{error:#}").contains("team.ktx2"));
-    write(root.path(), "ui/credits/team.ktx2", &picture(16)?)?;
-    fs::remove_file(root.path().join("ui/game-over/background.ktx2"))?;
+    for (path, broken, original, expected) in [
+        (MUSIC, "invalid FLAC", wave(32000, 320)?, "credits.flac"),
+        (TEAM, "broken KTX2", picture(16, 16)?, "team.ktx2"),
+    ] {
+        root.write(path, broken)?;
+        let error = prepare(&library, Diagnostics::new(true))
+            .err()
+            .with_context(|| format!("{broken} accepted at {path}"))?;
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+        assert_eq!(Manifest::load(&first)?.music.frames, 320);
+        root.write(path, original)?;
+    }
+    fs::remove_file(root.path().join(BACKGROUND))?;
     assert!(prepare(&library, Diagnostics::new(true)).is_err());
     let diagnostics = Diagnostics::new(false);
     let tolerant = prepare(&library, diagnostics.clone())?;
     assert_eq!(diagnostics.entries()[0].scope, "game-over background");
-    assert!(resonance_game::game_over::Assets::from_prepared(tolerant).is_ok());
-    let calls = std::cell::Cell::new(0);
-    assert!(
-        resonance_game::screen_resources::capture_program(
-            &mut library.snapshot(),
-            "fields/ending/scenario.sym",
-            &Diagnostics::new(false),
-            &|| {
-                calls.set(calls.get() + 1);
-                calls.get() > 3
-            }
-        )
-        .is_err()
-    );
+    assert!(GameOver::from_prepared(tolerant).is_ok());
+    crate::test_support::check_cancellation(|stop| {
+        capture_program(&mut library.prepare(Default::default(), stop), SCENARIO)
+    })?;
     Ok(())
 }
 
 #[test]
 #[ignore = "requires a complete current named library; prepares the original ending route without devices"]
 fn original_ending_route_captures_credits_and_game_over_content() -> Result<()> {
-    let root = std::env::var_os("RESONANCE_TEST_ASSETS")
-        .map(PathBuf::from)
-        .context("set RESONANCE_TEST_ASSETS to current named content")?;
-    let library = Library::open(&root, &[])?;
-    let mut snapshot = library.snapshot();
-    let entry = snapshot.field(534)?;
-    let ending: resonance_content::field::document::Definition =
-        snapshot.json(&entry, 1024 * 1024)?;
-    let diagnostics = Diagnostics::new(true);
-    resonance_game::screen_resources::capture_program(
-        &mut snapshot,
-        &ending.script,
-        &diagnostics,
-        &|| false,
-    )?;
-    let files = Files::from_snapshot(snapshot, || false, diagnostics)?;
+    let install = crate::test_support::Install::new()?;
+    let (files, _) = capture(&install.base, |snapshot| {
+        let entry = snapshot.field(534)?;
+        let ending: resonance_content::field::document::Definition =
+            snapshot.json(&entry, 1024 * 1024)?;
+        capture_program(snapshot, &ending.script)
+    })?;
     let credits = Manifest::load(&files)?;
-    assert_eq!(credits.pictures.len(), 2);
-    assert_eq!(credits.program.scroll.height_pixels, 20325);
-    assert_eq!(credits.final_hold_ticks, 180);
-    assert!(credits.music.frames > 0);
-    let font: BitmapFont = files.json("fonts/dialogue/font.jsonc")?;
+    // Steam's PS2END roll uses 21-pixel lines and holds for 180 frames at 30 Hz.
+    observe!("Steam credits";
+        credits.pictures.len() => 2;
+        credits.roll.background.is_some();
+        credits.roll.scroll.height_pixels => 29_829;
+        credits.roll.scroll.speed_divisor_ticks => 21_758;
+        credits.roll.final_hold_ticks => 360;
+        credits.music.frames > 0;
+    );
+    let font: BitmapFont = files.json(FONT)?;
     let meshes = layout(&credits, &font, &Default::default())?;
     assert!(!meshes.is_empty());
-    for mesh in &meshes {
-        assert!(
-            mesh.positions
-                .iter()
-                .flatten()
-                .all(|component| component.is_finite())
-        );
-        assert!(
-            mesh.uv
-                .iter()
-                .flatten()
-                .all(|component| component.is_finite())
-        );
+    for quad in meshes.iter().flat_map(|batch| batch.iter()) {
+        assert!(quad.positions.iter().flatten().all(|v| v.is_finite()));
+        assert!(quad.uv.iter().flatten().all(|v| v.is_finite()));
     }
-    let game_over = resonance_game::game_over::Assets::from_prepared(files.clone())?;
-    assert_eq!(game_over.art.choices, ["Load data", "Quit game"]);
-    assert!(
-        files
-            .keys()
-            .all(|path| !path.starts_with("assets/") && !path.ends_with(".preload.json"))
+    let game_over = GameOver::from_prepared(files.clone())?;
+    observe!("installed library";
+        game_over.art.choices => ["Load data", "Quit game"];
+        files.keys().all(|path| !path.starts_with("assets/") && !path.ends_with(".preload.json"));
     );
     Ok(())
 }

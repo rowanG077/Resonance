@@ -1,13 +1,11 @@
 //! Character names and fresh-game defaults, independent of source storage layouts.
+use crate::prelude::*;
 use crate::{
     menu_data,
     session::{CharacterDefinition, StatGrowth},
     titles::{Slot, Statistic},
 };
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
 mod initial;
 pub use initial::*;
 use symphonia_constants::PartyCharacterId;
@@ -25,10 +23,13 @@ pub const NATIVE_PARTY_NAMES: &[&str] = &{
 };
 
 /// Optional status captions stay independent of required gameplay names.
-pub fn full_names(files: &crate::prepared::Files) -> Result<Option<BTreeMap<Key, String>>> {
-    files.diagnostics().attempt(
+pub fn full_names(
+    library: &Library,
+    diagnostics: &Diagnostics,
+) -> Result<Option<BTreeMap<Key, String>>> {
+    diagnostics.attempt(
         "character full names",
-        files
+        library
             .catalogue::<Entry>()?
             .iter()
             .filter(|(_, entry)| entry.initial.is_some())
@@ -75,7 +76,7 @@ pub(crate) fn require_owner<T: crate::resources::Resource>(
     key: &crate::resources::Key<T>,
     character: fn(&T) -> &Key,
 ) -> Result<()> {
-    let actual = character(library.catalogue::<T>()?.get(key)?);
+    let actual = character(library.entry(key)?);
     if actual != owner {
         return crate::resources::property(
             r#"$["character"]"#,
@@ -111,27 +112,26 @@ fn validate_finishers(
     owner: &Key,
     key: &crate::battle_rules::ProfileKey,
 ) -> Result<()> {
-    let profile = library
-        .catalogue::<crate::battle_rules::Character>()?
-        .get(key)?;
+    let profile = library.entry(key)?;
     let sheet = crate::resources::Key::<Learning>::new(owner.as_str())?;
-    let learning = library.catalogue::<Learning>()?.get(&sheet).ok();
+    let learning = library.entry(&sheet).ok();
     for (index, rule) in profile.finishers.iter().enumerate() {
         for arte in rule.required_artes() {
-            ensure!(
-                learning.is_some_and(|list| list.contains_key(arte)),
-                "{key} finishers[{index}] requires {arte} in {}",
-                sheet.entry_path()
-            );
+            learning
+                .is_some_and(|list| list.contains_key(arte))
+                .require_with(|| {
+                    format!(
+                        "{key} finishers[{index}] requires {arte} in {}",
+                        sheet.entry_path()
+                    )
+                })?;
         }
     }
     Ok(())
 }
 
 impl crate::resources::Resource for Entry {
-    const FAMILY: &'static str = "character";
-    const ROOT: &'static str = "characters";
-    const ENTRY: &'static str = "character.jsonc";
+    resource_paths!("character", "characters");
     fn validate_links(&self, owner: &Key, library: &crate::library::Library) -> Result<()> {
         if let Some(initial) = &self.initial {
             for title in std::iter::once(&initial.title).chain(&initial.titles) {
@@ -162,47 +162,34 @@ impl crate::resources::Resource for Entry {
             )?;
         }
         if let Some(role) = self.native_role {
-            ensure!(
-                library.native_key::<Self>(role as u32)? == *owner,
-                "native character role belongs to another owner"
-            );
+            (library.native_key::<Self>(role as u32)? == *owner)
+                .require("native character role belongs to another owner")?;
         }
         if let Some(slot) = self.native_actor_slot {
-            ensure!(
-                PartyCharacterId::try_from(slot).is_ok(),
-                "invalid native party actor slot {slot}"
-            );
-            ensure!(
-                library.native_key::<Self>(u32::try_from(slot)?)? == *owner,
-                "native party actor slot {slot} belongs to another character"
-            );
+            PartyCharacterId::try_from(slot)
+                .is_ok()
+                .require_with(|| format!("invalid native party actor slot {slot}"))?;
+            (library.native_key::<Self>(u32::try_from(slot)?)? == *owner).require_with(|| {
+                format!("native party actor slot {slot} belongs to another character")
+            })?;
         }
         Ok(())
     }
 }
 pub type GrowthTable = BTreeMap<Statistic, Gain>;
 
-pub type GrowthKey = crate::resources::Key<GrowthTable>;
-impl crate::resources::Resource for GrowthTable {
-    const FAMILY: &'static str = "growth";
-    const ROOT: &'static str = "growth-profiles";
-    const ENTRY: &'static str = "growth.jsonc";
-}
+resource_paths!(GrowthTable as GrowthKey; "growth", "growth-profiles");
 
 pub type Learning = BTreeMap<crate::arte::document::Key, i32>;
 impl crate::resources::Resource for Learning {
-    const FAMILY: &'static str = "learning";
-    const ROOT: &'static str = "characters";
-    const ENTRY: &'static str = "learning.jsonc";
+    resource_paths!("learning", "characters");
     fn validate_links(
         &self,
         sheet: &crate::resources::Key<Self>,
         library: &crate::library::Library,
     ) -> Result<()> {
         // A character may exist before it becomes playable.
-        let character = library
-            .catalogue::<Entry>()?
-            .get(&Key::new(sheet.as_str())?)?;
+        let character = library.entry(&Key::new(sheet.as_str())?)?;
         if let Some(profile) = &character.battle {
             crate::arte::document::validate_profile_skills(library, profile, self.keys())?;
         }
@@ -210,33 +197,25 @@ impl crate::resources::Resource for Learning {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Entry {
     pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub world: Option<crate::overworld::document::ModelKey>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub battle: Option<crate::battle_rules::ProfileKey>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_role: Option<crate::overworld::PartyCharacter>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_actor_slot: Option<i32>,
     /// Story outfit for a new run. The initial costume remains the base field and battle model.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_carry_reset_costume: Option<crate::costumes::Key>,
     /// Optional status-page format. The current saved name replaces {name}.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub full_name: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial: Option<Initial>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub growth: Option<Growth>,
     #[serde(default)]
     pub ex: Option<crate::ex_skills::Character>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 #[serde(untagged)]
 pub enum Growth {
     Shared(GrowthKey),
@@ -244,7 +223,7 @@ pub enum Growth {
 }
 
 /// Inclusive gain, in stat points. A number is a fixed gain; a pair is min/max.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 #[serde(untagged)]
 pub enum Gain {
     Fixed(f64),
@@ -282,26 +261,24 @@ impl Gain {
 
 fn units(stat: Statistic, points: f64, maximum: u16) -> Result<u16> {
     let value = points * stat.scale();
-    ensure!(
-        value.is_finite()
-            && (0. ..=f64::from(maximum)).contains(&value)
-            && (value - value.round()).abs() < 1e-8,
-        "invalid {stat:?} value: HP/TP use whole points, other stats use tenths"
-    );
+    (value.is_finite()
+        && (0. ..=f64::from(maximum)).contains(&value)
+        && (value - value.round()).abs() < 1e-8)
+        .require_with(|| {
+            format!("invalid {stat:?} value: HP/TP use whole points, other stats use tenths")
+        })?;
     Ok(value.round() as u16)
 }
 
 /// Prepare playable owners from the same admitted metadata namespace as menus.
 pub(crate) fn prepare(
-    files: &crate::prepared::Files,
+    library: &Library,
     menus: &menu_data::MenuData,
-    learning: BTreeMap<Key, Vec<crate::arte::document::Key>>,
 ) -> Result<BTreeMap<Key, CharacterDefinition>> {
     let mut prepared = BTreeMap::new();
-    let characters = files.catalogue::<Entry>()?;
-    let artes = files.catalogue::<crate::arte::document::Entry>()?;
-    for (owner, allowed_techniques) in learning {
-        let entry = characters.get(&owner)?;
+    let characters = library.catalogue::<Entry>()?;
+    for (owner, allowed_techniques) in library.artes()?.learning() {
+        let entry = characters.get(owner)?;
         let initial = entry
             .initial
             .as_ref()
@@ -317,7 +294,7 @@ pub(crate) fn prepare(
             .context("playable character needs growth")?
         {
             Growth::Inline(table) => table,
-            Growth::Shared(key) => files.catalogue::<GrowthTable>()?.get(key)?,
+            Growth::Shared(key) => library.catalogue::<GrowthTable>()?.get(key)?,
         };
         character.growth = Statistic::ALL
             .into_iter()
@@ -331,22 +308,8 @@ pub(crate) fn prepare(
             .collect::<Result<Vec<_>>>()?
             .try_into()
             .unwrap();
-        character.allowed_techniques = allowed_techniques;
-        for key in &character.allowed_techniques {
-            let arte = artes.get(key)?;
-            if let Some(level) = arte.learning_level()
-                && arte.rules.learning.route.is_none()
-                && arte.rules.learning.parent.is_none()
-                && arte.rules.learning.prerequisites.is_empty()
-            {
-                character
-                    .level_techniques
-                    .entry(level)
-                    .or_default()
-                    .push(key.clone());
-            }
-        }
-        prepared.insert(owner, character);
+        character.allowed_techniques = allowed_techniques.clone();
+        prepared.insert(owner.clone(), character);
     }
     Ok(prepared)
 }

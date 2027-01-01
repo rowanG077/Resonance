@@ -1,71 +1,53 @@
-pub const GLOW_SPRITE: u16 = ParticleRecipe::Glow.raw();
-pub const SMOKE_SPRITE: u16 = ParticleRecipe::Smoke.raw();
-pub const STATION_GLOW_SPRITE: u16 = ParticleRecipe::StationGlow.raw();
-pub const CAMERA_DISC_SPRITE: u16 = ParticleRecipe::CameraDisc.raw();
-pub const WORLD_GLOW_SPRITE: u16 = ParticleRecipe::WorldGlow.raw();
-pub const STAR_SPRITE: u16 = ParticleRecipe::Star.raw();
-pub const SPINNING_STAR_SPRITE: u16 = ParticleRecipe::SpinningStar.raw();
-pub const ORB_SPRITE: u16 = ParticleRecipe::Orb.raw();
-pub const FLAME_SPRITE: u16 = ParticleRecipe::Flame.raw();
-pub const TRAIL_GLOW_SPRITE: u16 = ParticleRecipe::TrailGlow.raw();
-pub const BURST_SPRITE: u16 = ParticleRecipe::Burst.raw();
-pub const ELECTRIC_ARC_SPRITE: u16 = ParticleRecipe::ElectricArc.raw();
-pub const SWIRL_SPRITE: u16 = ParticleRecipe::Swirl.raw();
-pub const SPARKLE_CLUSTER_SPRITE: u16 = ParticleRecipe::SparkleCluster.raw();
-pub const STATION_HALO_SPRITE: u16 = ParticleRecipe::StationHalo.raw();
-pub const STREAK_SPRITE: u16 = ParticleRecipe::Streak.raw();
-pub const RING_SPRITE: u16 = ParticleRecipe::Ring.raw();
-pub const ELECTRIC_SPARK_SPRITE: u16 = ParticleRecipe::ElectricSpark.raw();
-pub const RISING_LIGHT_SPRITE: u16 = 44;
+//! Scenario drawing roles. Script selectors, editable field names and the
+//! schema's closed set of names are projections of the same role list.
+use symphonia_constants::ParticleRecipe;
+
 pub const DEBRIS_SPRITES: [u16; 3] = [52, 53, 54];
-pub const SEAL_STAR_SPRITE: u16 = 68;
-pub const SEAL_SPARK_SPRITE: u16 = ParticleRecipe::SealSpark.raw();
-pub const SQUARE_GLOW_SPRITE: u16 = ParticleRecipe::SquareGlow.raw();
-pub const LIGHTNING_BOLT_SPRITE: u16 = ParticleRecipe::LightningBolt.raw();
 pub const PLANE_LIGHT_SPRITES: [u16; 4] = [75, 76, 77, 78];
-pub const FLAME_PLUME_SPRITE: u16 = ParticleRecipe::FlamePlume.raw();
-pub const CYLINDER_RAY_SPRITE: u16 = 82;
-pub const LIGHT_SHEET_SPRITE: u16 = 95;
 pub const COOKING_CLOUDS: std::ops::RangeInclusive<u16> = 501..=505;
 
-/// These are engine drawing roles, selected by the scenario effect protocol.
-/// Their names belong in the editable definitions; numeric dispatch stays here.
-use symphonia_constants::ParticleRecipe;
-const NAMES: [(&str, u16); 33] = [
-    ("glow", GLOW_SPRITE),
-    ("smoke", SMOKE_SPRITE),
-    ("station-glow", STATION_GLOW_SPRITE),
-    ("camera-disc", CAMERA_DISC_SPRITE),
-    ("world-glow", WORLD_GLOW_SPRITE),
-    ("star", STAR_SPRITE),
-    ("spinning-star", SPINNING_STAR_SPRITE),
-    ("orb", ORB_SPRITE),
-    ("flame", FLAME_SPRITE),
-    ("trail-glow", TRAIL_GLOW_SPRITE),
-    ("burst", BURST_SPRITE),
-    ("electric-arc", ELECTRIC_ARC_SPRITE),
-    ("swirl", SWIRL_SPRITE),
-    ("sparkle-cluster", SPARKLE_CLUSTER_SPRITE),
-    ("station-halo", STATION_HALO_SPRITE),
-    ("streak", STREAK_SPRITE),
-    ("ring", RING_SPRITE),
-    ("electric-spark", ELECTRIC_SPARK_SPRITE),
-    ("rising-light", RISING_LIGHT_SPRITE),
-    ("debris-1", DEBRIS_SPRITES[0]),
-    ("debris-2", DEBRIS_SPRITES[1]),
-    ("debris-3", DEBRIS_SPRITES[2]),
-    ("seal-star", SEAL_STAR_SPRITE),
-    ("seal-spark", SEAL_SPARK_SPRITE),
-    ("square-glow", SQUARE_GLOW_SPRITE),
-    ("lightning-bolt", LIGHTNING_BOLT_SPRITE),
-    ("plane-light-1", PLANE_LIGHT_SPRITES[0]),
-    ("plane-light-2", PLANE_LIGHT_SPRITES[1]),
-    ("plane-light-3", PLANE_LIGHT_SPRITES[2]),
-    ("plane-light-4", PLANE_LIGHT_SPRITES[3]),
-    ("flame-plume", FLAME_PLUME_SPRITE),
-    ("cylinder-ray", CYLINDER_RAY_SPRITE),
-    ("light-sheet", LIGHT_SHEET_SPRITE),
-];
+macro_rules! sprite_roles {
+    ($($name:literal => $value:expr $(, $constant:ident)?;)+) => {
+        $($(pub const $constant: u16 = $value;)?)+
+        const NAMES: &[(&str, u16)] = &[$(($name, $value)),+];
+    };
+}
+
+sprite_roles! {
+    "glow" => ParticleRecipe::Glow.raw(), GLOW_SPRITE;
+    "smoke" => ParticleRecipe::Smoke.raw(), SMOKE_SPRITE;
+    "station-glow" => ParticleRecipe::StationGlow.raw(), STATION_GLOW_SPRITE;
+    "camera-disc" => ParticleRecipe::CameraDisc.raw(), CAMERA_DISC_SPRITE;
+    "world-glow" => ParticleRecipe::WorldGlow.raw(), WORLD_GLOW_SPRITE;
+    "star" => ParticleRecipe::Star.raw(), STAR_SPRITE;
+    "spinning-star" => ParticleRecipe::SpinningStar.raw(), SPINNING_STAR_SPRITE;
+    "orb" => ParticleRecipe::Orb.raw(), ORB_SPRITE;
+    "flame" => ParticleRecipe::Flame.raw(), FLAME_SPRITE;
+    "trail-glow" => ParticleRecipe::TrailGlow.raw(), TRAIL_GLOW_SPRITE;
+    "burst" => ParticleRecipe::Burst.raw(), BURST_SPRITE;
+    "electric-arc" => ParticleRecipe::ElectricArc.raw(), ELECTRIC_ARC_SPRITE;
+    "swirl" => ParticleRecipe::Swirl.raw(), SWIRL_SPRITE;
+    "sparkle-cluster" => ParticleRecipe::SparkleCluster.raw(), SPARKLE_CLUSTER_SPRITE;
+    "station-halo" => ParticleRecipe::StationHalo.raw(), STATION_HALO_SPRITE;
+    "streak" => ParticleRecipe::Streak.raw(), STREAK_SPRITE;
+    "ring" => ParticleRecipe::Ring.raw(), RING_SPRITE;
+    "electric-spark" => ParticleRecipe::ElectricSpark.raw(), ELECTRIC_SPARK_SPRITE;
+    "rising-light" => 44, RISING_LIGHT_SPRITE;
+    "debris-1" => DEBRIS_SPRITES[0];
+    "debris-2" => DEBRIS_SPRITES[1];
+    "debris-3" => DEBRIS_SPRITES[2];
+    "seal-star" => 68, SEAL_STAR_SPRITE;
+    "seal-spark" => ParticleRecipe::SealSpark.raw(), SEAL_SPARK_SPRITE;
+    "square-glow" => ParticleRecipe::SquareGlow.raw(), SQUARE_GLOW_SPRITE;
+    "lightning-bolt" => ParticleRecipe::LightningBolt.raw(), LIGHTNING_BOLT_SPRITE;
+    "plane-light-1" => PLANE_LIGHT_SPRITES[0];
+    "plane-light-2" => PLANE_LIGHT_SPRITES[1];
+    "plane-light-3" => PLANE_LIGHT_SPRITES[2];
+    "plane-light-4" => PLANE_LIGHT_SPRITES[3];
+    "flame-plume" => ParticleRecipe::FlamePlume.raw(), FLAME_PLUME_SPRITE;
+    "cylinder-ray" => 82, CYLINDER_RAY_SPRITE;
+    "light-sheet" => 95, LIGHT_SHEET_SPRITE;
+}
 
 pub fn all() -> impl ExactSizeIterator<Item = u16> {
     NAMES.iter().map(|&(_, id)| id)

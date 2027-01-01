@@ -1,5 +1,15 @@
 use crate::animation::{Animation, slot};
-use std::collections::BTreeMap;
+use crate::prelude::*;
+use resonance_content::{
+    characters::Key as CharacterKey,
+    field::{CollisionGroup, CollisionQuery, document::Key as FieldKey},
+    field_audio::ServiceCue,
+    overworld::{
+        document::{Definition as Overworld, cinematics},
+        landmarks::Key as LandmarkKey,
+    },
+    resources::{Key, NativeBindings},
+};
 use symphonia_constants::{MusicControl, MusicId};
 
 /// Field entry resets the player's size. Scripts can use SetPlayerSize
@@ -37,26 +47,29 @@ pub enum ActorRole {
     Interaction,
 }
 
-/// Model properties sampled together during a field update.
-#[derive(Debug, Clone, Copy)]
-pub struct FieldModelPose {
-    pub draw_layer: i8,
-    pub tint: [u8; 3],
-    pub blend: Option<crate::effect::Blend>,
-    pub depth_write: bool,
-    pub toon_lighting: Option<u8>,
-    pub secondary_motion_disabled: bool,
-    pub position: [f32; 3],
-    actor_visible: bool,
-    model_hidden: bool,
-    pub opacity: u8,
-    pub casts_shadow: bool,
-    pub shadow_alpha: u8,
-    pub shadow_radius: f32,
-    pub texture_variant: u8,
-    texture_variant_frames: Option<u8>,
-    pub costume_frame: u8,
-    pub mouth: Option<Face>,
+scene_state! {
+    /// Model properties sampled together during a field update.
+    #[derive(Debug, Clone, Copy)]
+    pub struct FieldModelPose {
+        pub draw_layer: i8 = actor.draw_layer,
+        pub tint: [u8; 3] = actor.tint,
+        pub blend: Option<crate::effect::Blend> = actor.blend,
+        pub depth_write: bool = actor.depth_write,
+        pub toon_lighting: Option<u8> = actor.toon_lighting,
+        pub secondary_motion_disabled: bool = actor.appearance.secondary_motion_disabled,
+        pub position: [f32; 3] = actor.model_position(),
+        actor_visible: bool = actor.visible,
+        model_hidden: bool = actor.appearance.model_hidden,
+        pub opacity: u8 = actor.opacity,
+        pub casts_shadow: bool = actor.casts_shadow,
+        pub shadow_alpha: u8 = actor.shadow_alpha,
+        pub shadow_radius: f32 = actor.radius,
+        pub texture_variant: u8 = actor.appearance.expression,
+        texture_variant_frames: Option<u8> = actor.appearance.texture_variant_frames,
+        pub costume_frame: u8 = actor.appearance.costume_frame,
+        pub mouth: Option<Face> = actor.appearance.mouth,
+    }
+    fn sample(actor: &Actor) -> Self;
 }
 
 impl FieldModelPose {
@@ -77,16 +90,20 @@ pub(crate) struct FieldModelSample {
     controlled: bool,
 }
 
-/// Animation controllers configured while the previous field model was still on screen.
-#[derive(Clone)]
-pub struct FieldModelStart {
-    pub instance: u64,
-    model_resource: Option<u32>,
-    pub tick: u32,
-    pub effect_tick: u32,
-    pub animation: Option<Animation>,
-    pub scenery_animations: Vec<Animation>,
-    pub wings: Option<crate::Wings>,
+scene_state! {
+    /// Animation controllers configured while the previous field model was still on screen.
+    #[derive(Debug, Clone)]
+    pub struct FieldModelStart {
+        pub instance: u64 = actor.instance,
+        model_resource: Option<u32> = actor.model_resource(),
+        pub tick: u32 = tick,
+        pub effect_tick: u32 = effect_tick,
+        pub animation: Option<Animation> = actor.field_model_animation().cloned(),
+        pub scenery_animations: Vec<Animation> =
+            actor.scenery_animations.values().cloned().collect(),
+        pub wings: Option<crate::Wings> = actor.wings.clone(),
+    }
+    fn capture(actor: &Actor, tick: u32, effect_tick: u32) -> Self;
 }
 
 /// Retain the selector type when a script chooses a model before spawning it.
@@ -112,126 +129,150 @@ pub(crate) enum MotionControl {
     Timed(u32),
 }
 
+scene_state! {
 #[derive(Debug, Clone)]
 pub struct Actor {
     /// A removed actor completes its current presentation before being reclaimed.
-    pub(crate) retiring: bool,
-    pub role: ActorRole,
+    pub(crate) retiring: bool => copy,
+    pub role: ActorRole = ActorRole::Ordinary => copy,
     /// An authored scene object expires with its owning controller.
-    pub(crate) operation: Option<crate::Operation>,
+    pub(crate) operation: Option<crate::Operation> => fork,
     /// Replacing an actor invalidates its retained presentation instance.
-    pub instance: u64,
-    pub(crate) update_order: usize,
-    pub(crate) authored_handle: Option<i32>,
-    pub resource: Option<u32>,
-    pub character: Option<resonance_content::characters::Key>,
-    pub party_member: bool,
-    pub(crate) costume_override: Option<CostumeOverride>,
-    pub native_resource: Option<u32>,
-    pub position: [f32; 3],
-    pub(crate) sampled_field_model: Option<FieldModelSample>,
-    pub(crate) visual_lift: Option<crate::projectile::VisualLift>,
-    pub chain_impulses: BTreeMap<u32, crate::projectile::ChainImpulse>,
-    pub visible: bool,
+    pub instance: u64 => copy,
+    pub(crate) update_order: usize => copy,
+    pub(crate) authored_handle: Option<i32> => copy,
+    /// Duplicate models have independent physical slots but share one script ID.
+    pub(crate) duplicate_of: Option<i32> => copy,
+    pub resource: Option<u32> => copy,
+    pub character: Option<CharacterKey> => clone,
+    pub party_member: bool => copy,
+    pub(crate) costume_override: Option<CostumeOverride> => copy,
+    pub native_resource: Option<u32> => copy,
+    pub position: [f32; 3] => copy,
+    pub(crate) sampled_field_model: Option<FieldModelSample> => clone,
+    /// At most one displaced model survives until the next field update.
+    pub(crate) held_model: Option<Box<Actor>> => fork,
+    /// Initial blend state of the actor that replaced a displayed predecessor.
+    pub(crate) model_start: Option<Box<FieldModelStart>> => clone,
+    pub(crate) visual_lift: Option<crate::projectile::VisualLift> => fork,
+    pub chain_impulses: BTreeMap<u32, crate::projectile::ChainImpulse> => fork,
+    pub visible: bool = true => copy,
     /// Earliest tick the model can draw after creation or a scripted field reveal.
-    pub visible_from: u32,
-    pub(crate) first_update_tick: u32,
+    pub visible_from: u32 => copy,
+    pub(crate) first_update_tick: u32 => copy,
     /// A non-rendered scene marker can still own a scenery interaction.
-    pub interaction_anchor: bool,
+    pub interaction_anchor: bool => copy,
     /// Read-only actors use a strict depth test; ordinary actors test and write
     /// depth, including equal-depth fragments. This is presentation state.
-    pub depth_write: bool,
-    pub blend: Option<crate::effect::Blend>,
+    pub depth_write: bool = true => copy,
+    pub blend: Option<crate::effect::Blend> => copy,
     /// Particle emitters can blend independently of the actor model.
-    pub(crate) emitter_blend: Option<crate::effect::Blend>,
-    pub animation: Option<Animation>,
+    pub(crate) emitter_blend: Option<crate::effect::Blend> => copy,
+    pub animation: Option<Animation> => clone,
     /// Independent scenery motion layers, sampled over its base animation.
-    pub scenery_animations: BTreeMap<i8, Animation>,
-    pub scale_percent: [i32; 3],
+    pub scenery_animations: BTreeMap<i8, Animation> => clone,
+    pub scale_percent: [i32; 3] = [100; 3] => copy,
     /// Scale already presented before this update's script edits.
-    pub(crate) rendered_scale: Option<[i32; 3]>,
+    pub(crate) rendered_scale: Option<[i32; 3]> => copy,
     /// Facing already presented before this update's script edits.
-    pub(crate) rendered_heading: Option<f32>,
+    pub(crate) rendered_heading: Option<f32> => copy,
     /// Model pitch and roll retained across script edits and rotation locks.
-    pub(crate) rendered_tilt: Option<[i32; 2]>,
-    pub tilt: [i32; 2],
+    pub(crate) rendered_tilt: Option<[i32; 2]> => copy,
+    pub tilt: [i32; 2] => copy,
     /// Actor properties and emitters retain their color when automatic
     /// lighting replaces the model's tint.
-    pub(crate) script_tint: [u8; 3],
-    pub tint: [u8; 3],
-    pub opacity: u8,
+    pub(crate) script_tint: [u8; 3] = [crate::effect::NEUTRAL_TINT; 3] => copy,
+    pub tint: [u8; 3] = [crate::effect::NEUTRAL_TINT; 3] => copy,
+    pub opacity: u8 = 255 => copy,
     /// Retained native ambient-enable bit; custom lighting updates it from opacity.
-    pub(crate) ambient_modulation: bool,
-    pub heading_lock: u8,
+    pub(crate) ambient_modulation: bool = true => copy,
+    pub heading_lock: u8 => copy,
     /// Relative movement chooses this lock. Stopping or retargeting the actor
     /// leaves it set until a destination is reached or a relative move clears it.
-    pub(crate) movement_rotation_lock: bool,
-    pub interaction_label: i32,
-    pub pushable: bool,
-    pub ring_contact_disabled: bool,
+    pub(crate) movement_rotation_lock: bool => copy,
+    pub interaction_label: i32 = 2 => copy,
+    pub pushable: bool => copy,
+    pub ring_contact_disabled: bool => copy,
     /// Visible scenery may be offset from its pivot and have separate walking barriers.
-    pub ring_bounds: Option<[[f32; 3]; 2]>,
+    pub ring_bounds: Option<[[f32; 3]; 2]> => copy,
     /// Native property 50 also enables footstep sounds; set on the field player.
-    pub interaction_disabled: bool,
+    pub interaction_disabled: bool => copy,
     /// Last contact keyed by animation resource, slot and start tick.
-    pub(crate) footstep_contact: Option<(u32, u16, u32, u32)>,
-    pub(crate) footstep_sound_consumed: bool,
-    pub unlit: bool,
-    pub toon_lighting: Option<u8>,
-    pub draw_layer: i8,
-    pub heading: f32,
-    pub target_heading: f32,
-    pub turn_speed: f32,
-    pub appearance: Appearance,
-    pub(crate) rendered_eye_frame: Option<u8>,
-    pub wings: Option<crate::Wings>,
-    pub cull_outside_view: bool,
+    pub(crate) footstep_contact: Option<(u32, u16, u32, u32)> => copy,
+    pub(crate) footstep_sound_consumed: bool => copy,
+    pub unlit: bool => copy,
+    pub toon_lighting: Option<u8> => copy,
+    pub draw_layer: i8 = 1 => copy,
+    pub heading: f32 => copy,
+    pub target_heading: f32 => copy,
+    pub turn_speed: f32 = 5. => copy,
+    pub appearance: Appearance => clone,
+    pub(crate) rendered_eye_frame: Option<u8> => copy,
+    pub wings: Option<crate::Wings> => clone,
+    pub cull_outside_view: bool = true => copy,
     /// Script overrides are separate from the actor's initial visibility policy.
-    pub(crate) culling_flags: [Option<bool>; 2],
+    pub(crate) culling_flags: [Option<bool>; 2] => copy,
     /// Last actor update's view test; animation and secondary motion share it.
-    pub animation_culled: bool,
-    pub grounded: bool,
+    pub animation_culled: bool => copy,
+    pub grounded: bool = true => copy,
     /// Surface flags published by field navigation before the scripts run.
-    pub ground_attributes: u32,
-    pub collidable: bool,
+    pub ground_attributes: u32 => copy,
+    pub collidable: bool = true => copy,
     /// Script readback; axis-separated contacts already settle without repulsion.
-    pub overlap_repulsion_disabled: bool,
+    pub overlap_repulsion_disabled: bool => copy,
     /// Native contact shape; disabling walking collision does not remove it.
-    pub contact: ActorContact,
+    pub contact: ActorContact = ActorContact::Cylinder => copy,
     /// Touching the player invokes registry (0, -2), enabled by property 20.
-    pub contact_event: bool,
+    pub contact_event: bool => copy,
     /// Enabled by native property 18; separate from the actor's contact cylinder.
-    pub model_collision: Option<std::sync::Arc<resonance_content::field::ModelCollision>>,
+    pub model_collision: Option<std::sync::Arc<resonance_content::field::ModelCollision>> => clone,
     /// Mesh extents used when a movable model has only padded walking barriers.
-    pub model_bounds: Option<[[f32; 3]; 2]>,
+    pub model_bounds: Option<[[f32; 3]; 2]> => copy,
     /// Parent bone's rigid frame; script coordinates remain local to the attachment.
-    pub(crate) collision_parent: Option<resonance_content::animation::Matrix>,
-    pub radius: f32,
-    pub path: crate::autonomy::Path,
-    pub casts_shadow: bool,
-    pub shadow_alpha: u8,
+    pub(crate) collision_parent: Option<resonance_content::animation::Matrix> => copy,
+    pub radius: f32 = Self::DEFAULT_RADIUS => copy,
+    pub path: crate::autonomy::Path => clone,
+    pub casts_shadow: bool = true => copy,
+    pub shadow_alpha: u8 = 64 => copy,
     /// Last resolved field light, shared by rendering and native color queries.
-    pub light: Option<crate::effect::CharacterLight>,
-    pub ambient_sound: Option<crate::AmbientSound>,
-    pub enemy: Option<Enemy>,
-    pub(crate) enemy_source: Option<crate::enemy_source::EnemySource>,
-    pub(crate) emitter: Option<crate::emitter::Emitter>,
-    pub ring_station: bool,
-    pub attachment: Option<Attachment>,
-    pub(crate) attachment_uses_model_axes: bool,
+    pub light: Option<crate::effect::CharacterLight> => clone,
+    pub ambient_sound: Option<crate::AmbientSound> => clone,
+    pub enemy: Option<Enemy> => clone,
+    pub(crate) enemy_source: Option<crate::enemy_source::EnemySource> => clone,
+    pub(crate) emitter: Option<Box<crate::emitter::Emitter>> => clone,
+    pub ring_station: bool => copy,
+    pub attachment: Option<Attachment> => clone,
+    pub(crate) attachment_uses_model_axes: bool => copy,
     /// Native equipment choreography and its actual owner survive detached throws.
-    pub field_weapon: Option<FieldWeapon>,
-    pub field_weapon_owner: Option<resonance_content::characters::Key>,
-    pub motion: Option<ActorMotion>,
-    pub(crate) motion_control: MotionControl,
+    pub field_weapon: Option<FieldWeapon> => copy,
+    pub field_weapon_owner: Option<CharacterKey> => clone,
+    pub motion: Option<ActorMotion> => clone,
+    pub(crate) motion_control: MotionControl = MotionControl::Scenario => copy,
     /// Native movement rate remains readable after a scripted destination ends.
-    pub(crate) movement_speed: f32,
-    pub autonomy: Option<crate::Autonomy>,
-    pub scripted_animation: bool,
-    pub idle_animation: u16,
+    pub(crate) movement_speed: f32 => copy,
+    pub autonomy: Option<crate::Autonomy> => clone,
+    pub scripted_animation: bool => copy,
+    pub idle_animation: u16 = slot::IDLE => copy,
+}
 }
 
 pub const ACTOR_CONTACT_HEIGHT: f32 = 150.;
+
+pub(crate) fn distance_squared(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a.into_iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum()
+}
+
+fn point_bounds(mut vertices: impl Iterator<Item = [f32; 3]>) -> Option<([f32; 3], [f32; 3])> {
+    let first = vertices.next()?;
+    let (mut low, mut high) = (first, first);
+    for point in vertices {
+        for axis in 0..3 {
+            low[axis] = low[axis].min(point[axis]);
+            high[axis] = high[axis].max(point[axis]);
+        }
+    }
+    Some((low, high))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActorContact {
@@ -239,6 +280,7 @@ pub enum ActorContact {
     Cylinder,
 }
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Default))]
 pub struct Enemy {
     pub event: u16,
     pub behavior: u8,
@@ -250,7 +292,7 @@ pub struct Enemy {
     pub sight_distance: f32,
     /// Result of the field's most recent native sight query (property 49).
     pub alerted: bool,
-    pub event_parameters: [symphonia_script_vm::NativeValue; 2],
+    pub event_parameters: [symphonia_script::vm::NativeValue; 2],
     /// Ring/script stun timer (property 54); negatives pause indefinitely.
     pub pause_ticks: i16,
     pub pause_outside_view: bool,
@@ -287,11 +329,6 @@ impl Actor {
         self.ambient_modulation
     }
 
-    /// Native model-less emitters draw particles instead of an actor model.
-    pub fn is_model_less_emitter(&self) -> bool {
-        self.resource.is_none() && self.emitter.is_some()
-    }
-
     pub fn model_resource(&self) -> Option<u32> {
         self.appearance.model.or(self.resource)
     }
@@ -307,28 +344,6 @@ impl Actor {
         }
     }
 
-    fn live_field_pose(&self) -> FieldModelPose {
-        FieldModelPose {
-            draw_layer: self.draw_layer,
-            tint: self.tint,
-            blend: self.blend,
-            depth_write: self.depth_write,
-            toon_lighting: self.toon_lighting,
-            secondary_motion_disabled: self.appearance.secondary_motion_disabled,
-            position: self.model_position(),
-            actor_visible: self.visible,
-            model_hidden: self.appearance.model_hidden,
-            opacity: self.opacity,
-            casts_shadow: self.casts_shadow,
-            shadow_alpha: self.shadow_alpha,
-            shadow_radius: self.radius,
-            texture_variant: self.appearance.expression,
-            texture_variant_frames: self.appearance.texture_variant_frames,
-            costume_frame: self.appearance.costume_frame,
-            mouth: self.appearance.mouth,
-        }
-    }
-
     /// Scripts run after the field models update and can immediately read their own writes.
     pub fn sample_field_model(&mut self, controlled: bool) {
         // Reset out-of-range expressions when sampling the model.
@@ -338,16 +353,26 @@ impl Actor {
             self.appearance.expression = 0;
         }
         self.sampled_field_model = Some(FieldModelSample {
-            pose: self.live_field_pose(),
+            pose: FieldModelPose::sample(self),
             animation: self.animation.clone(),
             controlled,
         });
     }
 
+    pub(crate) fn retain_field_model(&mut self) {
+        if self.sampled_field_model.is_some() && self.held_model.is_none() {
+            self.held_model = Some(Box::new(self.clone()));
+        }
+    }
+
+    fn presented(&self) -> &Actor {
+        self.held_model.as_deref().unwrap_or(self)
+    }
+
     pub fn field_model_pose(&self) -> FieldModelPose {
         self.sampled_field_model
             .as_ref()
-            .map_or_else(|| self.live_field_pose(), |sample| sample.pose)
+            .map_or_else(|| FieldModelPose::sample(self), |sample| sample.pose)
     }
 
     pub fn field_model_animation(&self) -> Option<&Animation> {
@@ -454,11 +479,7 @@ impl Actor {
         }
     }
 
-    pub fn contains_solid(
-        &self,
-        point: [f32; 3],
-        query: resonance_content::field::CollisionQuery,
-    ) -> bool {
+    pub fn contains_solid(&self, point: [f32; 3], query: CollisionQuery) -> bool {
         self.solid_contact(point, point, query).is_some()
     }
     /// Clip a segment against every outward plane of each convex solid.
@@ -466,7 +487,7 @@ impl Actor {
         &self,
         start: [f32; 3],
         end: [f32; 3],
-        query: resonance_content::field::CollisionQuery,
+        query: CollisionQuery,
     ) -> Option<f32> {
         self.model_collision
             .as_ref()?
@@ -486,7 +507,7 @@ impl Actor {
 
     pub fn collision_triangles<'a>(
         &'a self,
-        group: &'a resonance_content::field::CollisionGroup,
+        group: &'a CollisionGroup,
     ) -> impl Iterator<Item = [[f32; 3]; 3]> + 'a {
         let transform = self.collision_transform();
         group
@@ -499,61 +520,32 @@ impl Actor {
         if let Some(bounds) = self.block_mesh_bounds() {
             return bounds;
         }
-        let points = self
-            .model_collision
-            .iter()
-            .flat_map(|mesh| {
-                if self.pushable && !mesh.floors.is_empty() {
-                    &mesh.floors
-                } else {
-                    &mesh.solids
-                }
-            })
-            .flat_map(|group| {
-                group
-                    .vertices
-                    .iter()
-                    .copied()
-                    .map(self.collision_transform())
-            });
-        let mut bounds = None;
-        for point in points {
-            let (low, high) = bounds.get_or_insert((point, point));
-            for i in 0..3 {
-                low[i] = low[i].min(point[i]);
-                high[i] = high[i].max(point[i]);
+        if let Some(mesh) = &self.model_collision {
+            let groups = if self.pushable && !mesh.floors.is_empty() {
+                &mesh.floors
+            } else {
+                &mesh.solids
+            };
+            let vertices = groups.iter().flat_map(|g| &g.vertices).copied();
+            if let Some(bounds) = point_bounds(vertices.map(self.collision_transform())) {
+                return bounds;
             }
         }
-        bounds.unwrap_or_else(|| {
-            let [x, y, z] = self.position;
-            (
-                [x - self.radius, y - self.radius, z],
-                [x + self.radius, y + self.radius, z + ACTOR_CONTACT_HEIGHT],
-            )
-        })
+        let [x, y, z] = self.position;
+        (
+            [x - self.radius, y - self.radius, z],
+            [x + self.radius, y + self.radius, z + ACTOR_CONTACT_HEIGHT],
+        )
     }
 
     pub fn block_mesh_bounds(&self) -> Option<([f32; 3], [f32; 3])> {
         if !self.pushable || !self.model_collision.as_ref()?.floors.is_empty() {
             return None;
         }
-        let [low, high] = self.model_bounds?;
-        let mut bounds = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-        let transform = self.collision_transform();
-        for corner in 0..8 {
-            let point = transform(std::array::from_fn(|axis| {
-                if corner & (1 << axis) == 0 {
-                    low[axis]
-                } else {
-                    high[axis]
-                }
-            }));
-            for (axis, value) in point.into_iter().enumerate() {
-                bounds.0[axis] = bounds.0[axis].min(value);
-                bounds.1[axis] = bounds.1[axis].max(value);
-            }
-        }
-        Some(bounds)
+        let corners = self.model_bounds?;
+        let vertices = (0..8)
+            .map(|corner: usize| std::array::from_fn(|axis| corners[(corner >> axis) & 1][axis]));
+        point_bounds(vertices.map(self.collision_transform()))
     }
 
     pub fn collision_point(&self, point: [f32; 3]) -> [f32; 3] {
@@ -590,97 +582,28 @@ impl Actor {
     }
 
     pub fn new(resource: u32, position: [f32; 3]) -> Self {
-        Self::with_model(Some(resource), position)
+        Self {
+            resource: Some(resource),
+            ..Self::empty(position)
+        }
     }
     pub fn empty(position: [f32; 3]) -> Self {
-        Self::with_model(None, position)
-    }
-    fn with_model(resource: Option<u32>, position: [f32; 3]) -> Self {
         Self {
-            role: ActorRole::Ordinary,
-            operation: None,
-            instance: 0,
-            authored_handle: None,
-            resource,
-            character: None,
-            party_member: false,
-            costume_override: None,
-            native_resource: None,
             position,
-            sampled_field_model: None,
-            visual_lift: None,
-            chain_impulses: BTreeMap::new(),
-            visible: true,
-            visible_from: 0,
-            first_update_tick: 0,
-            update_order: 0,
-            interaction_anchor: false,
-            depth_write: true,
-            blend: None,
-            emitter_blend: None,
-            animation: None,
-            scenery_animations: BTreeMap::new(),
-            scale_percent: [100; 3],
-            rendered_scale: None,
-            rendered_heading: None,
-            rendered_tilt: None,
-            tilt: [0; 2],
-            tint: [crate::effect::NEUTRAL_TINT; 3],
-            script_tint: [crate::effect::NEUTRAL_TINT; 3],
-            opacity: 255,
-            ambient_modulation: true,
-            heading_lock: 0,
-            movement_rotation_lock: false,
-            interaction_label: 2,
-            pushable: false,
-            ring_contact_disabled: false,
-            ring_bounds: None,
-            interaction_disabled: false,
-            footstep_contact: None,
-            footstep_sound_consumed: false,
-            unlit: false,
-            toon_lighting: None,
-            draw_layer: 1,
-            heading: 0.,
-            target_heading: 0.,
-            turn_speed: 5.,
-            appearance: Appearance::default(),
-            rendered_eye_frame: None,
-            wings: None,
-            retiring: false,
-            cull_outside_view: true,
-            culling_flags: [None; 2],
-            animation_culled: false,
-            grounded: true,
-            ground_attributes: 0,
-            collidable: true,
-            overlap_repulsion_disabled: false,
-            contact: ActorContact::Cylinder,
-            contact_event: false,
-            model_collision: None,
-            model_bounds: None,
-            collision_parent: None,
-            radius: Self::DEFAULT_RADIUS,
-            path: Default::default(),
-            casts_shadow: true,
-            shadow_alpha: 64,
-            light: None,
-            ambient_sound: None,
-            enemy: None,
-            enemy_source: None,
-            emitter: None,
-            ring_station: false,
-            attachment: None,
-            attachment_uses_model_axes: false,
-            field_weapon: None,
-            field_weapon_owner: None,
-            motion: None,
-            motion_control: MotionControl::Scenario,
-            movement_speed: 0.,
-            autonomy: None,
-            scripted_animation: false,
-            idle_animation: slot::IDLE,
+            ..Self::default()
         }
+    }
+    /// A simulation slot without a rendered model or physical contacts.
+    pub(crate) fn marker(position: [f32; 3]) -> Self {
+        let mut actor = Self::empty(position);
+        actor.visual_only();
+        actor.visible = false;
+        actor.contact = ActorContact::None;
+        actor
+    }
+    pub(crate) fn forward(&self, distance: f32) -> [f32; 3] {
+        let (sin, cos) = self.heading.to_radians().sin_cos();
+        [sin * distance, -cos * distance, 0.]
     }
     pub fn face(&mut self, heading: f32) {
         self.heading = heading.rem_euclid(360.);
@@ -745,14 +668,11 @@ impl Actor {
         Ok(())
     }
     pub fn movement_speed(&self) -> f32 {
-        self.motion.as_ref().map_or_else(
-            || {
-                self.autonomy
-                    .as_ref()
-                    .map_or(self.movement_speed, |ai| ai.speed)
-            },
-            |motion| motion.speed,
-        )
+        self.motion
+            .as_ref()
+            .map(|m| m.speed)
+            .or_else(|| self.autonomy.as_ref().map(|ai| ai.speed))
+            .unwrap_or(self.movement_speed)
     }
     pub fn set_movement_speed(&mut self, speed: f32) {
         self.movement_speed = speed;
@@ -799,17 +719,11 @@ impl Actor {
         if self.wings.is_some() {
             return;
         }
-        let speed = if controlled {
-            20.
-        } else if self.enemy.is_some() && self.motion.is_none() {
-            4.
-        } else {
-            self.turn_speed
-                * if moving && self.enemy.is_none() {
-                    2.
-                } else {
-                    1.
-                }
+        let speed = match self.enemy {
+            _ if controlled => 20.,
+            Some(_) if self.motion.is_none() => 4.,
+            None if moving => self.turn_speed * 2.,
+            _ => self.turn_speed,
         };
         let delta = self.heading_delta();
         self.target_heading = self.target_heading.rem_euclid(360.);
@@ -922,10 +836,7 @@ impl ActorMotion {
         target: [f32; 3],
         speed_or_duration: i32,
     ) -> Result<Self, String> {
-        let distance = (0..3)
-            .map(|axis| (target[axis] - from[axis]).powi(2))
-            .sum::<f32>()
-            .sqrt();
+        let distance = distance_squared(target, from).sqrt();
         let speed = if speed_or_duration < 0 {
             distance / Self::duration(speed_or_duration) as f32
         } else {
@@ -971,7 +882,7 @@ pub struct Appearance {
     pub model: Option<u32>,
     pub model_hidden: bool,
     pub secondary_motion_disabled: bool,
-    pub hidden_nodes: std::collections::BTreeSet<u16>,
+    pub hidden_nodes: BTreeSet<u16>,
     pub bone_adjustments: BTreeMap<u8, BoneAdjustment>,
 }
 #[derive(Debug, Clone, Copy, Default)]
@@ -986,32 +897,32 @@ pub enum BoneTarget {
     Name(String),
     Index(u16),
 }
-#[derive(Debug, Clone)]
-pub struct BoneAdjustment {
-    pub bone: BoneTarget,
-    /// Native node setters replace the local rotation; skeletal adjustments add to it.
-    pub absolute_rotation: bool,
-    /// Angles in model coordinates, after the native's integer half-angle conversion.
-    pub angles: [f32; 3],
-    pub from: [f32; 3],
-    pub duration_ticks: u32,
-    pub start_tick: u32,
-    pub translation: Option<BoneTranslation>,
-    pub scale: Option<BoneScale>,
+scene_state! {
+    #[derive(Debug, Clone)]
+    pub struct BoneAdjustment {
+        pub bone: BoneTarget = bone,
+        /// Native node setters replace the local rotation; skeletal adjustments add to it.
+        pub absolute_rotation: bool,
+        /// Angles in model coordinates, after the native's integer half-angle conversion.
+        pub angles: [f32; 3],
+        pub from: [f32; 3],
+        pub duration_ticks: u32 = 1,
+        pub start_tick: u32 = start_tick,
+        pub translation: Option<BoneTranslation>,
+        pub scale: Option<BoneScale>,
+    }
+    pub(crate) fn new(bone: BoneTarget, start_tick: u32) -> Self;
 }
-/// Absolute local scale, retaining the bind-pose contribution until the tween ends.
-/// The renderer supplies the model's bind scale; interrupted tweens stay continuous.
-#[derive(Debug, Clone)]
-pub struct BoneScale {
-    from: [f32; 3],
-    bind_weight: f32,
-    to: [f32; 3],
-    duration: u32,
-    start: u32,
-}
-impl BoneScale {
-    pub fn new(previous: Option<&Self>, to: [f32; 3], duration: u32, tick: u32) -> Self {
-        Self::from_sample(previous, to, duration, tick, tick)
+scene_state! {
+    /// Absolute local scale, retaining the bind-pose contribution until the tween ends.
+    /// The renderer supplies the model's bind scale; interrupted tweens stay continuous.
+    #[derive(Debug, Clone)]
+    pub struct BoneScale {
+        from: [f32; 3] = previous.map_or([0.; 3], |p| p.sample(tick, [0.; 3])),
+        bind_weight: f32 = previous.map_or(1., |p| p.bind_weight * (1. - p.fraction(tick))),
+        to: [f32; 3] = to,
+        duration: u32 = duration.max(1),
+        start: u32 = start,
     }
     pub(crate) fn from_sample(
         previous: Option<&Self>,
@@ -1019,14 +930,11 @@ impl BoneScale {
         duration: u32,
         tick: u32,
         start: u32,
-    ) -> Self {
-        Self {
-            from: previous.map_or([0.; 3], |p| p.sample(tick, [0.; 3])),
-            bind_weight: previous.map_or(1., |p| p.bind_weight * (1. - p.fraction(tick))),
-            to,
-            duration: duration.max(1),
-            start,
-        }
+    ) -> Self;
+}
+impl BoneScale {
+    pub fn new(previous: Option<&Self>, to: [f32; 3], duration: u32, tick: u32) -> Self {
+        Self::from_sample(previous, to, duration, tick, tick)
     }
     fn fraction(&self, tick: u32) -> f32 {
         bone_fraction(tick, self.start, self.duration)
@@ -1068,141 +976,114 @@ fn bone_fraction(tick: u32, first_tick: u32, duration: u32) -> f32 {
         .map_or(0, |age| age.saturating_add(1));
     updates.min(duration) as f32 / duration.max(1) as f32
 }
-#[derive(Debug, Clone)]
-pub struct CameraTrack {
-    pub resource: u32,
-    pub start_tick: u32,
-    pub(crate) frame: f32,
-    pub(crate) sampled_frames: [f32; 2],
-    pub(crate) rate: f32,
-    pub(crate) playing: bool,
-    pub(crate) repeat: u8,
-    pub(crate) completed: bool,
-    pub(crate) target_actor: i32,
-    pub(crate) target_offset: [f32; 3],
-}
-#[derive(Default)]
+pub use crate::camera::CameraTrack;
+
+scene_state! {
 pub struct GameWorld {
+    pub story: crate::Story => clone,
     /// Distinct nonfatal lookup failures, retained for diagnostics and logged once.
-    pub warnings: std::collections::BTreeSet<String>,
-    pub(crate) authored_actors: BTreeMap<i32, i32>,
-    pub(crate) ring: crate::ring::Controller,
-    pub(crate) fog_effects: BTreeMap<i32, crate::camera::FogEffect>,
-    pub tick: u32,
+    pub warnings: BTreeSet<String> => clone,
+    pub(crate) ring: crate::ring::Controller => fork,
+    pub(crate) fog_effects: BTreeMap<i32, crate::camera::FogEffect> => fork,
+    pub tick: u32 => copy,
     /// Published by the scene owner; includes time spent in menus and movies.
-    pub played_ticks: u64,
-    pub reset_play_time: bool,
-    pub effect_tick: u32,
+    pub played_ticks: u64 => copy,
+    pub reset_play_time: bool => copy,
+    pub effect_tick: u32 => copy,
     /// The owning scene's map, also available to its nested skit scripts.
-    pub current_field: Option<resonance_content::field::document::Key>,
-    pub ring_scenery: resonance_content::field::RingScenery,
+    pub current_field: Option<FieldKey> => clone,
+    pub ring_scenery: resonance_content::field::RingScenery => copy,
     /// Debug sessions are disabled for ordinary starts and New Game Plus.
-    pub debug_session: bool,
-    pub skit: Option<crate::skit::Scene>,
-    pub skit_request: Option<crate::skit::Request>,
-    pub menu_request: Option<crate::menu::Request>,
-    pub screen_request: Option<crate::session_screen::Request>,
-    pub actors: BTreeMap<i32, Actor>,
-    /// Model instances retained across script edits until the next field model update.
-    pub(crate) retained_field_models: BTreeMap<i32, Actor>,
-    /// Incoming instances as configured on the update that still displayed their predecessors.
-    pub(crate) field_model_starts: BTreeMap<i32, FieldModelStart>,
-    pub(crate) sampled_angel_progress: Option<i32>,
-    pub(crate) duplicate_actors: BTreeMap<i32, i32>,
-    pub(crate) automatic_wings: Option<(u64, u64)>,
-    pub(crate) actor_order: Vec<i32>,
-    pub(crate) next_actor_instance: u64,
-    pub camera: Option<CameraTrack>,
-    pub fade: Option<Fade>,
-    pub scene_dissolve: Option<SceneDissolve>,
+    pub debug_session: bool => copy,
+    pub skit: Option<crate::skit::Scene> => clone,
+    pub skit_request: Option<crate::skit::Request> => fork,
+    pub menu_request: Option<crate::menu::Request> => fork,
+    pub screen_request: Option<crate::session_screen::Request> => fork,
+    pub actors: BTreeMap<i32, Actor> => fork,
+    pub(crate) sampled_angel_progress: Option<i32> => copy,
+    pub(crate) automatic_wings: Option<(u64, u64)> => copy,
+    pub(crate) actor_order: Vec<i32> => clone,
+    pub(crate) next_actor_instance: u64 => copy,
+    pub camera: Option<CameraTrack> => clone,
+    pub fade: Option<Fade> => clone,
+    pub scene_dissolve: Option<SceneDissolve> => clone,
     /// Nonzero applies the field's monochrome flashback treatment and border.
-    pub frame_feedback: u8,
+    pub frame_feedback: u8 => copy,
     /// Nonzero skips distant unattached model-contact candidates; reset per field.
-    pub model_contact_distance_cull: i8,
-    pub next_transition_white: Option<bool>,
-    pub overlays: BTreeMap<i32, Overlay>,
-    pub effect_settings: BTreeMap<(i32, i32), [i32; 3]>,
-    pub character_lights: BTreeMap<i32, crate::effect::CharacterLight>,
-    pub texture_bindings: BTreeMap<i32, i32>,
-    pub texture_animation_enabled: bool,
+    pub model_contact_distance_cull: i8 => copy,
+    pub next_transition_white: Option<bool> => copy,
+    pub overlays: BTreeMap<i32, Overlay> => clone,
+    pub effect_settings: BTreeMap<(i32, i32), [i32; 3]> => clone,
+    pub character_lights: BTreeMap<i32, crate::effect::CharacterLight> => clone,
+    pub texture_bindings: BTreeMap<i32, i32> => clone,
+    pub texture_animation_enabled: bool => copy,
     /// Texture clock, held while texture animation is disabled.
-    pub texture_animation_tick: u64,
+    pub texture_animation_tick: u64 => copy,
     /// Running clock sampled by the last enabled field texture callback.
-    pub texture_animation_effect_tick: u32,
-    pub texture_animation_states: Vec<resonance_content::field::TextureAnimationState>,
-    pub environment_wind: BTreeMap<u32, [f32; 3]>,
+    pub texture_animation_effect_tick: u32 => copy,
+    pub texture_animation_states: Vec<resonance_content::field::TextureAnimationState> => clone,
+    pub environment_wind: BTreeMap<u32, [f32; 3]> => clone,
     /// Two enlarged framebuffer copies, selected by their native depth test.
     /// Zero disables a pass; values are orthographic screen depths.
-    pub screen_copy_depth: [f32; 2],
-    pub dialogue: BTreeMap<u8, crate::dialogue::Dialogue>,
-    pub choices: BTreeMap<u8, crate::dialogue::Choice>,
-    pub party: Option<crate::party::Party>,
-    pub field_transition: Option<FieldTransition>,
-    pub world_transition: Option<WorldTransition>,
-    pub(crate) field_exit: Option<crate::field_exit::DoorExit>,
-    pub preload_field: Option<resonance_content::field::document::Key>,
-    pub movie: Option<crate::dialogue::Movie>,
+    pub screen_copy_depth: [f32; 2] => copy,
+    pub dialogue: BTreeMap<u8, crate::dialogue::Dialogue> => fork,
+    pub choices: BTreeMap<u8, crate::dialogue::Choice> => fork,
+    pub field_transition: Option<FieldTransition> => fork,
+    pub world_transition: Option<WorldTransition> => fork,
+    pub(crate) field_exit: Option<crate::field_exit::DoorExit> => fork,
+    pub preload_field: Option<FieldKey> => clone,
+    pub movie: Option<crate::dialogue::Movie> => fork,
     /// Spoken dialogue duration is supplied by the game audio adapter.
-    pub voice: Option<VoicePlayback>,
-    pub voice_durations: std::sync::Arc<BTreeMap<u32, u32>>,
-    pub voice_key_durations: std::sync::Arc<BTreeMap<resonance_content::sound::Key, u32>>,
-    pub field_camera: Option<crate::camera::CameraRig>,
+    pub voice: Option<VoicePlayback> => fork,
+    pub voice_durations: std::sync::Arc<BTreeMap<u32, u32>> => clone,
+    pub voice_key_durations: std::sync::Arc<BTreeMap<resonance_content::sound::Key, u32>> => clone,
+    pub field_camera: Option<crate::camera::CameraRig> => clone,
     /// Present only in the encounter-owned event runtime.
-    pub battle_event: Option<crate::battle_event::State>,
-    pub input_enabled: bool,
-    pub menu_disabled: bool,
-    pub input: crate::input::Input,
+    pub battle_event: Option<crate::battle_event::State> => clone,
+    pub input_enabled: bool => copy,
+    pub menu_disabled: bool => copy,
+    pub input: crate::input::Input => copy,
     /// Native event pause, independent of an authored task's input ownership.
-    pub mapped_input_disabled: bool,
-    pub(crate) mapped_input_foreground: Option<i32>,
-    pub controlled_actor: i32,
+    pub mapped_input_disabled: bool => copy,
+    pub(crate) mapped_input_foreground: Option<i32> => copy,
+    pub controlled_actor: i32 => copy,
     /// Block retained by the player's grab action, independent of script targets.
-    pub grabbed_block: Option<i32>,
-    pub player_size: PlayerSize,
-    pub event_flags: std::collections::BTreeSet<u16>,
-    pub script_state: symphonia_script::authored::ScriptState,
-    pub event_records: BTreeMap<u8, EventRecord>,
+    pub grabbed_block: Option<i32> => copy,
+    pub player_size: PlayerSize => copy,
     /// Optional Unix time supplied by a replay; live events use the system clock.
-    pub calendar_time: Option<i64>,
-    pub triggers: Vec<Trigger>,
-    pub save_points: Vec<SavePoint>,
-    pub treasures: Vec<TreasureChest>,
-    pub(crate) treasure_models: [Option<ActorModel>; 2],
+    pub calendar_time: Option<i64> => copy,
+    pub triggers: Vec<Trigger> => clone,
+    pub save_points: Vec<SavePoint> => clone,
+    pub treasures: Vec<TreasureChest> => clone,
+    pub(crate) treasure_models: [Option<ActorModel>; 2] => copy,
     /// Search distance for automatic scenery-door interactions; absent uses 250.
-    pub door_interaction_radius: Option<f32>,
+    pub door_interaction_radius: Option<f32> => copy,
     /// Explicit scenery door for scripted exits, independent of proximity.
-    pub exit_door: Option<u16>,
-    pub audio_commands: Vec<AudioCommand>,
-    pub rumble: Option<crate::rumble::Rumble>,
-    pub(crate) ambient_voices: [Option<crate::ambient::Voice>; 2],
-    pub voice_banks: [Option<u16>; 2],
+    pub exit_door: Option<u16> => copy,
+    pub audio_commands: Vec<AudioCommand> => fork,
+    pub rumble: Option<crate::rumble::Rumble> => copy,
+    pub(crate) ambient_voices: [Option<crate::ambient::Voice>; 2] => clone,
+    pub voice_banks: [Option<u16>; 2] => copy,
     /// Independent emote instances in first-free draw-slot order. Script IDs may repeat.
-    pub emotes: BTreeMap<usize, Emote>,
-    pub damage_numbers: crate::field_damage::DamageNumbers,
-    pub paralysis: Option<crate::effect::Paralysis>,
-    pub billboards: BTreeMap<i32, crate::effect::BillboardEffect>,
-    pub(crate) station_transfers: Vec<crate::effect::station::Transfer>,
-    pub(crate) effect_changes: Vec<(i32, u32, crate::effect::property::Change)>,
-    pub(crate) particles_before_update: i32,
-    pub effect_palette: crate::effect::Palette,
-    pub effect_textures: BTreeMap<u8, (u32, u8)>,
-    pub model_particles: BTreeMap<i32, crate::model_particle::ModelParticle>,
-    pub refractions: BTreeMap<i32, crate::effect::RefractionPulse>,
-    pub random_state: u32,
-    pub gameplay_random: crate::GameplayRandom,
-    pub battle_request: Option<crate::battle::Request>,
+    pub emotes: BTreeMap<usize, Emote> => clone,
+    pub damage_numbers: crate::field_damage::DamageNumbers => clone,
+    pub paralysis: Option<crate::effect::Paralysis> => copy,
+    pub effects: crate::effect::Pool => fork,
+    pub(crate) station_transfers: Vec<crate::effect::station::Transfer> => fork,
+    pub effect_textures: BTreeMap<u8, (u32, u8)> => clone,
+    pub battle_request: Option<crate::battle::Request> => fork,
     /// Brief contact/movement grace after battle; independent of ring stun and tint.
-    pub(crate) enemy_encounter_cooldown: u8,
-    pub(crate) restore_battle_music: bool,
-    pub(crate) loaded_resources: BTreeMap<i32, (crate::ResourceKind, u32)>,
-    pub resource_requests: Vec<crate::ResourceRequest>,
-    pub(crate) operations: crate::operation::OperationScope,
-    pub(crate) next_particle: i32,
+    pub(crate) enemy_encounter_cooldown: u8 => copy,
+    pub(crate) restore_battle_music: bool => copy,
+    pub(crate) loaded_resources: BTreeMap<i32, (crate::ResourceKind, u32)> => clone,
+    pub resource_requests: Vec<crate::ResourceRequest> => fork,
+    pub(crate) operations: crate::operation::OperationScope => fork,
+}
 }
 
 #[derive(Debug, Clone)]
 pub struct VoicePlayback {
-    pub resource: symphonia_script_vm::NativeValue,
+    pub resource: symphonia_script::vm::NativeValue,
     /// Live dialogue reports playback completion. Silent playback uses the clip clock.
     pub completion: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Unprepared dynamic voices receive their clock before the next simulation update.
@@ -1223,35 +1104,35 @@ pub struct SavePoint {
 }
 
 impl SavePoint {
-    pub fn is_open(&self, flags: &std::collections::BTreeSet<u16>) -> bool {
+    pub fn is_open(&self, flags: &BTreeSet<u16>) -> bool {
         self.unlock_flag.is_none_or(|flag| flags.contains(&flag))
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct FieldTransition {
-    pub map: resonance_content::field::document::Key,
+    pub map: FieldKey,
     pub position: [f32; 3],
     pub heading: f32,
-    pub camera: Option<crate::camera::EntryCamera>,
-    pub operation: crate::Operation,
+    pub camera: Option<crate::camera::FieldCamera>,
+    pub operation: Operation,
 }
 
 /// A validated request carries a real resource identity after native adaptation.
 #[derive(Debug, Clone)]
 pub struct WorldTransition {
     pub target: WorldTarget,
-    pub operation: crate::Operation,
+    pub operation: Operation,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum WorldTarget {
     Resume,
     Landmark {
-        key: resonance_content::overworld::landmarks::Key,
+        key: LandmarkKey,
         direction: i16,
     },
     Cinematic {
-        key: resonance_content::overworld::document::cinematics::Key,
+        key: cinematics::Key,
         original: Option<u16>,
         following: SceneDestination,
     },
@@ -1259,22 +1140,25 @@ pub enum WorldTarget {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SceneDestination {
     Field {
-        field: resonance_content::field::document::Key,
+        field: FieldKey,
         position: [f32; 3],
         heading: f32,
     },
     Landmark {
-        key: resonance_content::overworld::landmarks::Key,
+        key: LandmarkKey,
         direction: i16,
     },
     ResumeWorld,
 }
 
 impl GameWorld {
-    pub fn party_actor(
-        &self,
-        owner: &resonance_content::characters::Key,
-    ) -> Result<Option<i32>, String> {
+    pub fn with_party(party: crate::party::Party) -> Self {
+        Self {
+            story: crate::Story::new(party),
+            ..Self::default()
+        }
+    }
+    pub fn party_actor(&self, owner: &CharacterKey) -> Result<Option<i32>, String> {
         let mut actors = self.actors.iter().filter(|(_, actor)| {
             actor.party_member && !actor.retiring && actor.character.as_ref() == Some(owner)
         });
@@ -1286,8 +1170,8 @@ impl GameWorld {
     }
     pub fn party_actor_slot(
         &self,
-        resources: &crate::ResourceLibrary,
-        owner: &resonance_content::characters::Key,
+        resources: &ResourceLibrary,
+        owner: &CharacterKey,
     ) -> Result<i32, String> {
         if let Some(actor) = self.party_actor(owner)? {
             return Ok(actor);
@@ -1313,7 +1197,7 @@ impl GameWorld {
 impl GameWorld {
     pub(crate) fn remove_actor(&mut self, id: i32) {
         self.actors.remove(&id);
-        self.billboards.retain(|_, p| p.owner != Some(id));
+        self.effects.billboards.retain(|_, p| p.owner != Some(id));
         // A movement wait can remove the anchor after this tick's emote update.
         self.emotes.retain(|_, emote| emote.actor != id);
         self.overlays.remove(&id);
@@ -1329,10 +1213,11 @@ impl GameWorld {
     pub fn validate_destination(
         &self,
         destination: &SceneDestination,
-        resources: &crate::ResourceLibrary,
+        resources: &ResourceLibrary,
     ) -> Result<(), String> {
+        use SceneDestination::*;
         match destination {
-            SceneDestination::Field {
+            Field {
                 field,
                 position,
                 heading,
@@ -1344,19 +1229,18 @@ impl GameWorld {
                     return Err("invalid field destination".into());
                 }
             }
-            SceneDestination::Landmark { key, .. } => {
+            Landmark { key, .. } => {
                 resources.entry(key)?;
             }
-            SceneDestination::ResumeWorld => {
+            ResumeWorld
                 if self
                     .party
                     .as_ref()
-                    .and_then(|party| party.travel.overworld.as_ref())
-                    .is_none()
-                {
-                    return Err("world resume has no return position".into());
-                }
+                    .is_none_or(|p| p.travel.overworld.is_none()) =>
+            {
+                return Err("world resume has no return position".into());
             }
+            ResumeWorld => {}
         }
         Ok(())
     }
@@ -1375,71 +1259,54 @@ impl GameWorld {
     pub fn request_destination(
         &mut self,
         destination: SceneDestination,
-        resources: &crate::ResourceLibrary,
+        resources: &ResourceLibrary,
     ) -> Result<(), String> {
         self.check_transition()?;
         self.validate_destination(&destination, resources)?;
-        match destination {
+        let target = match destination {
             SceneDestination::Field {
                 field,
                 position,
                 heading,
             } => {
-                let operation = self.operations.begin()?;
-                self.field_transition = Some(FieldTransition {
-                    map: field,
-                    position,
-                    heading: heading.rem_euclid(360.),
-                    camera: None,
-                    operation,
-                });
-                self.input_enabled = false;
+                return self.request_field(field, position, heading, None).map(drop);
             }
             SceneDestination::Landmark { key, direction } => {
-                self.request_world_target(WorldTarget::Landmark { key, direction }, resources)?;
+                WorldTarget::Landmark { key, direction }
             }
-            SceneDestination::ResumeWorld => {
-                self.request_world_target(WorldTarget::Resume, resources)?;
-            }
-        }
-        Ok(())
+            SceneDestination::ResumeWorld => WorldTarget::Resume,
+        };
+        resources.require_world()?;
+        self.publish_world(target).map(drop)
     }
     pub fn request_world_target(
         &mut self,
         target: WorldTarget,
-        resources: &crate::ResourceLibrary,
-    ) -> Result<crate::Operation, String> {
+        resources: &ResourceLibrary,
+    ) -> Result<Operation, String> {
         self.check_transition()?;
-        resources
-            .namespace()?
-            .catalogue::<resonance_content::overworld::document::Definition>()
-            .and_then(|catalogue| catalogue.get(&resonance_content::resources::Key::new("world")?))
-            .map_err(|e| format!("{e:#}"))?;
+        resources.require_world()?;
         match &target {
             WorldTarget::Resume => {
                 self.validate_destination(&SceneDestination::ResumeWorld, resources)?
             }
-            WorldTarget::Landmark { key, direction } => self.validate_destination(
-                &SceneDestination::Landmark {
-                    key: key.clone(),
-                    direction: *direction,
-                },
-                resources,
-            )?,
+            WorldTarget::Landmark { key, .. } => {
+                resources.entry(key)?;
+            }
             WorldTarget::Cinematic {
                 key,
                 original,
                 following,
             } => {
-                use resonance_content::overworld::document::cinematics;
                 resources.entry(key)?;
                 if let Some(original) = original {
-                    let bindings = resources.namespace()?.document::<resonance_content::resources::NativeBindings<cinematics::Presentation>>(cinematics::BINDINGS).map_err(|e| format!("{e:#}"))?;
-                    if bindings
-                        .target(u32::from(*original))
-                        .map_err(|e| format!("{e:#}"))?
-                        != key
-                    {
+                    type Bindings = NativeBindings<cinematics::Presentation>;
+                    let target = resources
+                        .namespace()?
+                        .document::<Bindings>(cinematics::BINDINGS)
+                        .and_then(|b| b.target(u32::from(*original)))
+                        .map_err(|e| format!("{e:#}"))?;
+                    if target != key {
                         return Err("cinematic provenance does not match its binding".into());
                     }
                 }
@@ -1453,6 +1320,9 @@ impl GameWorld {
                 }
             }
         }
+        self.publish_world(target)
+    }
+    fn publish_world(&mut self, target: WorldTarget) -> Result<Operation, String> {
         let operation = self.operations.begin()?;
         self.world_transition = Some(WorldTransition {
             target,
@@ -1461,34 +1331,50 @@ impl GameWorld {
         self.input_enabled = false;
         Ok(operation)
     }
-    /// The original selector is decoded once; ordinary requests never retain it as identity.
     pub fn request_world(
         &mut self,
         location: u16,
         direction: i16,
         following: Option<SceneDestination>,
-        resources: &crate::ResourceLibrary,
-    ) -> Result<crate::Operation, String> {
-        let target = if (513..=526).contains(&location) {
-            WorldTarget::Cinematic {
-                key: resources.native_key("world_cinematic", u32::from(location))?,
+        resources: &ResourceLibrary,
+    ) -> Result<Operation, String> {
+        self.request_world_target(
+            resources.world_target(location, direction, following)?,
+            resources,
+        )
+    }
+}
+
+impl ResourceLibrary {
+    fn require_world(&self) -> Result<(), String> {
+        let world = Key::<Overworld>::new("world").map_err(|e| format!("{e:#}"))?;
+        self.entry(&world).map(|_| ())
+    }
+
+    /// Decode the original selector once. Only cinematics retain it as provenance.
+    pub(crate) fn world_target(
+        &self,
+        location: u16,
+        direction: i16,
+        following: Option<SceneDestination>,
+    ) -> Result<WorldTarget, String> {
+        use WorldTarget::*;
+        let id = u32::from(location);
+        Ok(match location {
+            513..=526 => Cinematic {
+                key: self.native_key("world_cinematic", id)?,
                 original: Some(location),
                 following: following.ok_or("cinematic requires a destination")?,
-            }
-        } else {
-            if following.is_some() {
+            },
+            _ if following.is_some() => {
                 return Err("ordinary world entry cannot have a cinematic continuation".into());
             }
-            if location == 0 {
-                WorldTarget::Resume
-            } else {
-                WorldTarget::Landmark {
-                    key: resources.native_key("world_location", u32::from(location))?,
-                    direction,
-                }
-            }
-        };
-        self.request_world_target(target, resources)
+            0 => Resume,
+            _ => Landmark {
+                key: self.native_key("world_location", id)?,
+                direction,
+            },
+        })
     }
 }
 
@@ -1608,13 +1494,27 @@ pub enum NamedAudioCommand {
 #[derive(Debug, Clone)]
 pub struct VoiceCompletion {
     pub signal: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pub operation: crate::Operation,
+    pub operation: Operation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MusicMode {
     Background,
     Jingle,
+}
+
+impl GameWorld {
+    /// Field service cues play once at center pan. A zero volume means no cue.
+    pub(crate) fn service_sound(&mut self, cue: ServiceCue, volume: u8) {
+        if volume != 0 {
+            self.audio_commands.push(AudioCommand::Sound {
+                id: cue as i16,
+                volume,
+                pan: 64,
+                slot: None,
+            });
+        }
+    }
 }
 
 impl AudioCommand {
@@ -1675,8 +1575,8 @@ pub enum TreasureId {
 }
 
 impl TreasureId {
-    pub(crate) fn from_argument(value: &symphonia_script_vm::NativeValue) -> Result<Self, String> {
-        use symphonia_script_vm::NativeValue;
+    pub(crate) fn from_argument(value: &symphonia_script::vm::NativeValue) -> Result<Self, String> {
+        use symphonia_script::vm::NativeValue;
         match value {
             NativeValue::Scalar(id) if (0..1024).contains(id) => Ok(Self::Original(*id as u16)),
             NativeValue::Asset(flag) => Ok(Self::Named(flag.key.clone())),
@@ -1713,11 +1613,11 @@ pub enum TreasureReward {
     Gald(u16),
 }
 impl TreasureReward {
-    pub fn from_source(value: u16, resources: &crate::ResourceLibrary) -> Result<Self, String> {
+    pub fn from_source(value: u16, resources: &ResourceLibrary) -> Result<Self, String> {
         Ok(match value.checked_sub(1024) {
             Some(amount) => Self::Gald(amount),
             None => Self::Item(
-                resources.item(&symphonia_script_vm::NativeValue::Scalar(i32::from(value)))?,
+                resources.item(&symphonia_script::vm::NativeValue::Scalar(i32::from(value)))?,
             ),
         })
     }
@@ -1726,17 +1626,18 @@ impl GameWorld {
     /// Instance keys belonging to a script actor, including duplicate scene models.
     pub fn scene_actor_ids(&self, script: i32) -> impl Iterator<Item = i32> + '_ {
         std::iter::once(script).chain(
-            self.duplicate_actors
+            self.actors
                 .iter()
-                .filter_map(move |(&id, &key)| (key == script).then_some(id)),
+                .filter_map(move |(&id, actor)| (actor.duplicate_of == Some(script)).then_some(id)),
         )
     }
 
-    pub(crate) fn scene_actor_key(&self, script: i32) -> Result<i32, String> {
+    pub(crate) fn scene_actor_key(&self, script: i32, actor: &mut Actor) -> Result<i32, String> {
         // Retired models survive one presentation, but no longer own the script ID.
         if self.actors.get(&script).is_none_or(|actor| actor.retiring) {
             return Ok(script);
         }
+        actor.duplicate_of = Some(script);
         self.unaddressable_actor_key()
     }
 
@@ -1753,24 +1654,16 @@ impl GameWorld {
             .ok_or_else(|| "scene actor instance limit exceeded".into())
     }
 
-    pub(crate) fn despawn_scene_actors(&mut self, script: i32, resources: &crate::ResourceLibrary) {
+    pub(crate) fn despawn_scene_actors(&mut self, script: i32, resources: &ResourceLibrary) {
         self.remove_emotes(script);
-        let mut ids = vec![script];
-        self.duplicate_actors.retain(|&id, key| {
-            if *key == script {
-                ids.push(id);
-                false
-            } else {
-                true
-            }
-        });
+        let ids: Vec<_> = self.scene_actor_ids(script).collect();
         for id in ids {
             let actor = self.actors.remove(&id);
             let clear_particles = actor
                 .as_ref()
-                .and_then(|a| a.emitter.as_ref())
+                .and_then(|a| a.emitter.as_deref())
                 .is_none_or(crate::emitter::Emitter::clear_particles);
-            for particle in self.billboards.values_mut() {
+            for particle in self.effects.billboards.values_mut() {
                 if particle.owner != Some(id) {
                     continue;
                 }
@@ -1791,11 +1684,13 @@ impl GameWorld {
                     particle.fade = crate::effect::Fade::Proportional;
                 }
             }
-            for particle in self.refractions.values_mut() {
-                if particle.owner != Some(id) {
-                    continue;
-                }
-                if clear_particles {
+            if clear_particles {
+                for particle in self
+                    .effects
+                    .refractions
+                    .values_mut()
+                    .filter(|p| p.owner == Some(id))
+                {
                     let age = self.tick.saturating_sub(particle.born);
                     particle.lifetime = particle.lifetime.min(age + 2);
                 }
@@ -1804,6 +1699,7 @@ impl GameWorld {
                 && resources.actor_model(&actor).is_some()
             {
                 actor.retiring = true;
+                actor.duplicate_of = None;
                 actor.emitter = None;
                 self.actors.insert(id, actor);
             }
@@ -1811,91 +1707,74 @@ impl GameWorld {
         }
     }
 
-    /// Keep the first sampled instance when a script changes model data in place.
-    pub(crate) fn retain_field_model(&mut self, id: i32) {
-        if let Some(actor) = self.actors.get(&id) {
-            Self::retain_sampled_actor(&mut self.retained_field_models, id, actor);
-        }
-    }
-
-    pub(crate) fn retain_sampled_actor(
-        retained: &mut BTreeMap<i32, Actor>,
-        id: i32,
-        actor: &Actor,
-    ) {
-        if actor.sampled_field_model.is_some() {
-            retained.entry(id).or_insert_with(|| actor.clone());
-        }
-    }
-
     pub(crate) fn advance_field_models(&mut self) {
-        self.field_model_starts.retain(|id, start| {
-            self.actors.get(id).is_some_and(|actor| {
-                actor.instance == start.instance
-                    && actor.animation.as_ref().is_some_and(|animation| {
-                        animation.start_tick <= actor.first_update_tick
-                            && animation.blend_weight(self.tick) < 1.
-                    })
-            })
-        });
-        for (id, previous) in std::mem::take(&mut self.retained_field_models) {
-            if let Some(actor) = self.actors.get(&id)
-                && actor.instance != previous.instance
-            {
-                self.field_model_starts.insert(
-                    id,
-                    FieldModelStart {
-                        instance: actor.instance,
-                        model_resource: actor.model_resource(),
-                        tick: self.tick,
-                        effect_tick: self.effect_tick,
-                        animation: actor.field_model_animation().cloned(),
-                        scenery_animations: actor.scenery_animations.values().cloned().collect(),
-                        wings: actor.wings.clone(),
-                    },
-                );
+        self.actors.retain(|_, actor| {
+            if actor.retiring {
+                return false;
             }
-        }
+            if actor
+                .held_model
+                .take()
+                .is_some_and(|held| actor.instance != held.instance)
+            {
+                let start = FieldModelStart::capture(actor, self.tick, self.effect_tick);
+                actor.model_start = Some(Box::new(start));
+            } else if actor.model_start.is_some()
+                && actor.animation.as_ref().is_none_or(|a| {
+                    a.start_tick > actor.first_update_tick || a.blend_weight(self.tick) >= 1.
+                })
+            {
+                actor.model_start = None;
+            }
+            actor.sampled_field_model = None;
+            actor.rendered_eye_frame = None;
+            actor.rendered_scale = None;
+            actor.rendered_heading = None;
+            if !actor.rotation_locked() {
+                actor.rendered_tilt = None;
+            }
+            true
+        });
     }
 
     /// Animation setup to sample when binding a replacement actor's new skeleton.
     pub fn field_model_start(&self, id: i32) -> Option<&FieldModelStart> {
         let current = self.field_model_actor(id)?;
-        let start = self.field_model_starts.get(&id)?;
+        let start = current.model_start.as_deref()?;
+        let animation = current.field_model_animation();
         (start.instance == current.instance
             && start.model_resource == current.model_resource()
-            && current
-                .field_model_animation()
-                .is_none_or(|animation| animation.start_tick <= current.first_update_tick))
+            && animation.is_none_or(|a| a.start_tick <= current.first_update_tick))
         .then_some(start)
     }
 
     pub fn field_model_actor(&self, id: i32) -> Option<&Actor> {
-        let actor = self.actors.get(&id)?;
-        Some(self.retained_field_models.get(&id).unwrap_or(actor))
+        self.actors.get(&id).map(Actor::presented)
     }
 
     /// Isolate capture subjects even when the field is paused on an earlier model pose.
     pub fn isolate_field_models(&mut self, visible: &[i32]) {
-        let models = self
-            .actors
-            .iter_mut()
-            .chain(&mut self.retained_field_models);
-        for (id, actor) in models {
-            let hidden = !visible.contains(id);
+        let hide = |actor: &mut Actor, hidden| {
             actor.appearance.model_hidden = hidden;
             actor.casts_shadow = false;
             if let Some(sample) = &mut actor.sampled_field_model {
                 sample.pose.model_hidden = hidden;
                 sample.pose.casts_shadow = false;
             }
+        };
+        for (id, actor) in &mut self.actors {
+            let hidden = !visible.contains(id);
+            if let Some(held) = &mut actor.held_model {
+                hide(held, hidden);
+            }
+            hide(actor, hidden);
         }
     }
 
     /// Present an explicitly staged actor immediately when capturing a pose between updates.
     pub fn resample_field_model(&mut self, id: i32) {
-        self.retained_field_models.remove(&id);
         if let Some(actor) = self.actors.get_mut(&id) {
+            actor.held_model = None;
             actor.sample_field_model(id == self.controlled_actor);
         }
     }
@@ -1903,7 +1782,7 @@ impl GameWorld {
     pub fn field_model_actors(&self) -> impl Iterator<Item = (&i32, &Actor)> {
         self.actors
             .iter()
-            .map(|(id, actor)| (id, self.retained_field_models.get(id).unwrap_or(actor)))
+            .map(|(id, actor)| (id, actor.presented()))
     }
 
     /// Controlled actor first, followed by stable simulation order.
@@ -1914,53 +1793,52 @@ impl GameWorld {
         self.next_actor_instance += 1;
         actor.instance = self.next_actor_instance;
         actor.first_update_tick = self.tick + 1;
-        actor.visible_from = self
-            .actors
-            .get(&id)
-            .filter(|previous| {
-                previous.visible
-                    && !previous.appearance.model_hidden
-                    && previous.model_resource() == actor.model_resource()
-            })
-            .map_or(actor.first_update_tick, |previous| previous.visible_from);
-        actor.update_order = self.actors.get(&id).map_or_else(
-            || {
-                (0..=self.actors.len())
-                    .find(|order| self.actors.values().all(|a| a.update_order != *order))
-                    .unwrap()
-            },
-            |previous| previous.update_order,
-        );
+        actor.visible_from = actor.first_update_tick;
+        actor.model_start = None;
+        actor.held_model = None;
+        if let Some(mut previous) = self.actors.remove(&id) {
+            actor.update_order = previous.update_order;
+            if previous.visible
+                && !previous.appearance.model_hidden
+                && previous.model_resource() == actor.model_resource()
+            {
+                actor.visible_from = previous.visible_from;
+            }
+            actor.held_model = previous.held_model.take().or_else(|| {
+                previous
+                    .sampled_field_model
+                    .is_some()
+                    .then(|| Box::new(previous))
+            });
+        } else {
+            // At least one of the first n + 1 update slots is vacant.
+            let mut used = vec![false; self.actors.len() + 1];
+            for previous in self.actors.values() {
+                if let Some(slot) = used.get_mut(previous.update_order) {
+                    *slot = true;
+                }
+            }
+            actor.update_order = used.iter().position(|&slot| !slot).unwrap();
+        }
         actor.authored_handle = None;
         if !self.actor_order.contains(&id) {
             self.actor_order.push(id);
         }
-        match self.actors.insert(id, actor) {
-            Some(previous) if previous.sampled_field_model.is_some() => {
-                self.retained_field_models.entry(id).or_insert(previous);
-            }
-            None => {
-                self.retained_field_models.remove(&id);
-            }
-            Some(_) => {}
-        }
+        self.actors.insert(id, actor);
     }
     pub(crate) fn sync_actor_order(&mut self) {
         self.actor_order.retain(|id| self.actors.contains_key(id));
-        for &id in self.actors.keys() {
-            if !self.actor_order.contains(&id) {
-                self.actor_order.push(id);
+        // insert_actor appends new ids immediately. Only direct map edits can
+        // leave missing entries once we prune the stale ones above.
+        if self.actor_order.len() < self.actors.len() {
+            for &id in self.actors.keys() {
+                if !self.actor_order.contains(&id) {
+                    self.actor_order.push(id);
+                }
             }
         }
         self.actor_order
-            .sort_by_key(|id| self.actors[id].update_order);
-        if let Some(index) = self
-            .actor_order
-            .iter()
-            .position(|id| *id == self.controlled_actor)
-        {
-            self.actor_order[..=index].rotate_right(1);
-        }
+            .sort_by_key(|id| (*id != self.controlled_actor, self.actors[id].update_order));
     }
     pub fn random(&mut self) -> u32 {
         // Scene state owns the random seed, independent of rendering.
@@ -2102,15 +1980,10 @@ impl SpriteOverlay {
     pub(crate) fn step(&mut self, target: u8) {
         self.drawn_alpha = self.alpha as u8;
         self.alpha += self.alpha_step;
-        if self.alpha_step != 0. {
-            if self.alpha >= f32::from(target) {
-                self.alpha = f32::from(target);
-                self.alpha_step = 0.;
-            }
-            if self.alpha < 0. {
-                self.alpha = 0.;
-                self.alpha_step = 0.;
-            }
+        let target = f32::from(target);
+        if self.alpha_step != 0. && (self.alpha >= target || self.alpha < 0.) {
+            self.alpha = self.alpha.clamp(0., target);
+            self.alpha_step = 0.;
         }
     }
 }
@@ -2141,10 +2014,9 @@ mod tests {
             let mut actor = Actor::new(17, [0.; 3]);
             actor.motion = Some(super::ActorMotion { target, speed: 2. });
             actor.step_motion(true);
-            assert_eq!(actor.target_heading, script);
-            assert_eq!(
-                crate::battle_event::battle_heading(actor.target_heading),
-                battle
+            resonance_content::observe!(
+                actor.target_heading => script,
+                crate::battle_event::battle_heading(actor.target_heading) => battle,
             );
         }
     }

@@ -1,5 +1,5 @@
 use super::*;
-use resonance_asset_writer::gltf::pack_glb;
+use resonance_formats::gltf::pack_glb;
 use serde_json::{Value, json};
 
 fn triangle(surface: u32) -> CollisionGroup {
@@ -19,12 +19,11 @@ fn editor_properties_keep_lighting_separate_from_collision_flags() -> Result<()>
     let bytes = encode(&collision)?;
     let glb = gltf::binary::Glb::from_slice(&bytes)?;
     let mut document: Value = serde_json::from_slice(&glb.json)?;
-    assert_eq!(document["nodes"][0]["extras"]["attributes"], 0x8420);
-    assert_eq!(document["nodes"][0]["extras"]["ignore_characters"], true);
-    assert_eq!(document["nodes"][1]["extras"]["light"], 3);
-    assert_eq!(
-        serde_json::to_value(decode(&bytes)?)?,
-        serde_json::to_value(&collision)?
+    crate::observe!("collision attributes and wire round trip";
+        document["nodes"][0]["extras"]["attributes"] => 0x8420;
+        document["nodes"][0]["extras"]["ignore_characters"] => true;
+        document["nodes"][1]["extras"]["light"] => 3;
+        serde_json::to_value(decode(&bytes)?)? => serde_json::to_value(&collision)?;
     );
     document["scenes"][0]["nodes"] = json!([1, 0]);
     document["nodes"][0]["name"] = json!("my edited ramp");
@@ -32,14 +31,13 @@ fn editor_properties_keep_lighting_separate_from_collision_flags() -> Result<()>
     document["nodes"][0]["extras"]["ignore_characters"] = false.into();
     document["nodes"][1]["extras"]["light"] = 7.into();
     let edited = decode(&pack_glb(&document, glb.bin.as_deref().unwrap())?)?;
-    assert_eq!(edited.ground[0].vertices[0], [0., 0., 12.]);
-    assert_eq!(
-        edited.ground[0].surface,
-        collision.ground[0].surface & !IGNORE_CHARACTERS
+    crate::observe!("edited enemy collision";
+        edited.ground[0].vertices[0] => [0., 0., 12.];
+        edited.ground[0].surface => collision.ground[0].surface & !IGNORE_CHARACTERS;
+        edited.regions[0].surface => 0xa007;
+        super::super::CollisionQuery::Player.accepts(edited.ground[0].surface);
+        !super::super::CollisionQuery::Enemy.accepts(edited.ground[0].surface);
     );
-    assert_eq!(edited.regions[0].surface, 0xa007);
-    assert!(super::super::CollisionQuery::Player.accepts(edited.ground[0].surface));
-    assert!(!super::super::CollisionQuery::Enemy.accepts(edited.ground[0].surface));
     document["nodes"][0]["extras"]["role"] = "solid".into();
     assert!(decode(&pack_glb(&document, glb.bin.as_deref().unwrap())?).is_err());
     assert!(decode(&serde_json::to_vec(&collision)?).is_err());
@@ -65,10 +63,7 @@ fn model_roles_preserve_solid_volumes_and_floor_priority() -> Result<()> {
         node["name"] = format!("custom {index}").into();
     }
     let result = decode_model(&pack_glb(&document, glb.bin.as_deref().unwrap())?)?;
-    assert_eq!(
-        serde_json::to_value(&result)?,
-        serde_json::to_value(&collision)?
-    );
+    crate::check::same_value(&result, &collision)?;
     document["nodes"][2]["scale"] = json!([-1, 1, 1]);
     let reflected = decode_model(&pack_glb(&document, glb.bin.as_deref().unwrap())?)?;
     assert_eq!(reflected.solids[0].vertices[1], [-10., 0., 2.]);

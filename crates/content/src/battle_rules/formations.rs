@@ -1,32 +1,24 @@
 //! Named formations retain enemy identities; slots are private to each encounter.
-use crate::{
-    battle_enemy::document::Key as EnemyKey,
-    battle_formation as runtime,
-    resources::{Key, Resource},
-};
-use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use crate::prelude::*;
+use crate::{battle_enemy::document::Key as EnemyKey, battle_formation as runtime, resources::Key};
 
 pub type FormationKey = Key<Formation>;
 pub type PoolKey = Key<Pool>;
 impl Resource for Formation {
-    const FAMILY: &'static str = "formation";
-    const ROOT: &'static str = "battle/formations";
-    const ENTRY: &'static str = "formation.jsonc";
+    resource_paths!("formation", "battle/formations");
     fn validate(&self) -> Result<()> {
-        ensure!(
-            self.actors.iter().all(|actor| actor.count > 0),
-            "formation has an empty actor group"
-        );
-        ensure!(
-            self.actors
-                .iter()
-                .map(|actor| usize::from(actor.count))
-                .sum::<usize>()
-                <= usize::from(u8::MAX) + 1,
-            "formation exceeds actor capacity"
-        );
+        crate::monster::validate_bonus_drops(&self.bonus_drops)?;
+        self.actors
+            .iter()
+            .all(|actor| actor.count > 0)
+            .require("formation has an empty actor group")?;
+        (self
+            .actors
+            .iter()
+            .map(|actor| usize::from(actor.count))
+            .sum::<usize>()
+            <= usize::from(u8::MAX) + 1)
+            .require("formation exceeds actor capacity")?;
         let limit = usize::from(u8::MAX) + 1;
         if self.actors.len() + self.reserves.len() > limit {
             let resources = self
@@ -35,49 +27,28 @@ impl Resource for Formation {
                 .map(|a| (&a.enemy, a.hidden_name))
                 .chain(self.reserves.iter().map(|r| (&r.enemy, r.hidden_name)))
                 .collect::<BTreeSet<_>>();
-            ensure!(
-                resources.len() <= limit,
-                "too many formation resource slots"
-            );
+            (resources.len() <= limit).require("too many formation resource slots")?;
         }
         Ok(())
     }
 }
 impl Resource for Pool {
-    const FAMILY: &'static str = "encounter-pool";
-    const ROOT: &'static str = "battle/encounter-pools";
-    const ENTRY: &'static str = "pool.jsonc";
+    resource_paths!("encounter-pool", "battle/encounter-pools", "pool.jsonc");
     fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.choices.is_empty() && self.choices.iter().all(|choice| choice.weight > 0),
-            "empty encounter pool choice"
-        );
-        Ok(())
+        (!self.choices.is_empty() && self.choices.iter().all(|choice| choice.weight > 0))
+            .require("empty encounter pool choice")
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse(hunting), strict, PartialEq, Eq)]
 pub struct Pool {
     /// Order is significant for the same random draw.
     pub choices: Vec<runtime::WeightedFormation<FormationKey>>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub hunting: Hunting,
 }
 
 /// How the initiating field symbol contributes to Presea's Hunter title.
-#[derive(
-    Debug,
-    Default,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Default, Copy, PartialEq, Eq)]
 pub enum Hunting {
     #[default]
     Model,
@@ -89,52 +60,34 @@ impl Pool {
         runtime::select(&self.choices, random)
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse(reserves, escape_restricted), strict, PartialEq, Eq)]
 pub struct Formation {
     pub actors: Vec<Actor>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub bonus_drops: crate::monster::BonusDrops,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reserves: Vec<Reserve>,
-    #[serde(
-        default = "crate::defaults::enabled",
-        skip_serializing_if = "crate::defaults::is_enabled"
-    )]
+    #[initial(true)]
     pub play_music: bool,
-    #[serde(
-        default = "crate::defaults::enabled",
-        skip_serializing_if = "crate::defaults::is_enabled"
-    )]
+    #[initial(true)]
     pub celebrate: bool,
     /// Play the pose and speech after staging the victory lineup.
-    #[serde(
-        default = "crate::defaults::enabled",
-        skip_serializing_if = "crate::defaults::is_enabled"
-    )]
+    #[initial(true)]
     pub victory_performance: bool,
-    #[serde(
-        default = "crate::defaults::enabled",
-        skip_serializing_if = "crate::defaults::is_enabled"
-    )]
+    #[initial(true)]
     pub entry_voice: bool,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub escape_restricted: bool,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse(hidden_name), strict, PartialEq, Eq)]
 pub struct Reserve {
     pub enemy: EnemyKey,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub hidden_name: bool,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse, strict, PartialEq, Eq)]
 pub struct Actor {
+    #[required]
     pub enemy: EnemyKey,
-    #[serde(default = "one", skip_serializing_if = "is_one")]
+    #[initial(1)]
     pub count: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub hidden_name: bool,
     #[serde(
         default,
@@ -142,20 +95,10 @@ pub struct Actor {
         rename = "statistics_variant"
     )]
     pub variant: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub texture_variant: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub weapon_variant: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<[i16; 2]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsupported_reason: Option<String>,
-}
-fn one() -> u8 {
-    1
-}
-fn is_one(value: &u8) -> bool {
-    *value == 1
 }
 /// Native observations number each distinct (enemy, hidden name) pair in first-use order.
 pub struct Slots<'a> {

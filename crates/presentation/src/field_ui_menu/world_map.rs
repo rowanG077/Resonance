@@ -5,13 +5,10 @@ impl Canvas<'_, '_> {
         let mut maps = MenuArt::WORLD_MAP_TEXTURES;
         let index = maps.nth(world.try_into()?).context("invalid world map")?;
         let texture = self.draw.spec.texture(index)?;
-        self.draw.quad_role(
-            DrawRole::Content,
-            MaterialKey::Texture(index),
-            [x, y, x + w, y + h],
-            [0., 0., texture.width as f32, texture.height as f32],
-            [1.; 4],
-        );
+        let [width, height] = texture.size.map(|n| n as f32);
+        let uv = [0., 0., width, height];
+        self.draw
+            .quad_role(Content, Texture(index), bounds([x, y, w, h]), uv, [1.; 4]);
         Ok(())
     }
 }
@@ -20,8 +17,8 @@ impl Canvas<'_, '_> {
 #[ignore = "requires cooked game assets, CPU only"]
 fn map_stock_scroll_and_cursor_survive_fading_back_to_shops() -> Result<()> {
     let mut fixture = test_support::Fixture::load()?;
-    let data = &fixture.data.world_map;
-    fixture.party.travel.visited_locations = data.locations.keys().cloned().collect();
+    fixture.visit_locations();
+    let data = &fixture.resources.session.rules.world_map;
     fixture.party.travel.visited_shops = data.shops.keys().cloned().collect();
     let mut menu = fixture.menu(Page::WorldMap);
     let globals = &menu.checkpoint.as_ref().unwrap().progress().script_globals;
@@ -56,8 +53,7 @@ fn map_stock_scroll_and_cursor_survive_fading_back_to_shops() -> Result<()> {
             menu.ui
                 .set_instance(&format!("menu::world_map_state::view.{key}"), value);
         }
-        let mut draw = fixture.drawing(15);
-        draw.paint_menu_test(&menu)?;
+        let draw = fixture.paint_at(&menu, 15)?;
         for arrow in [SCROLL_UP, SCROLL_DOWN] {
             assert_eq!(
                 draw.batches
@@ -65,11 +61,7 @@ fn map_stock_scroll_and_cursor_survive_fading_back_to_shops() -> Result<()> {
                 opacity != 0
             );
         }
-        let cursor = |plane| {
-            draw.batches
-                .keys()
-                .any(|&(p, role, _)| p == plane && role == DrawRole::Cursor)
-        };
+        let cursor = |plane: usize| test_support::cursor(&draw.batches, plane).is_some();
         assert!(cursor(1));
         assert_eq!(cursor(2), focus == 2 || opacity == 0);
         assert_eq!(cursor(3), opacity != 0);

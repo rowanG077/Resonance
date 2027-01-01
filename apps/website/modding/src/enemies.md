@@ -10,24 +10,64 @@ library to decide how widely a change should apply.
 | `battle/formations/wolf-x2-and-hawk/formation.jsonc` | Which actors start together and how many of each? |
 | `battle/encounter-pools/pool-0501/pool.jsonc` | How often is this formation drawn relative to the others? |
 
+## Give the Wolf a weakness
+
+The monster's `affinities` set incoming damage and the Monster Book icons
+together. To change one element in a patch that imports `assets::Monster`,
+write `wolf.affinities.fire = Monster::Affinity::Weak;`. This keeps the
+Wolf's other affinities intact. In a full monster definition, the same
+field can describe several elements at once.
+
+```json
+{
+  "affinities": { "fire": "weak", "ice": "resistant", "water": "absorb" }
+}
+```
+
+In this example fire deals 1.5 times the usual damage, ice deals half,
+and ordinary water hits heal the Wolf. Unison Attacks treat `absorb` as
+`normal`. Use `immune` to prevent damage without healing. Omitted elements
+default to `normal`.
+
+The book lists `water`, `wind`, `fire`, `earth`, `lightning`, `ice`, `light`
+and `darkness` in that order. It groups `resistant`, `absorb` and `immune`
+under Strong. Use `neutral` for non-elemental damage, which has no book
+icon. The separate `attack_element` sets the monster's outgoing element.
+
+## Set ordinary drops and steals
+
+Each of the two `drops` slots has its own roll and discovery flag. Use
+`null` to clear one slot without moving the other. Omit `drops` to leave
+both empty in a full definition.
+
+```json
+{
+  "drops": [{ "item": "items/apple-gel", "chance": 25 }, null],
+  "steal": { "item": "items/apple-gel", "chance": 10 }
+}
+```
+
+Use percentages from 0 to 100. Here the Wolf has a 25% base chance to
+drop an Apple Gel and a separate 10% base chance for a successful steal.
+Stealing leaves the victory roll intact. To allow Rover to steal only
+Gald, leave `item` out of `steal`. For an extra reward that leaves both
+book slots intact, add a bonus drop.
+
 ## Guarantee a test reward
 
 Run `./resonance mod init workshop/wolf-drops`, then create
-`workshop/wolf-drops/monsters/wolf-0017/monster.patch.sym`.
+`workshop/wolf-drops/monsters/wolf-0017/monster.patch.jsonc`.
 
-```text
-script assets;
-use assets::Monster;
-use std;
-
-pub fn patch(original: Monster) -> Monster {
-    let mut wolf = original;
-    wolf.bonus_drops = std::map::insert(
-        wolf.bonus_drops, "items/apple-gel",
-        Monster::BonusDrop { chance: 100, count: 2, modifiers: false });
-    return wolf;
+```json
+{
+  "bonus_drops": {
+    "items/apple-gel": { "chance": 100, "count": 2, "modifiers": false }
+  }
 }
 ```
+
+Use a percentage from 0 to 100 for `chance` and a quantity from 1 to 255
+for `count`.
 
 ```sh
 ./resonance --no-default-mods --mod workshop/wolf-drops --check-mods monsters/wolf-0017/monster.jsonc
@@ -57,12 +97,10 @@ the same owner again replaces its bonus rule.
 
 ## Reward the encounter instead
 
-Restore `chance: 100` and `modifiers: false` for the next test.
-To grant two gels once for the whole fight, move the patch to
-`battle/formations/wolf-x2-and-hawk/formation.patch.sym` inside your mod.
-Change every `Monster` in the program to `Formation`, including the import,
-return type and `Formation::BonusDrop` constructor. The local name `wolf`
-can be changed to `group` throughout for clarity.
+Restore `"chance": 100` and `"modifiers": false`. To grant two gels once for
+the whole fight, move the same file to
+`battle/formations/wolf-x2-and-hawk/formation.patch.jsonc` inside your mod.
+The contents stay the same.
 
 ```sh
 ./resonance --no-default-mods --mod workshop/wolf-drops --check-mods battle/formations/wolf-x2-and-hawk/formation.jsonc
@@ -128,16 +166,16 @@ it. Give the variant its own action key for an independent attack.
 
 ## Change how the enemy fights
 
-Follow a row's `execution` key to `action.jsonc`. For an `enemy`
-action, edit `execution.track.attack` for a regular attack. Physical
-artes have their own `execution.track.physical.attack` timeline and
-`execution.track.physical.callbacks` for the arte key and extra hits.
-Set `callbacks.launches` on the same elapsed clock as the attack events.
+Follow a row's `execution` key to `action.jsonc`. Every enemy attack uses
+`execution.track.attack`. For a physical arte, set the arte key and extra
+hits in the attack's `physical` block. Give a contact burst its own
+`physical.contact_burst.at`. Put [seal and projectile times](artes.md#time-a-projectile)
+on the same elapsed clock as `events`.
 Changing an animation blend leaves those release times unchanged.
 When shortening a move, retime its events, launches and shockwaves to
 start by its last tick. Active contacts can finish later.
 The model supplies the motion slots. The physical track uses the artwork
-of `callbacks.arte` when `skill_effects` is enabled. An event's optional
+of `physical.arte` when `skill_effects` is enabled. An event's optional
 `skill` overrides the artwork for that event alone. A regular attack needs
 an explicit `skill` for a cut-in, a skill effect or a projectile callback
 using an effect from bank 2. Notices, camera changes, stage tints and
@@ -145,7 +183,9 @@ weapon visibility work without a skill scene. Only party attacks can use
 `equip_skill_weapon`. For projectile effects, bank 0 provides common
 artwork and bank 1 provides technique artwork. Bank 2 uses the enemy's
 own artwork for `projectile` and `ground_projectiles` events, or the
-linked skill's artwork for an authored projectile callback.
+linked skill's artwork for `skill_projectile`. Schedule `skill_voice` for
+a line that requires a voice profile. Place camera and movement commands
+directly in `events`.
 
 A `release_spell` event names the
 arte to release. To have an enemy chant a spell, give the row an arte
@@ -225,3 +265,8 @@ For group exchanges, check `battle/victory/groups.jsonc`. Every entry in
 `requirements.conditions` must pass. Affection ranks start at zero.
 Exchange 27 uses `rank_below` 1 for Colette and `rank_at_least` 3 for Genis,
 so she must be first and he must be fourth or lower.
+
+An ordinary exchange uses `selection.gate` to test a 16-bit random draw.
+For example, `{"mask": 7, "accepted": 0}` passes when the lowest three
+bits are clear, giving a one-in-eight chance. The mask must be nonzero.
+Every bit set in `accepted` must also be set in `mask`.

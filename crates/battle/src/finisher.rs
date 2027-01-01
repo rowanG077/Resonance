@@ -1,8 +1,6 @@
 //! Hidden martial commands reuse ordinary attack execution and TP payment.
-use crate::{
-    ActionKey, ActionRequest, ActorId, ActorSetup, Battle, Control, ControlInput, Cue, TechniqueId,
-};
-use anyhow::{Result, ensure};
+use crate::prelude::*;
+use crate::{ActionRequest, ActorSetup, ControlInput, TechniqueId};
 use resonance_content::{battle_rules::FinisherCondition, items};
 
 #[derive(Debug, Clone)]
@@ -12,48 +10,30 @@ pub struct MartialFinisher {
     pub learn_on_victory: Option<TechniqueId>,
 }
 
-#[derive(Debug, Clone)]
-pub enum MartialTrigger {
-    Replace(Vec<TechniqueId>),
-    FollowUp {
-        after: Vec<TechniqueId>,
-        hold_attack: bool,
-    },
-    Overlimit {
-        input: TechniqueId,
-        uses: u16,
-        condition: FinisherCondition,
-    },
-    Buttons {
-        hp_below_percent: u8,
-        weapon: Option<items::Key>,
-        unless_equipped: Option<(ActorId, items::Key)>,
-    },
-}
+pub type MartialTrigger =
+    resonance_content::battle_rules::MartialTrigger<TechniqueId, Option<(ActorId, items::Key)>>;
 
 impl MartialFinisher {
     pub(crate) fn validate(&self, setup: &ActorSetup, actors: usize) -> Result<()> {
         let has = |id| setup.techniques.iter().any(|row| row.catalogue == id);
-        ensure!(
-            setup
-                .techniques
-                .iter()
-                .any(|row| row.action == self.output && row.is_martial_finisher())
-                && self.learn_on_victory.is_none_or(has)
-                && match &self.trigger {
-                    MartialTrigger::Replace(inputs)
-                    | MartialTrigger::FollowUp { after: inputs, .. } =>
-                        !inputs.is_empty() && inputs.iter().copied().all(has),
-                    MartialTrigger::Overlimit { input, uses, .. } => has(*input) && *uses > 0,
-                    MartialTrigger::Buttons {
-                        unless_equipped, ..
-                    } => unless_equipped
-                        .as_ref()
-                        .is_none_or(|(actor, _)| actor.index() < actors),
-                },
-            "invalid prepared martial finisher"
-        );
-        Ok(())
+        (setup
+            .techniques
+            .iter()
+            .any(|row| row.action == self.output && row.is_martial_finisher())
+            && self.learn_on_victory.is_none_or(has)
+            && match &self.trigger {
+                MartialTrigger::Replace(inputs)
+                | MartialTrigger::FollowUp { after: inputs, .. } => {
+                    !inputs.is_empty() && inputs.iter().copied().all(has)
+                }
+                MartialTrigger::Overlimit { input, uses, .. } => has(*input) && *uses > 0,
+                MartialTrigger::Buttons {
+                    unless_equipped, ..
+                } => unless_equipped
+                    .as_ref()
+                    .is_none_or(|(actor, _)| actor.index() < actors),
+            })
+        .require("invalid prepared martial finisher")
     }
 }
 
@@ -63,7 +43,7 @@ impl Battle {
     pub(crate) fn finisher_output_allowed(&self, actor: ActorId, output: ActionKey) -> bool {
         self.prepared.technique(actor, output).is_none_or(|row| {
             self.prepared
-                .meets_activation_requirements(&self.actors[actor.index()], *row)
+                .meets_activation_requirements(&self.actors[actor], *row)
         })
     }
 
@@ -82,7 +62,7 @@ impl Battle {
         output: ActionKey,
         airborne: bool,
     ) -> bool {
-        let owner = &self.actors[actor.index()];
+        let owner = &self.actors[actor];
         owner.conditions.arte_queue_allowed()
             && u32::from(owner.tp) >= self.action_quote(actor, output)
             && self.prepared.technique(actor, output).is_some_and(|row| {
@@ -94,7 +74,7 @@ impl Battle {
     }
 
     pub(crate) fn attack_finisher(&self, actor: ActorId, command: ActionKey) -> Option<ActionKey> {
-        self.attack_finisher_at(actor, command, self.actors[actor.index()].position[1])
+        self.attack_finisher_at(actor, command, self.actors[actor].position[1])
     }
 
     /// Check the same triggers on selection and on a buffered link. The latter
@@ -105,14 +85,13 @@ impl Battle {
         command: ActionKey,
         height: f32,
     ) -> Option<ActionKey> {
-        let index = actor.index();
-        let owner = &self.actors[index];
-        let rules = &self.prepared.actor_setup[index].martial_finishers;
+        let owner = &self.actors[actor];
+        let rules = &self.prepared.actor_setup[actor].martial_finishers;
         if rules.is_empty() || !owner.overlimit.is_active() || self.martial_finisher_blocked() {
             return None;
         }
         let catalogue = self.technique_catalogue_for_action(actor, command)?;
-        let combo = self.runtime[index].combo;
+        let combo = self.runtime[actor].combo;
         let airborne = height > crate::movement::GROUND_TOLERANCE;
         let dive = !airborne && self.pending_aerial_jump(actor, Some(command));
         for rule in rules {
@@ -133,7 +112,7 @@ impl Battle {
             else {
                 continue;
             };
-            if !matches!(owner.control, Control::Manual | Control::SemiAuto)
+            if !owner.control.player()
                 || input != catalogue
                 || self.technique_uses(actor, input).unwrap_or(0) < uses
             {
@@ -159,7 +138,7 @@ impl Battle {
                 }
                 FinisherCondition::LowHp { maximum_hp_percent } => {
                     owner.hp_percent() <= i16::from(maximum_hp_percent)
-                        && owner.tp >= self.prepared.actions[rule.output].tp_cost
+                        && owner.tp >= self.prepared.actions[rule.output].cost()
                 }
             };
             if eligible && self.finisher_output_allowed(actor, rule.output) {
@@ -170,14 +149,9 @@ impl Battle {
         None
     }
 
-    pub(crate) fn try_button_finisher(
-        &mut self,
-        input: ControlInput,
-        cues: &mut Vec<Cue>,
-    ) -> Result<bool> {
+    pub(crate) fn try_button_finisher(&mut self, input: ControlInput) -> Result<bool> {
         let actor = input.actor;
-        let index = actor.index();
-        let owner = &self.actors[index];
+        let owner = &self.actors[actor];
         if !(input.attack.held && input.technique.held && input.guard.held)
             || input.delay_spell.held
             || self.phase() != crate::BattlePhase::Combat
@@ -195,7 +169,7 @@ impl Battle {
         {
             return Ok(false);
         }
-        for rule in &self.prepared.actor_setup[index].martial_finishers {
+        for rule in &self.prepared.actor_setup[actor].martial_finishers {
             let MartialTrigger::Buttons {
                 hp_below_percent,
                 weapon,
@@ -209,7 +183,7 @@ impl Battle {
                     .as_ref()
                     .is_some_and(|key| owner.equipment.weapon.as_ref() != Some(key))
                 || unless_equipped.as_ref().is_some_and(|(other, key)| {
-                    self.actors[other.index()].equipment.weapon.as_ref() == Some(key)
+                    self.actors[other].equipment.weapon.as_ref() == Some(key)
                 })
                 || self.used_finishers.contains(&(actor, rule.output))
                 || !self.finisher_output_allowed(actor, rule.output)
@@ -218,7 +192,7 @@ impl Battle {
             }
             let action = rule.output;
             if u32::from(owner.tp) < self.action_quote(actor, action) {
-                cues.push(Cue::Rejected {
+                self.cues.push(Cue::Rejected {
                     actor,
                     reason: crate::Rejection::InsufficientTp,
                 });
@@ -227,31 +201,29 @@ impl Battle {
             let request = ActionRequest {
                 actor,
                 action,
-                target: self.runtime[index].target,
+                target: self.actors[actor].opponent(),
             };
             if self.activity(actor) == crate::Activity::Guarding {
                 self.reset_idle_state(actor);
             } else {
-                self.actors[index].input = Default::default();
-                self.actors[index].movement.forward = 0.;
+                self.actors[actor].input = Default::default();
+                self.actors[actor].movement.forward = 0.;
             }
-            self.start_selected_action(request, Some(action), cues)?;
+            self.start_selected_action(request, Some(action))?;
             return Ok(true);
         }
         Ok(false)
     }
 
-    pub(crate) fn grant_finisher_techniques(&mut self, cues: &mut Vec<Cue>) -> Result<()> {
+    pub(crate) fn grant_finisher_techniques(&mut self) -> Result<()> {
         for (actor, action) in std::mem::take(&mut self.used_finishers) {
-            if let Some(id) = self.prepared.actor_setup[actor.index()]
+            if let Some(id) = self.prepared.actor_setup[actor]
                 .martial_finishers
                 .iter()
                 .find(|rule| rule.output == action)
                 .and_then(|rule| rule.learn_on_victory)
             {
-                self.with_command_cues(cues, |battle| {
-                    battle.record_technique_acquisition(actor, id)
-                })?;
+                self.with_command_cues(|battle| battle.record_technique_acquisition(actor, id))?;
             }
         }
         Ok(())

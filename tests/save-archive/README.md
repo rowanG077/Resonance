@@ -1,8 +1,8 @@
 # Player save archive
 
-`v32.zip` contains 84 loadable slots collected in December 2026.
-All 84 slots use `arte_bindings` for directional shortcuts and recorded
-controls. The inactive loadout in 083 stores the original four empty EX
+`v33.zip` contains 84 loadable slots collected in December 2026.
+All 84 slots group each character's artes, controls and EX skills under
+`training`. The inactive loadout in 083 stores the original four empty EX
 gem slots explicitly. 084 was converted from the unchanged v10
 quicksave in `legacy/quicksaves/`. 082 has the same
 timestamp but a different party order. The archive covers 52 field saves
@@ -15,7 +15,7 @@ directory so that gameplay changes cannot affect the check.
 
 ```bash
 export RESONANCE_TEST_SAVES="$(mktemp -d)"
-python -m zipfile -e tests/save-archive/v32.zip "$RESONANCE_TEST_SAVES"
+python -m zipfile -e tests/save-archive/v33.zip "$RESONANCE_TEST_SAVES"
 cargo test --locked --profile release-fast -p resonance-presentation --lib -- \
   --ignored --exact saves::menu::archive::load_save_archive
 ```

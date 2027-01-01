@@ -1,14 +1,17 @@
 //! Real-resource encounter coverage for mixed Ghoul, Pumpkin and Phantom groups.
-use super::{enter_battle, opening_options, opening_setup};
-use anyhow::{Context, Result, ensure};
-use resonance_battle::{
-    ActionRequest, Activity, ActorId, BattleInput, ButtonInput, ContactSource, ControlInput, Cue,
-    GuardResult,
+use super::fire_ball::Volley;
+use super::{
+    ColdEncounter, enemy_actor, enter_battle, formation_index, opening_options, step_and_animate,
 };
-use resonance_content::{battle_effect, diagnostics::Diagnostics};
-use resonance_events::{battle::DefeatPolicy, libc_random, party::Party};
+use anyhow::{Context, Result};
+use resonance_battle::{
+    ActionRequest, Activity, ActorId, BattleInput, ButtonInput, ControlInput, Cue, GuardResult,
+};
+use resonance_content::{
+    Required, battle_effect, diagnostics::Diagnostics, matching_values as cues,
+};
+use resonance_events::{battle::DefeatPolicy, libc_random};
 use resonance_game::battle::encounter::{PrepareOptions, Prepared};
-use std::collections::BTreeSet;
 
 const SEED: u64 = 0x2345;
 const ENCOUNTER_COMPLETION_BUDGET: u32 = 600;
@@ -28,15 +31,11 @@ fn steam_enemy_casts_prepare_their_named_scenes() -> Result<()> {
         let library = &fixture.library;
         let monster = library.native_key::<Monster>(enemy)?;
         let prepared = &fixture.prepared;
-        let owner = prepared
-            .results
-            .enemies
-            .iter()
-            .find(|enemy| enemy.reward.monster == monster)
+        let owner = enemy_actor(prepared, &monster)
             .with_context(|| format!("{monster} missing from formation {formation}"))?;
         let choices = prepared
             .core
-            .enemy_choices(owner.actor)
+            .enemy_choices(owner)
             .context("missing enemy choices")?;
         if enemy == 234 {
             // Abyssion uses both physical and spell overrides. Time Stop's
@@ -48,17 +47,18 @@ fn steam_enemy_casts_prepare_their_named_scenes() -> Result<()> {
                 (23, 8, 8),   // Time Stop
             ] {
                 let choice = &choices[slot];
-                assert_eq!(choice.tp, minimum, "Abyssion row {slot}");
-                assert_eq!(
-                    prepared.core.technique_tp_cost(owner.actor, choice.action),
-                    Some(payment),
-                    "Abyssion row {slot}"
+                observe!(format_args!("Abyssion row {slot}");
+                    choice.tp => minimum;
+                    prepared.core.technique_tp_cost(owner, choice.action) => Some(payment);
                 );
             }
         }
-        let cast = choices
-            .get(row)
-            .and_then(|choice| prepared.feedback.casting.get(&choice.action))
+        let choice = choices.get(row).context("missing enemy row")?;
+        let cast = prepared
+            .feedback
+            .actions
+            .get(&choice.action)
+            .filter(|a| a.cast.is_some())
             .with_context(|| format!("{monster} row {row} has no prepared cast"))?;
         let (owner, entry) = library
             .catalogue::<Entry>()?
@@ -68,9 +68,7 @@ fn steam_enemy_casts_prepare_their_named_scenes() -> Result<()> {
             library.native_key::<Entry>(arte)?,
             "{monster} row {row}"
         );
-        let action = library
-            .catalogue::<action::Definition>()?
-            .get(&entry.action)?;
+        let action = library.entry(&entry.action)?;
         let action::Execution::Cast { release } = &action.execution else {
             anyhow::bail!("{monster} row {row} has no cast");
         };
@@ -81,18 +79,15 @@ fn steam_enemy_casts_prepare_their_named_scenes() -> Result<()> {
             library.document::<NativeBindings<document::Definition>>(document::TECHNIQUES)?;
         assert_eq!(key, bindings.target(scene)?);
         let expected = library
-            .catalogue::<document::Definition>()?
-            .get(key)?
+            .entry(key)?
             .effects
             .as_deref()
             .context("native scene has no effects")?;
-        ensure!(
-            prepared
-                .effects
-                .iter()
-                .any(|effect| effect.source.document.as_deref() == Some(expected)),
-            "{monster} lacks scene {scene} artwork"
-        );
+        prepared
+            .effects
+            .iter()
+            .any(|effect| effect.source.document.as_deref() == Some(expected))
+            .require_with(|| format!("{monster} lacks scene {scene} artwork"))?;
     }
     Ok(())
 }
@@ -105,42 +100,30 @@ struct Fixture {
 }
 
 fn prepare(formation: u16, solo_regal: bool) -> Result<Fixture> {
-    let (retained, data, menus) = super::installed_session()?;
-    let mut party = Party::new(&data, Default::default())?;
+    let fixture = ColdEncounter::load()?;
+    let mut party = fixture.party(if solo_regal { &[8] } else { &[1, 2, 3, 4] })?;
     if solo_regal {
-        let regal = super::native_key::<resonance_content::characters::Entry>(&retained, 8)?;
-        let index = party.member_index(&regal).map_err(anyhow::Error::msg)?;
-        let growth = menus.titles[&party.members[index].title].growth;
+        let index = formation_index(&party, 0)?;
+        let growth = fixture.session.rules.titles[&party.members[index].title].growth;
         let mut random = 4357;
         party
-            .raise_level(&data, index, 30, Some(growth), || libc_random(&mut random))
+            .raise_level(&fixture.session, index, 30, Some(growth), || {
+                libc_random(&mut random)
+            })
             .map_err(anyhow::Error::msg)?;
-        party.formation = vec![regal];
-    } else {
-        party.formation = super::native_members(&retained, &[1, 2, 3, 4])?;
     }
-    party.field_leader = Some(party.formation[0].clone());
     party.settings.battle_controls = [0; 4];
-    party.validate(&data)?;
-    let (assets, prepared) = super::prepare_encounter(
-        &retained,
-        &menus,
-        &data,
-        &party,
-        opening_setup(&retained, formation, DefeatPolicy::ResumeEvent)?,
-        PrepareOptions {
-            story: 0,
-            ..opening_options(&retained, SEED)?
-        },
-    )?;
+    party.validate(&fixture.session)?;
+    let options = PrepareOptions {
+        story: 0,
+        ..opening_options(&fixture.files, SEED)?
+    };
+    let (assets, prepared) =
+        fixture.prepare_with(&party, formation, DefeatPolicy::ResumeEvent, options)?;
 
     assert_eq!(prepared.characters, party.formation);
-    let phantom = super::native_key::<resonance_content::monster::Monster>(&retained, 50)?;
-    let phantom_cast = prepared
-        .results
-        .enemies
-        .iter()
-        .find(|enemy| enemy.reward.monster == phantom)
+    let phantom = super::native_key::<resonance_content::monster::Monster>(&fixture.files, 50)?;
+    let phantom_cast = enemy_actor(&prepared, &phantom)
         .map(|enemy| -> Result<_> {
             use resonance_content::battle_enemy::document;
             let key = super::native_key::<document::Entry>(&assets.files, 50)?;
@@ -159,8 +142,8 @@ fn prepare(formation: u16, solo_regal: bool) -> Result<Fixture> {
                 })
                 .context("missing native Fire Ball")?;
             Ok((
-                enemy.actor,
-                prepared.core.enemy_choices(enemy.actor).unwrap()[cast].action,
+                enemy,
+                prepared.core.enemy_choices(enemy).unwrap()[cast].action,
             ))
         })
         .transpose()?;
@@ -169,31 +152,19 @@ fn prepare(formation: u16, solo_regal: bool) -> Result<Fixture> {
     if solo_regal {
         // Enemy-only Fire Ball must prepare its contact particles and cast palette
         // even when the party has no Fire Ball resource dependency.
-        let common = prepared
-            .effects
-            .iter()
-            .find(|effect| {
-                effect.source.document.as_deref() == Some(battle_effect::document::COMMON)
-            })
-            .context("missing common effect bank")?;
         let tints: battle_effect::Tints = assets.files.json(battle_effect::TINTS_PATH)?;
-        let fire = 3;
-        let contact = common
-            .source
-            .program(usize::from(tints.contact_effects[fire]))?;
+        let fire = tints.elements.fire;
+        let common = super::stored_spell_art(&prepared.effects, fire.palette)?;
+        let contact = common.source.program(usize::from(fire.contact_effect))?;
         for member in contact.iter().filter_map(|event| match event.operation {
             battle_effect::EffectOperation::Spawn { particle, .. } => Some(particle),
             _ => None,
         }) {
-            assert!(common.members.contains(&u16::from(member)));
+            assert!(common.members.contains_key(&u16::from(member)));
         }
-        super::assert_stored_spell_art(common, tints.palettes[fire])?;
     }
     Ok(Fixture {
-        library: retained
-            .library()
-            .context("missing fixture namespace")?
-            .clone(),
+        library: fixture.session.namespace.clone(),
         party: prepared
             .results
             .actors
@@ -205,20 +176,37 @@ fn prepare(formation: u16, solo_regal: bool) -> Result<Fixture> {
     })
 }
 
-fn guard_input(actors: &[ActorId], update: u32) -> BattleInput {
-    BattleInput {
-        controllers: actors
-            .iter()
-            .map(|&actor| ControlInput {
+impl Fixture {
+    /// Keep every party member guarding. Enemy orders wait for entry and hover
+    /// settlement. Casts also wait for idle and are issued just once.
+    fn guard(
+        &self,
+        update: u32,
+        order: Option<(ActorId, resonance_battle::ActionKey)>,
+    ) -> BattleInput {
+        let mut input = BattleInput::default();
+        for &actor in &self.party {
+            input.controllers.push(ControlInput {
                 guard: ButtonInput {
                     held: true,
                     pressed: update == 0,
                     released: false,
                 },
                 ..ControlInput::neutral(actor)
-            })
-            .collect(),
-        ..Default::default()
+            });
+        }
+        let battle = &self.prepared.core;
+        if let Some((actor, action)) = order
+            && battle.phase() != resonance_battle::BattlePhase::Entry
+            && battle.actors()[actor].movement.hover_ready()
+        {
+            input.actions.push(ActionRequest {
+                actor,
+                target: self.party[0],
+                action,
+            });
+        }
+        input
     }
 }
 
@@ -226,20 +214,14 @@ fn guard_input(actors: &[ActorId], update: u32) -> BattleInput {
 #[ignore = "requires current Specter and Phantasm action metadata; CPU only"]
 fn ghost_attack_intervals_can_outlast_their_motion_curves() -> Result<()> {
     for (formation, monster) in [(204, 45), (351, 46)] {
-        let fixture = prepare(formation, false)?;
+        let mut fixture = prepare(formation, false)?;
         let monster = fixture
             .library
             .native_key::<resonance_content::monster::Monster>(monster)?;
-        let owner = fixture
+        let owner = enemy_actor(&fixture.prepared, &monster).context("missing ghost")?;
+        let action = fixture
             .prepared
-            .results
-            .enemies
-            .iter()
-            .find(|enemy| enemy.reward.monster == monster)
-            .context("missing ghost")?
-            .actor;
-        let mut battle = fixture.prepared.core;
-        let action = battle
+            .core
             .enemy_choices(owner)
             .context("missing ghost choices")?[1]
             .action;
@@ -248,25 +230,14 @@ fn ghost_attack_intervals_can_outlast_their_motion_curves() -> Result<()> {
         let mut maximum_frame = 0_f32;
         let mut rejected = None;
         for update in 0..ENCOUNTER_COMPLETION_BUDGET {
-            let mut input = guard_input(&fixture.party, update);
-            if !started
-                && battle.phase() != resonance_battle::BattlePhase::Entry
-                && battle.actors()[owner.index()].movement.hover_ready()
-            {
-                input.actions.push(ActionRequest {
-                    actor: owner,
-                    target: fixture.party[0],
-                    action,
-                });
-            }
-            let mut frame = battle.step(input)?;
-            started |= frame.cues.iter().any(|cue| {
-                matches!(cue,
+            let input = fixture.guard(update, (!started).then_some((owner, action)));
+            let frame = step_and_animate(&mut fixture.prepared.core, input, true)?;
+            started |= cues!(frame.cues,
                 Cue::Started { actor, definition: Some(definition), .. }
-                    if *actor == owner && *definition == action)
-            });
-            let clock = frame.clock;
-            battle.advance_models(&mut frame, clock, true)?;
+                if *actor == owner && *definition == action => ()
+            )
+            .next()
+            .is_some();
             if let Some(model) = frame
                 .models
                 .iter()
@@ -275,17 +246,15 @@ fn ghost_attack_intervals_can_outlast_their_motion_curves() -> Result<()> {
                 maximum_frame = maximum_frame.max(model.frame);
                 passed_clip_end |= started && model.frame > 23.;
             }
-            for cue in &frame.cues {
-                if let Cue::Rejected { actor, reason } = cue
-                    && *actor == owner
-                {
-                    rejected = Some(*reason);
-                }
-            }
+            rejected = cues!(frame.cues, Cue::Rejected { actor, reason }
+                if *actor == owner => *reason)
+            .last()
+            .or(rejected);
             if passed_clip_end {
                 break;
             }
         }
+        let battle = fixture.prepared.core;
         assert!(
             started && passed_clip_end,
             "ghost {monster}: started={started}, maximum_frame={maximum_frame}, rejected={rejected:?}, activity={:?}, motion={:?}",
@@ -303,20 +272,19 @@ fn ghost_attack_intervals_can_outlast_their_motion_curves() -> Result<()> {
 #[ignore = "requires current enemy encounter assets; CPU only"]
 fn enemy_formations_select_attacks_and_damage_a_guarding_party() -> Result<()> {
     for formation in [0, 2, 251, 266] {
-        let fixture = prepare(formation, false)?;
-        let mut battle = fixture.prepared.core;
+        let mut fixture = prepare(formation, false)?;
         // The Ghost can walk all the way to the back row. Count only combat
         // updates toward its approach and attack, excluding the entrance.
-        enter_battle(&mut battle)?;
+        enter_battle(&mut fixture.prepared.core)?;
         let mut hit = false;
         for update in 0..ENCOUNTER_COMPLETION_BUDGET {
-            let frame = battle.step(guard_input(&fixture.party, update))?;
-            hit = frame.cues.iter().any(|cue| {
-                matches!(cue, Cue::Hit { actor, result, .. }
-                    if fixture.party.contains(actor)
-                        && result.hp_change < 0
-                        && matches!(result.guard, GuardResult::Blocked { .. }))
-            });
+            let frame = fixture.prepared.core.step(fixture.guard(update, None))?;
+            hit = cues!(frame.cues, Cue::Hit { actor, result, .. }
+                if fixture.party.contains(actor) && result.hp_change < 0
+                    && matches!(result.guard, GuardResult::Blocked { .. }) => ()
+            )
+            .next()
+            .is_some();
             if hit {
                 break;
             }
@@ -325,7 +293,7 @@ fn enemy_formations_select_attacks_and_damage_a_guarding_party() -> Result<()> {
             hit,
             "formation {formation} never damaged a guarding party member"
         );
-        assert!(!battle.is_diagnostic());
+        assert!(!fixture.prepared.core.is_diagnostic());
     }
     Ok(())
 }
@@ -333,136 +301,59 @@ fn enemy_formations_select_attacks_and_damage_a_guarding_party() -> Result<()> {
 #[test]
 #[ignore = "requires prepared formation266 and Regal progression assets; CPU only"]
 fn phantom_cast_releases_damaging_projectiles_and_cleans_up() -> Result<()> {
-    let fixture = prepare(266, true)?;
+    let mut fixture = prepare(266, true)?;
     let (phantom, cast_action) = fixture.phantom_cast.context("missing Phantom cast")?;
-    let mut battle = fixture.prepared.core;
     let diagnostics = Diagnostics::new(false);
-    battle.set_diagnostics(diagnostics.clone());
-    let mut parent = None;
-    let mut release = None;
-    let mut admission_tp = None;
-    let mut projectiles = BTreeSet::new();
-    let mut expired = BTreeSet::new();
-    let mut completed = BTreeSet::new();
-    let mut hit = false;
+    fixture.prepared.core.set_diagnostics(diagnostics.clone());
+    let mut volley = Volley::default();
     let mut effect = false;
     let mut sound = false;
     let mut finished = false;
     let mut requested = false;
     for update in 0..SPELL_COMPLETION_BUDGET {
-        let mut input = guard_input(&fixture.party, update);
-        if !requested
-            && battle.phase() != resonance_battle::BattlePhase::Entry
-            && battle.activity(phantom) == Activity::Idle
-            && battle.actors()[phantom.index()].movement.hover_ready()
-        {
-            input.actions.push(ActionRequest {
-                actor: phantom,
-                target: fixture.party[0],
-                action: cast_action,
-            });
-            requested = true;
-        }
-        let frame = battle.step(input)?;
-        for cue in &frame.cues {
-            if let Cue::Started { action, actor, .. } = *cue
-                && actor == phantom
-                && parent.is_none()
-                && matches!(
-                    frame.actors[actor.index()].activity,
-                    Activity::Casting { .. }
-                )
-            {
-                parent = Some(action);
-                admission_tp = Some(frame.actors[actor.index()].tp);
-            }
-        }
-        for cue in &frame.cues {
-            if let Cue::Released {
-                action,
-                parent: Some(owner),
-                actor,
-                ..
-            } = *cue
-                && Some(owner) == parent
-            {
-                assert_eq!(actor, phantom);
-                assert!(release.replace(action).is_none(), "cast released twice");
-                assert!(frame.actors[actor.index()].tp < admission_tp.unwrap());
-            }
-        }
-        for cue in &frame.cues {
-            if let Cue::ProjectileStarted {
-                projectile, action, ..
-            } = *cue
-                && Some(action) == release
-            {
-                assert!(projectiles.insert(projectile));
-                let shown = frame
-                    .projectiles
-                    .iter()
-                    .find(|row| row.id == projectile)
-                    .context("emitted Fire Ball is absent")?;
-                assert_eq!(shown.owner, phantom);
-                assert!(fixture.party.contains(&shown.target));
-            }
-        }
-        for cue in &frame.cues {
-            match cue {
-                Cue::Hit {
-                    source: ContactSource::Projectile(projectile),
-                    actor,
-                    result,
-                    ..
-                } if projectiles.contains(projectile) => {
-                    assert!(fixture.party.contains(actor));
-                    hit |= result.hp_change < 0;
-                }
-                Cue::Completed { action } => {
-                    completed.insert(*action);
-                }
-                Cue::ProjectileExpired { projectile } if projectiles.contains(projectile) => {
-                    expired.insert(*projectile);
-                }
-                Cue::Sound { actor, .. } if *actor == phantom && parent.is_some() => {
-                    sound = true;
-                }
-                _ => {}
-            }
-        }
+        let ready = !requested && fixture.prepared.core.activity(phantom) == Activity::Idle;
+        let input = fixture.guard(update, ready.then_some((phantom, cast_action)));
+        requested |= !input.actions.is_empty();
+        let frame = fixture.prepared.core.step(input)?;
+        volley.record(&frame, phantom, update, true, Some(&fixture.party));
+        sound |= volley.parent.is_some()
+            && frame
+                .cues
+                .iter()
+                .any(|cue| matches!(cue, Cue::Sound { actor, .. } if *actor == phantom));
         effect |= crate::effects(&frame).any(|particle| particle.owner == phantom);
-        finished = parent.is_some_and(|id| completed.contains(&id))
-            && release.is_some_and(|id| completed.contains(&id))
-            && projectiles.len() == 3
-            && expired == projectiles
-            && hit
+        finished = volley.parent_done
+            && volley.completed.is_some()
+            && volley.damaging_triple()
+            && volley.expired == volley.projectiles
             && effect
             && sound;
         if finished {
             break;
         }
-        ensure!(
-            fixture
-                .party
-                .iter()
-                .any(|actor| frame.actors[actor.index()].available()),
-            "party defeated before the Phantom spell completed"
-        );
+        fixture
+            .party
+            .iter()
+            .any(|actor| frame.actors[actor].available())
+            .require("party defeated before the Phantom spell completed")?;
     }
     assert!(
         finished,
-        "Phantom did not complete its spell within {SPELL_COMPLETION_BUDGET} updates: parent={parent:?} release={release:?} parent_done={} resident_done={} projectiles={} expired={} hit={hit} effect={effect} sound={sound}, actors(hp,tp,activity,position)={:?}",
-        parent.is_some_and(|id| completed.contains(&id)),
-        release.is_some_and(|id| completed.contains(&id)),
-        projectiles.len(),
-        expired.len(),
-        battle
+        "Phantom did not complete its spell within {SPELL_COMPLETION_BUDGET} updates: {volley:?} effect={effect} sound={sound}, actors(hp,tp,activity,position)={:?}",
+        fixture
+            .prepared
+            .core
             .snapshot()
             .actors
             .iter()
             .map(|actor| (actor.hp, actor.tp, actor.activity, actor.position))
             .collect::<Vec<_>>()
     );
+    // GQSEAF trace fire50-2 (Phantom 50, row 2, combatant 7) occupies
+    // the primary slot from t199 through t289. It first clears at t290.
+    // Compare the lifetime since release, independent of formation and AI.
+    assert_eq!(volley.completed, Some(91), "Phantom Fire Ball");
+    assert_eq!(volley.slot, Some(resonance_battle::SpellSlot::Primary));
     assert!(!diagnostics.has_errors());
     Ok(())
 }

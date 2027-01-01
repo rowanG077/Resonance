@@ -131,26 +131,45 @@ pub fn parse_with_encoding(
     let Some(table) = offset_table(region)? else {
         return Ok(Vec::new());
     };
-    table
-        .offsets
-        .iter()
-        .enumerate()
-        .map(|(index, &start)| {
-            let end = table.offsets[index + 1..]
-                .iter()
-                .copied()
-                .find(|&o| o > start)
-                .unwrap_or(region.len());
-            parse_body(&region[start..end], index, encoding).map(|(message, _)| message)
-        })
-        .collect()
+    let mut messages = Vec::with_capacity(table.offsets.len());
+    for (slots, span) in table.bodies(region.len()) {
+        let (message, _) = parse_body(&region[span], slots.start, encoding)?;
+        messages.resize(slots.end, message);
+    }
+    Ok(messages)
 }
 
-/// A complete validated table of big-endian byte offsets relative to its region.
+/// Validated byte offsets relative to their message region.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OffsetTable {
     pub entry_bytes: usize,
     pub offsets: Vec<usize>,
+}
+
+impl OffsetTable {
+    /// Source archives can store the same table with little-endian entries.
+    pub fn little_endian(region: &[u8], width: usize) -> Option<Self> {
+        offsets(region, width, true)
+    }
+
+    /// Aliased slots share a single body and its source locations.
+    pub fn bodies(
+        &self,
+        end: usize,
+    ) -> impl Iterator<Item = (std::ops::Range<usize>, std::ops::Range<usize>)> {
+        let mut slot = 0;
+        self.offsets.chunk_by(|a, b| a == b).map(move |group| {
+            let first = slot;
+            slot += group.len();
+            let start = group[0];
+            let stop = self.offsets[slot..]
+                .iter()
+                .copied()
+                .find(|&n| n > start)
+                .unwrap_or(end);
+            (first..slot, start..stop)
+        })
+    }
 }
 
 pub fn offset_table(region: &[u8]) -> Result<Option<OffsetTable>, MessageError> {
@@ -160,12 +179,7 @@ pub fn offset_table(region: &[u8]) -> Result<Option<OffsetTable>, MessageError> 
     }
     [4, 2]
         .into_iter()
-        .find_map(|entry_bytes| {
-            offsets(region, entry_bytes).map(|offsets| OffsetTable {
-                entry_bytes,
-                offsets,
-            })
-        })
+        .find_map(|width| offsets(region, width, false))
         .map(Some)
         .ok_or(MessageError::Table)
 }
@@ -183,11 +197,6 @@ pub struct SourceRanges {
     pub controls: Vec<ControlRange>,
 }
 
-/// Contiguous text byte ranges in valid bodies; aliased entries share ranges.
-pub fn text_ranges(region: &[u8], table: &OffsetTable) -> Vec<std::ops::Range<usize>> {
-    source_ranges(region, table).text
-}
-
 /// Source locations validated by the same parser as the runtime message tokens.
 /// Padding, terminators and malformed bodies remain explicit raw data.
 pub fn source_ranges(region: &[u8], table: &OffsetTable) -> SourceRanges {
@@ -200,43 +209,27 @@ pub fn source_ranges_with_encoding(
     encoding: TextEncoding,
 ) -> SourceRanges {
     let mut ranges = SourceRanges::default();
-    for (index, &start) in table.offsets.iter().enumerate() {
-        if index > 0 && table.offsets[index - 1] == start {
-            continue;
-        }
-        let end = table.offsets[index + 1..]
-            .iter()
-            .copied()
-            .find(|&o| o > start)
-            .unwrap_or(region.len());
-        let Some(body) = region.get(start..end) else {
+    for (slots, span) in table.bodies(region.len()) {
+        let Some(body) = region.get(span.clone()) else {
             continue;
         };
-        if let Ok((_, local)) = parse_body(body, index, encoding) {
-            ranges.text.extend(
-                local
-                    .text
-                    .into_iter()
-                    .map(|r| start + r.start..start + r.end),
-            );
-            ranges
-                .controls
-                .extend(local.controls.into_iter().map(|r| ControlRange {
-                    opcode: r.opcode,
-                    bytes: start + r.bytes.start..start + r.bytes.end,
-                }));
+        if let Ok((_, mut local)) = parse_at(body, slots.start, encoding, span.start) {
+            ranges.text.append(&mut local.text);
+            ranges.controls.append(&mut local.controls);
         }
     }
     ranges
 }
 
-fn offsets(region: &[u8], width: usize) -> Option<Vec<usize>> {
+fn offsets(region: &[u8], width: usize, little: bool) -> Option<OffsetTable> {
     let read = |at: usize| -> Option<usize> {
-        let bytes = region.get(at..at + width)?;
-        Some(if width == 4 {
-            u32::from_be_bytes(bytes.try_into().ok()?) as usize
-        } else {
-            u16::from_be_bytes(bytes.try_into().ok()?) as usize
+        let bytes = region.get(at..)?.get(..width)?;
+        Some(match (width, little) {
+            (4, true) => u32::from_le_bytes(bytes.try_into().ok()?) as usize,
+            (4, false) => u32::from_be_bytes(bytes.try_into().ok()?) as usize,
+            (2, true) => u16::from_le_bytes(bytes.try_into().ok()?) as usize,
+            (2, false) => u16::from_be_bytes(bytes.try_into().ok()?) as usize,
+            _ => return None,
         })
     };
     let size = read(0)?;
@@ -252,7 +245,10 @@ fn offsets(region: &[u8], width: usize) -> Option<Vec<usize>> {
         }
         result.push(value);
     }
-    Some(result)
+    Some(OffsetTable {
+        entry_bytes: width,
+        offsets: result,
+    })
 }
 
 fn flush(bytes: &mut Vec<u8>, tokens: &mut Vec<Token>, encoding: TextEncoding) {
@@ -276,6 +272,15 @@ pub fn parse_body(
     index: usize,
     encoding: TextEncoding,
 ) -> Result<(Message, SourceRanges), MessageError> {
+    parse_at(body, index, encoding, 0)
+}
+
+fn parse_at(
+    body: &[u8],
+    index: usize,
+    encoding: TextEncoding,
+    base: usize,
+) -> Result<(Message, SourceRanges), MessageError> {
     let mut ranges = SourceRanges::default();
     let mut run_start = None;
     let mut tokens = Vec::new();
@@ -286,7 +291,7 @@ pub fn parse_body(
         let control = symphonia_constants::MessageControl::try_from(byte).is_ok();
         if matches!(byte, 0 | 0x1f) || control {
             if let Some(start) = run_start.take() {
-                ranges.text.push(start..cursor - 1);
+                ranges.text.push(base + start..base + cursor - 1);
             }
         } else {
             run_start.get_or_insert(cursor - 1);
@@ -309,7 +314,7 @@ pub fn parse_body(
                     + 2;
                 ranges.controls.push(ControlRange {
                     opcode: byte,
-                    bytes: cursor - 1..cursor + size,
+                    bytes: base + cursor - 1..base + cursor + size,
                 });
                 tokens.push(Token::Control {
                     opcode: byte,

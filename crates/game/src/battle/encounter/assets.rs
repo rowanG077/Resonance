@@ -1,151 +1,239 @@
 //! Owned, verified encounter inputs. Loading never changes the retained field.
 #[path = "named.rs"]
 mod named;
-use super::{Enemies, PrepareOptions, Prepared, placement::party_positions};
+use super::{Common, Enemies, PrepareOptions, Prepared, placement::party_positions};
 use crate::battle::model;
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_battle::ArteScene;
 use resonance_content::{
-    action, arte,
-    battle_audio::Selection,
+    action,
+    battle_audio::document::Catalogue as Audio,
     battle_effect::{self, SourceBank},
-    battle_enemy, battle_model, battle_profile,
+    battle_enemy, battle_model, battle_rules,
     battle_stage::Stage,
     battle_ui::Art,
-    menu_data::MenuData,
-    prepared::Files,
-    session::SessionData,
+    field_audio::Selection,
 };
-use resonance_events::{battle::Setup, party::Party};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use resonance_events::battle::Setup;
 
-#[derive(Clone, Copy)]
-pub(super) enum EquipmentKind {
-    Weapon,
-    NonvisualWeapon,
-    Shield,
+/// Keep a single captured descriptor per item. The actor owns its eligible set,
+/// including reserve transfers and story equipment hidden under a battle form.
+pub(super) type Equipment = BTreeMap<resonance_content::items::Key, Arc<battle_model::Attachment>>;
+
+/// Live encounters can borrow startup data. A recorded action can be
+/// observed outside the story event that would normally start the battle.
+pub enum Capture<'a> {
+    Battle(Setup, Option<&'a super::Common>),
+    #[cfg(feature = "test-support")]
+    Fixture(Setup),
+}
+
+impl From<Setup> for Capture<'_> {
+    fn from(setup: Setup) -> Self {
+        Self::Battle(setup, None)
+    }
 }
 
 /// Verified CPU/art inputs can also enumerate required audio during cooking.
 /// A live encounter resolves available audio before binding simulation requests.
 pub struct Assets {
+    pub menus: Arc<MenuData>,
     pub authored_cutins: BTreeMap<ArteScene, resonance_content::font::UiTexture>,
     pub setup: Setup,
     pub(super) events: Option<crate::battle::event::Plan>,
+    /// The sound bindings used when selecting the encounter's actions and event media.
+    pub audio: Arc<resonance_content::battle_audio::document::Catalogue>,
     event_audio: Selection,
     pub files: Files,
     pub(super) effect_models: model::EffectModels,
-    pub(super) effect_programs: crate::battle::effect_program::cache::Programs,
+    pub(super) effect_programs: Arc<resonance_battle::EffectLibrary>,
     pub stage: Stage,
     pub(super) lineups: Option<resonance_content::battle_victory::Lineups>,
     pub ui: Art,
-    pub catalogue: Arc<arte::Catalogue>,
-    pub unison: Arc<resonance_content::battle_unison::Catalogue>,
+    pub rules: resonance_content::battle_rules::Captured,
     pub(super) unison_plan: crate::battle::unison::Plan,
-    pub(super) projectiles: resonance_content::battle_projectile::Table,
-    pub(super) recoil: crate::battle::recoil::Parameters,
     pub(crate) victory: resonance_content::battle_victory::Performances,
     pub game_over: Option<crate::game_over::Assets>,
-    pub enemies: Enemies,
-    pub(super) party: Party,
-    pub(super) party_profiles: battle_profile::Table,
-    pub(in crate::battle) defense_system: resonance_content::battle_rules::DefenseSystem,
+    pub enemies: Enemies<EnemyInput>,
+    pub party: Party,
     pub(super) party_actors: Vec<PartyInput>,
-    pub(super) weapons: BTreeMap<resonance_content::items::Key, battle_model::Weapon>,
-    pub(super) enemy_definitions: BTreeMap<u8, battle_enemy::rules::Rules>,
     pub(super) actions: super::resources::SelectedActions,
-    pub(super) scenes: BTreeMap<
-        resonance_content::battle_scene::document::Key,
-        EncounterScene<Option<Arc<SourceBank>>>,
-    >,
-    pub(super) enemy_models: BTreeMap<
-        u8,
-        (
-            battle_model::document::enemy::Captured,
-            BTreeMap<u16, Arc<resonance_content::animation::Motion>>,
-        ),
-    >,
+    pub(in crate::battle) scenes: SceneBanks<Arc<SourceBank>>,
     pub common_effects: Option<Arc<SourceBank>>,
     pub technique_effects: Option<Arc<SourceBank>>,
-    pub authored_effects: BTreeMap<resonance_content::action::EffectKey, Arc<SourceBank>>,
     pub stage_effects: Option<Arc<SourceBank>>,
-    pub enemy_effects: BTreeMap<u8, Arc<SourceBank>>,
-    pub(super) presentation_effects:
-        BTreeMap<resonance_content::battle_enemy::document::EffectsKey, Arc<SourceBank>>,
-    pub arte_scenes: BTreeMap<ArteScene, EncounterScene<Option<Arc<SourceBank>>>>,
+}
+
+/// Each captured scene retains its choreography when the bank is linked.
+/// Field order fixes the allocation order for every live encounter.
+#[derive(Clone, symphonia_script::TryMap)]
+pub(in crate::battle) struct SceneBanks<B> {
+    pub artes: BTreeMap<ArteScene, EncounterScene<Option<B>>>,
+    pub authored: BTreeMap<action::EffectKey, B>,
+    pub unison: BTreeMap<resonance_content::battle_scene::document::Key, EncounterScene<Option<B>>>,
+    pub entrances: BTreeMap<resonance_content::battle_enemy::document::EffectsKey, B>,
+}
+
+pub(super) type SceneSources = BTreeMap<
+    resonance_content::battle_scene::document::Key,
+    EncounterScene<Option<Arc<SourceBank>>>,
+>;
+pub(super) type ActionBanks = BTreeMap<action::EffectKey, Arc<SourceBank>>;
+/// Capture from one namespace and one diagnostic policy. Only resident
+/// warm-up may defer a bad action or scene until its first real use.
+pub(super) struct Loader<'a, 'job> {
+    pub snapshot: &'a mut Snapshot<'job>,
+    pub common: Option<&'a Common>,
+}
+
+impl Loader<'_, '_> {
+    pub(super) fn scenes(
+        &mut self,
+        keys: BTreeSet<resonance_content::battle_scene::document::Key>,
+        common: Option<&SourceBank>,
+        mut warm: Option<&mut BTreeMap<String, Arc<SourceBank>>>,
+    ) -> Result<SceneSources> {
+        let mut scenes = BTreeMap::new();
+        for key in keys {
+            let capture = |snapshot: &mut Snapshot| {
+                let (scene, bank) =
+                    resonance_content::battle_scene::document::capture(snapshot, &key)?;
+                let mut bank = bank.map(Arc::new);
+                if let Some(bank) = &mut bank {
+                    // Model-slot tracks share the resident texture namespace.
+                    super::common::inherit_textures(bank, common);
+                }
+                Ok(EncounterScene {
+                    choreography: Arc::new(scene),
+                    bank,
+                })
+            };
+            let scene = if let Some(scene) = self.common.and_then(|c| c.scenes.get(&key)) {
+                scene.clone()
+            } else if let Some(banks) = &mut warm {
+                let Some(scene) = self
+                    .snapshot
+                    .preload(&format!("common scene {key}"), capture)?
+                else {
+                    continue;
+                };
+                if let Some(bank) = &scene.bank
+                    && let Some(path) = &bank.document
+                {
+                    banks.entry(path.clone()).or_insert_with(|| bank.clone());
+                }
+                scene
+            } else {
+                capture(self.snapshot)?
+            };
+            scenes.insert(key, scene);
+        }
+        Ok(scenes)
+    }
+
+    /// Capture one ordered set. Warm-up may skip bad entries. A selected
+    /// encounter always resolves every requested action and its dependencies.
+    pub(super) fn actions(
+        &mut self,
+        keys: BTreeSet<action::Key>,
+        sounds: &mut Selection,
+        mut warm: Option<&mut BTreeSet<resonance_content::battle_voice::Sound>>,
+    ) -> Result<(super::resources::SelectedActions, ActionBanks)> {
+        let mut captured = action::Captured::default();
+        let mut captured_keys = Vec::new();
+        for key in keys {
+            let mut add = |snapshot: &mut Snapshot| {
+                captured.add(snapshot, &key, |effect| {
+                    self.common.and_then(|c| c.authored.get(effect)).cloned()
+                })
+            };
+            if let Some(cues) = &mut warm {
+                if self
+                    .snapshot
+                    .preload(&format!("common action {key}"), add)?
+                    .is_none()
+                {
+                    continue;
+                }
+                self.snapshot.library().entry(&key)?.warm_cues(cues);
+            } else {
+                add(self.snapshot)?;
+            }
+            captured_keys.push(key);
+        }
+        sounds.include_named(self.snapshot.library(), &captured.sounds)?;
+        Ok((
+            self.snapshot.catalogue()?.select(captured_keys)?,
+            captured.effects,
+        ))
+    }
+}
+
+/// One resource slot serves all its spawns, including reserves.
+pub struct EnemyInput {
+    pub resource: super::EnemyResource,
+    pub slot: u8,
+    /// Only executable rows install clips on this model. Periodic spell
+    /// releases select artwork without owning an actor animation.
+    pub actions: battle_enemy::document::Actions,
+    pub definition: battle_enemy::rules::Rules,
+    pub model: Option<battle_model::document::enemy::Captured>,
+    pub motions: model::Motions,
+    pub effects: Option<Arc<SourceBank>>,
 }
 
 /// Choreography is immutable as the captured effect bank becomes a runtime resource.
-#[derive(Clone)]
+#[derive(Clone, symphonia_script::TryMap)]
 pub struct EncounterScene<B> {
     pub choreography: Arc<resonance_content::battle_scene::Scene>,
     pub bank: B,
 }
 
-impl<B> EncounterScene<B> {
-    pub(super) fn map_bank<T>(
-        &self,
-        prepare: impl FnOnce(&B) -> Result<T>,
-    ) -> Result<EncounterScene<T>> {
-        Ok(EncounterScene {
-            choreography: self.choreography.clone(),
-            bank: prepare(&self.bank)?,
-        })
+/// Only a native costume can roll for a cosmetic weapon. A doll can
+/// retain a second body for story scenes, with its original attachments.
+pub(super) enum Outfit {
+    Costume(Option<(std::num::NonZeroU16, battle_model::Weapon)>),
+    Doll(CapturedForm),
+}
+
+pub(in crate::battle) struct CapturedForm {
+    pub rules: Arc<resonance_content::menu_data::BattleForm>,
+    pub unison: crate::battle::unison::FormTracks,
+    pub(super) weapon: Option<battle_model::Weapon>,
+    pub(super) event_body: Option<Box<(battle_model::Party, Arc<battle_rules::Character>)>>,
+}
+
+impl PartyInput {
+    pub(in crate::battle) fn form(&self) -> Option<&CapturedForm> {
+        match &self.outfit {
+            Outfit::Costume(_) => None,
+            Outfit::Doll(form) => Some(form),
+        }
     }
 }
 
-impl EncounterScene<Option<Arc<SourceBank>>> {
-    pub(super) fn capture(
-        snapshot: &mut resonance_content::library::Snapshot,
-        key: &resonance_content::battle_scene::document::Key,
-        diagnostics: &resonance_content::diagnostics::Diagnostics,
-        cancelled: &impl Fn() -> bool,
-    ) -> Result<Self> {
-        let (scene, bank) = resonance_content::battle_scene::document::capture(
-            snapshot,
-            key,
-            diagnostics,
-            cancelled,
-        )?;
-        Ok(Self {
-            choreography: Arc::new(scene),
-            bank: bank.map(Arc::new),
-        })
-    }
-}
-
-pub(super) struct PartyInput {
-    pub(super) weapon_attachment: battle_profile::WeaponAttachment,
-    pub(super) form_unison: Option<crate::battle::unison::FormTracks>,
-    pub(super) form_weapon: Option<battle_model::Weapon>,
-    pub(super) costume_weapon: Option<battle_model::Weapon>,
-    pub(super) event_body: Option<
-        Box<(
-            battle_model::Party,
-            battle_profile::ProfileBody,
-            battle_profile::WeaponAttachment,
-        )>,
-    >,
+pub(in crate::battle) struct PartyInput {
     pub character: resonance_content::characters::Key,
+    pub member: usize,
+    pub role: Option<crate::battle::party::Character>,
+    pub(super) outfit: Outfit,
     pub(super) action_profile: resonance_content::battle_rules::ProfileKey,
-    pub(super) actions: BTreeSet<resonance_content::action::Key>,
+    pub(in crate::battle) actions: BTreeSet<resonance_content::action::Key>,
+    pub(super) local_slots: action::MotionSlots,
     pub(super) weapon_models: BTreeSet<(Option<u16>, u8)>,
+    pub(super) skill_weapons: BTreeSet<u16>,
     pub position: [f32; 3],
-    pub(super) source: battle_model::Party,
-    pub(super) prepared_body: Option<Arc<super::CommonBody>>,
-    pub(super) equipment: BTreeMap<resonance_content::items::Key, EquipmentKind>,
-    pub(super) motions: BTreeMap<u16, Arc<resonance_content::animation::Motion>>,
+    pub(in crate::battle) body: Arc<super::common::Body>,
+    pub(super) equipment: Equipment,
 }
 
 impl Assets {
     /// An arte can provide different cut-ins for its spell, skill, and battle form.
-    pub fn cutins(&self) -> BTreeMap<ArteScene, &resonance_content::battle_scene::Texture> {
-        self.arte_scenes
+    pub fn cutins(&self) -> BTreeMap<ArteScene, resonance_content::battle_scene::Texture> {
+        self.scenes
+            .artes
             .iter()
-            .filter_map(|(&id, scene)| Some((id, scene.choreography.cutin.as_ref()?)))
+            .filter_map(|(&id, scene)| Some((id, scene.choreography.cutin.clone()?)))
             .collect()
     }
 
@@ -157,108 +245,19 @@ impl Assets {
         clip: u16,
         motion: resonance_content::animation::Motion,
     ) -> Result<()> {
+        use resonance_content::Required;
+
         let input = self
             .party_actors
             .get_mut(actor)
             .context("fixture motion party actor is absent")?;
-        ensure!(clip >= 100, "fixture motion must use an external slot");
-        ensure!(
-            !input.motions.contains_key(&clip),
-            "fixture motion slot is already bound"
-        );
-        motion.validate(&input.source.body.skeleton)?;
-        input.motions.insert(clip, Arc::new(motion));
+        (clip >= 100).require("fixture motion must use an external slot")?;
+        (!input.body.motions.contains_key(&clip))
+            .require("fixture motion slot is already bound")?;
+        motion.validate(&input.body.source.body.skeleton)?;
+        Arc::make_mut(&mut input.body)
+            .motions
+            .insert(clip, Arc::new(motion));
         Ok(())
     }
-}
-
-/// Retain the arte key through selection. Two aliases can share artwork while
-/// keeping independent rules, feedback, and menu identities.
-#[derive(Default)]
-pub(super) struct SelectedArtes {
-    pub actions: BTreeSet<action::Key>,
-    pub scenes: BTreeMap<ArteScene, resonance_content::battle_scene::document::Key>,
-    pub weapon_models: BTreeSet<(Option<u16>, u8)>,
-}
-
-impl SelectedArtes {
-    pub(super) fn select(
-        &mut self,
-        library: &resonance_content::library::Library,
-        catalogue: &arte::Catalogue,
-        key: &arte::document::Key,
-    ) -> Result<()> {
-        use action::{Execution, Release, WeaponModel};
-        let arte = catalogue.entries().get(key)?;
-        let action = &arte.action;
-        self.actions.insert(action.clone());
-        let definition = library.catalogue::<action::Definition>()?.get(action)?;
-        let index = u16::try_from(catalogue.entries().resolve(key)?)?;
-        match &definition.execution {
-            Execution::Technique { weapon_model, .. } => {
-                if let Some(WeaponModel::Techniques(slot)) = *weapon_model {
-                    self.weapon_models.insert((None, slot));
-                }
-                if let Some(scene) = &arte.skill {
-                    self.scenes.insert(ArteScene::Skill(index), scene.clone());
-                    // A portrait-only scene has no effect bank to attach a weapon to.
-                    if let Some(WeaponModel::Skill(slot)) = *weapon_model
-                        && library.catalogue()?.get(scene)?.effects.is_some()
-                    {
-                        self.weapon_models.insert((Some(index), slot));
-                    }
-                }
-            }
-            Execution::Cast { release } => {
-                if let Release::Scene { scene } = release.as_ref() {
-                    self.scenes.insert(ArteScene::Spell(index), scene.clone());
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn enemy(
-        &mut self,
-        library: &resonance_content::library::Library,
-        catalogue: &arte::Catalogue,
-        definition: &action::Definition,
-    ) -> Result<()> {
-        use resonance_content::battle_action::EnemyEvent;
-        if let Some(track) = definition.enemy() {
-            let mut skills = BTreeSet::from_iter(track.effect_skill());
-            for (_, event) in track.events() {
-                skills.extend(track.event_skill(event)?);
-                if let EnemyEvent::ReleaseSpell { technique, .. } = event {
-                    self.select(library, catalogue, technique)?;
-                }
-            }
-            for skill in skills {
-                let index = u16::try_from(catalogue.entries().resolve(skill)?)?;
-                let scene = catalogue
-                    .entries()
-                    .get(skill)?
-                    .skill
-                    .as_ref()
-                    .with_context(|| format!("missing skill artwork for {skill}"))?;
-                self.scenes.insert(ArteScene::Skill(index), scene.clone());
-            }
-        }
-        Ok(())
-    }
-}
-
-pub(super) fn learned_actions<'a>(
-    library: &resonance_content::library::Library,
-    catalogue: &arte::Catalogue,
-    characters: impl IntoIterator<Item = &'a resonance_content::characters::Key>,
-) -> Result<SelectedArtes> {
-    let mut learned = SelectedArtes::default();
-    for character in characters {
-        for key in catalogue.learned_by(character)? {
-            learned.select(library, catalogue, key)?;
-        }
-    }
-    Ok(learned)
 }

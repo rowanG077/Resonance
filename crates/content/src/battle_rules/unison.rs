@@ -1,4 +1,5 @@
 //! Team recipes use ordinary character, arte, action and scene identities.
+use crate::prelude::*;
 use crate::{
     action::{self, Execution as Action},
     arte::{self, document::Key},
@@ -7,53 +8,40 @@ use crate::{
     resources::{NativeBindings, property},
     sound,
 };
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
 
 pub const MATCHING: &str = "bindings/unison-artes.jsonc";
 pub type NativeMatching = NativeBindings<arte::document::Entry>;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse(placements), strict)]
 pub struct Unison {
     pub host: Host,
     pub members: BTreeMap<characters::Key, Member>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub placements: BTreeMap<Key, Placement>,
     pub combinations: Vec<Combination>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Member {
     pub opener: action::Key,
     /// The team-attack owner can wait longer than the shared action track.
     pub contact_ticks: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice: Option<sound::Key>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse(altitude, draw_resolved_start), omit_none, strict)]
 pub struct Placement {
     /// Only aliases need to name a different recipe ingredient.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matches: Option<Key>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub altitude: u32,
     pub distance: u16,
     pub duration: u16,
     /// Draw both partners at their adjusted spacing on the first frame of a combination.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub draw_resolved_start: bool,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse(camera_pitch), strict)]
 pub struct Combination {
     pub name: String,
     pub scene: crate::battle_scene::document::Key,
     pub recipes: Vec<[Key; 2]>,
     pub duration: u16,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub camera_pitch: f32,
     pub execution: Execution<sound::Key>,
 }
@@ -80,26 +68,18 @@ impl Unison {
 
     pub fn validate(&self) -> Result<()> {
         self.host.validate()?;
-        ensure!(
-            self.combinations.len() <= u8::MAX as usize,
-            "too many Unison recipes"
-        );
+        (self.combinations.len() <= u8::MAX as usize).require("too many Unison recipes")?;
         for (owner, member) in &self.members {
-            ensure!(
-                member.contact_ticks > 0,
-                "Unison opener for {owner} has no contact interval"
-            );
+            (member.contact_ticks > 0)
+                .require_with(|| format!("Unison opener for {owner} has no contact interval"))?;
         }
         let mut names = BTreeSet::new();
         for (index, row) in self.combinations.iter().enumerate() {
-            ensure!(
-                !row.name.is_empty()
-                    && names.insert(&row.name)
-                    && row.duration > 0
-                    && row.camera_pitch.is_finite(),
-                "invalid Unison recipe {}",
-                row.name
-            );
+            (!row.name.is_empty()
+                && names.insert(&row.name)
+                && row.duration > 0
+                && row.camera_pitch.is_finite())
+            .require_with(|| format!("invalid Unison recipe {}", row.name))?;
             row.execution
                 .validate_at(&format!(r#"$["combinations"][{index}]["execution"]"#))?;
         }
@@ -113,18 +93,16 @@ impl Unison {
         let actions = library.catalogue::<action::Definition>()?;
         for (owner, member) in &self.members {
             let action = actions.get(&member.opener)?;
-            ensure!(
-                matches!(
-                    action.execution,
-                    Action::Martial(_) | Action::Normal { .. } | Action::Opener { .. }
-                ),
-                "Unison member {owner} requires an opener, normal or martial action"
-            );
+            matches!(
+                action.execution,
+                Action::Martial(_) | Action::Normal { .. } | Action::Opener { .. }
+            )
+            .require_with(|| {
+                format!("Unison member {owner} requires an opener, normal or martial action")
+            })?;
         }
         for (index, row) in self.combinations.iter().enumerate() {
-            let scene = library
-                .catalogue::<crate::battle_scene::document::Definition>()?
-                .get(&row.scene)?;
+            let scene = library.entry(&row.scene)?;
             for (role_index, role) in row.execution.roles.iter().enumerate() {
                 let path =
                     format!(r#"$["combinations"][{index}]["execution"]["roles"][{role_index}]"#);
@@ -155,11 +133,9 @@ impl Unison {
                 if let Some(phase) = role.form_phase {
                     check(r#"["form_phase"]"#, phase)?;
                 }
-                ensure!(
-                    role.temporary_weapons.is_none() || scene.weapon.is_some(),
-                    "Unison recipe {} requires a scene weapon",
-                    row.name
-                );
+                (role.temporary_weapons.is_none() || scene.weapon.is_some()).require_with(
+                    || format!("Unison recipe {} requires a scene weapon", row.name),
+                )?;
             }
         }
         Ok(())

@@ -1,25 +1,24 @@
-use crate::{ActorId, Battle, BattlePhase, BattleResult, Cue, Locomotion, Side, state::ActorTask};
-use anyhow::{Context, Result};
+//! Party escape and enemy departure share a stride and its animation.
+use crate::prelude::*;
+use crate::{
+    BattlePhase, BattleResult,
+    Locomotion::Run,
+    control::{RUN_BLEND_TICKS, face},
+    distance::{normalize, planar_delta},
+    mobility::Mobility::{Breakfall, Jump},
+};
 
 /// Living enemy departures finish outside the ordinary arena constraint.
 const ENEMY_DEPARTURE_RADIUS: f32 = 900.;
 
-fn away_from(owner: &crate::Actor, target: [f32; 3]) -> [f32; 3] {
-    let direction = crate::distance::normalize([
-        owner.position[0] - target[0],
-        0.,
-        owner.position[2] - target[2],
-    ]);
-    if direction != [0.; 3] {
-        return direction;
+fn away_from(owner: &Actor, target: [f32; 3]) -> [f32; 3] {
+    let away = normalize(planar_delta(owner.position, target));
+    if away != [0.; 3] {
+        return away;
     }
-    let direction =
-        crate::distance::normalize([-owner.facing_direction[0], 0., -owner.facing_direction[2]]);
-    if direction == [0.; 3] {
-        [1., 0., 0.]
-    } else {
-        direction
-    }
+    let [x, _, z] = owner.facing_direction;
+    let back = normalize([-x, 0., -z]);
+    if back == [0.; 3] { [1., 0., 0.] } else { back }
 }
 
 impl Battle {
@@ -34,172 +33,124 @@ impl Battle {
 
     pub(crate) fn escape_jump_commands(&self, actor: ActorId) -> bool {
         self.ordinary_escape_ending()
-            && self.actors[actor.index()].side == Side::Party
+            && self.party_member(actor)
             && matches!(
-                self.runtime[actor.index()].task().mobility(),
-                Some(
-                    crate::mobility::Mobility::Jump { launched: true }
-                        | crate::mobility::Mobility::Breakfall
-                )
+                self.runtime[actor].task().mobility(),
+                Some(Jump | Breakfall)
             )
     }
 
-    /// Ordinary Escape lets the actor's current work reach idle before departure.
-    /// Ordinary approaches can leave immediately; a committed jump command finishes admission.
-    pub(crate) fn advance_escape_actor(&mut self, actor: ActorId, cues: &mut Vec<Cue>) -> bool {
-        let index = actor.index();
-        if !self.escape_ending_phase()
-            || self.actors[index].side != Side::Party
-            || !self.actors[index].available()
-        {
+    /// Ordinary escape keeps active work, including jumps with pending
+    /// commands. Forced escape interrupts it immediately.
+    pub(crate) fn advance_escape_actor(&mut self, actor: ActorId) -> bool {
+        let owner = &self.actors[actor];
+        if !self.escape_ending_phase() || owner.side != Side::Party || !owner.available() {
             return false;
         }
-        // Ordinary escape preserves active work until it finishes.
-        // Forced escape can interrupt it immediately.
+        let task = self.runtime[actor].task();
+        let free = matches!(
+            task,
+            ActorTask::None
+                | ActorTask::EnteringGuard
+                | ActorTask::Approach(_)
+                | ActorTask::Returning(_)
+                | ActorTask::Escaping
+        );
         if self.departure_reason() == Some(crate::DepartureReason::Escape)
-            && (self.jump_approach(index)
-                || !matches!(
-                    self.runtime[index].task(),
-                    ActorTask::None
-                        | ActorTask::EnteringGuard
-                        | ActorTask::Approach(_)
-                        | ActorTask::Returning(_)
-                        | ActorTask::Escaping
-                ))
+            && (!free || self.jump_approach(actor))
         {
             return false;
         }
-        let Some(definition) = &self.prepared.actor_setup[index].control else {
+        let Some(control) = &self.prepared.actor_setup[actor].control else {
             return false;
         };
-        let (run_speed, turn_ticks, motion) = (
-            definition.run_speed,
-            definition.turn_ticks,
-            definition.motions.map(|motions| motions.run),
-        );
-        if !matches!(self.runtime[index].task(), ActorTask::Escaping) {
-            let owner = &self.actors[index];
-            let target = self.target(actor).map_or(owner.position, |target| {
-                self.actors[target.index()].position
-            });
+        let speed = control.run_speed;
+        let step = control.turn_step();
+        let motion = control.motions.map(|m| m.run);
+        if !matches!(task, ActorTask::Escaping) {
+            let target = self
+                .target(actor)
+                .map_or(owner.position, |id| self.actors[id].position);
             let direction = away_from(owner, target);
             self.cancel_pending_item(actor);
             self.clear_technique_command(actor);
-            self.interrupt_actor(actor, cues);
+            self.interrupt_actor(actor);
             self.enter_idle(actor);
-            self.set_task(index, ActorTask::Escaping);
-            let owner = &mut self.actors[index];
-            owner.movement.locomotion = Locomotion::Run;
-            owner.movement.direction = direction;
+            self.set_task(actor, ActorTask::Escaping);
+            let m = &mut self.actors[actor].movement;
+            m.locomotion = Run;
+            m.direction = direction;
         }
-        self.advance_departure_movement(actor, run_speed, turn_ticks, motion);
+        self.departure_stride(actor, speed, step, motion);
         true
     }
 
-    fn begin_enemy_departure(&mut self, actor: ActorId, target: ActorId) -> Result<()> {
-        let index = actor.index();
-        let definition = self.enemy_decision(actor)?;
-        let (motion, turn_ticks) = (definition.run_motion, definition.turn_ticks);
-        let direction = away_from(&self.actors[index], self.actors[target.index()].position);
-        let owner = &mut self.actors[index];
-        owner.guard.active = false;
-        owner.guard.recovery = 0;
-        owner.movement.locomotion = Locomotion::Run;
-        owner.movement.direction = direction;
-        crate::control::face(owner, direction, 180. / f32::from(turn_ticks));
-        owner.movement.forward = 0.;
-        owner.movement.steering.leaving_arena = true;
-        let rate = owner.motion_rate(0.5, owner.conditions.effective());
-        self.request_pose(
-            actor,
-            motion,
-            crate::Pose {
-                rate,
-                repeat: true,
-                blend: crate::control::RUN_BLEND_TICKS,
-                ..Default::default()
-            },
-        );
-        Ok(())
-    }
-
     /// The selected row owns this actor's movement, independently of party escape.
-    pub(crate) fn advance_enemy_departure(
-        &mut self,
-        actor: ActorId,
-        cues: &mut Vec<Cue>,
-    ) -> Result<bool> {
-        let index = actor.index();
-        let Some((&id, sequence)) = self.runtime[index].task().action() else {
+    pub(crate) fn advance_enemy_departure(&mut self, actor: ActorId) -> Result<bool> {
+        let Some(s) = self.runtime[actor].task().action() else {
             return Ok(false);
         };
-        if !matches!(sequence.execution, crate::action::Execution::LeavingArena) {
+        let id = s.id;
+        if !matches!(s.execution, crate::action::Execution::LeavingArena) {
             return Ok(false);
         }
-        if self.actors[index].hit_stop != 0 {
+        let owner = &self.actors[actor];
+        if owner.hit_stop != 0 {
             return Ok(true);
         }
-        if !self.actors[index].movement.steering.leaving_arena {
-            // Resolve the direction after earlier actors have completed this visit.
-            let target = sequence.target;
-            self.begin_enemy_departure(actor, target)?;
+        let start = !owner.movement.steering.leaving_arena;
+        let definition = if start {
+            self.enemy_decision(actor)?
+        } else {
+            self.prepared.actor_setup[actor]
+                .enemy_decision
+                .as_ref()
+                .context("departing enemy has no movement profile")?
+        };
+        let motion = definition.run_motion;
+        let step = 180. / f32::from(definition.turn_ticks);
+        if start {
+            // Resolve the direction after earlier actors completed this visit.
+            let direction = away_from(owner, self.actors[s.target].position);
+            let owner = &mut self.actors[actor];
+            owner.guard.active = false;
+            owner.guard.recovery = 0;
+            owner.movement.locomotion = Run;
+            owner.movement.direction = direction;
+            face(owner, direction, step);
+            owner.movement.forward = 0.;
+            owner.movement.steering.leaving_arena = true;
+            self.movement_pose(actor, motion, 0.5, RUN_BLEND_TICKS, true);
             return Ok(true);
         }
-        let definition = self.prepared.actor_setup[index]
-            .enemy_decision
-            .as_ref()
-            .context("departing enemy has no movement profile")?;
-        self.advance_departure_movement(
-            actor,
-            definition.walk_speed,
-            definition.turn_ticks,
-            definition.run_motion,
-        );
-        if let Some((_, sequence)) = self.runtime[index].action_mut() {
-            sequence.age += 1;
+        self.departure_stride(actor, definition.walk_speed, step, motion);
+        if let Some(s) = self.runtime[actor].action_mut() {
+            s.age += 1;
         }
-        let position = self.actors[index].position;
-        if position[0].hypot(position[2]) >= ENEMY_DEPARTURE_RADIUS {
-            self.actors[index].availability = crate::ActorAvailability::Absent;
+        let [x, _, z] = self.actors[actor].position;
+        if x.hypot(z) >= ENEMY_DEPARTURE_RADIUS {
+            self.actors[actor].availability = crate::ActorAvailability::Absent;
             self.ledger.exclude_reward(actor);
-            self.set_task(index, ActorTask::None);
-            cues.push(Cue::Completed { action: id });
+            self.set_task(actor, ActorTask::None);
+            self.cues.push(Cue::Completed { action: id });
         }
         Ok(true)
     }
 
-    fn advance_departure_movement(
+    fn departure_stride(
         &mut self,
         actor: ActorId,
         speed: f32,
-        turn_ticks: u8,
+        step: f32,
         motion: Option<crate::MotionBinding>,
     ) {
-        let index = actor.index();
-        let owner = &mut self.actors[index];
-        let conditions = owner.conditions.effective();
-        let speed = owner.run_limit(speed, conditions);
-        let rate = owner.motion_rate(0.5, conditions);
-        let direction = owner.movement.direction;
-        crate::control::face(owner, direction, 180. / f32::from(turn_ticks));
-        owner.movement.forward =
-            (owner.movement.forward + crate::movement::RUN_ACCELERATION).min(speed);
+        let owner = &mut self.actors[actor];
+        face(owner, owner.movement.direction, step);
+        owner.accelerate(speed);
         owner.movement.integrate(&mut owner.position);
-        self.advance_hover(index, true);
-
-        self.request_pose(
-            actor,
-            motion,
-            crate::Pose {
-                rate,
-                repeat: true,
-                blend: 0,
-                restart: false,
-                ..Default::default()
-            },
-        );
+        self.advance_hover(actor, true);
+        self.movement_pose(actor, motion, 0.5, 0, false);
     }
 }
-
 #[cfg(test)]
 mod tests;

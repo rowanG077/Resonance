@@ -1,13 +1,20 @@
 //! Desktop presentation for the high-level title controller.
 
+/// Shared scene inputs and diagnostics. Keep the renderer and Bevy imports explicit.
+mod prelude {
+    pub(crate) use resonance_content::{Required, diagnostics::Diagnostics, library::Library};
+    pub(crate) use std::{
+        collections::{BTreeMap, BTreeSet},
+        path::{Path, PathBuf},
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+}
+
 use crate::native::DistanceFog;
 /// Time a scope for `RESONANCE_PREPARATION_TRACE`. Expands to nothing outside
 /// trace-enabled test builds. A named span ends at `profile_span!(end name)`.
 macro_rules! profile_span {
-    ($label:literal) => {
-        #[cfg(all(test, feature = "preparation-trace"))]
-        let _profile = crate::preparation_profile::Span::new($label);
-    };
     ($name:ident = $label:literal) => {
         #[cfg(all(test, feature = "preparation-trace"))]
         let $name = crate::preparation_profile::Span::new($label);
@@ -16,28 +23,33 @@ macro_rules! profile_span {
         #[cfg(all(test, feature = "preparation-trace"))]
         drop($name);
     };
+    ($label:expr) => {
+        #[cfg(all(test, feature = "preparation-trace"))]
+        let _profile = crate::preparation_profile::Span::new($label);
+    };
 }
 
 mod diagnostics;
 pub use diagnostics::{crash_context, write_crash_context_to};
+#[cfg(test)]
+#[path = "../../game/tests/common/battle_frame.rs"]
+mod battle_frame;
 #[cfg(test)]
 #[path = "../../game/tests/common/field_menu.rs"]
 mod menu_fixture;
 #[cfg(test)]
 mod test_support;
 #[global_allocator]
-static ALLOCATOR: resonance_simulation_memory::Allocator = resonance_simulation_memory::Allocator;
+static ALLOCATOR: resonance_game::simulation_memory::Allocator =
+    resonance_game::simulation_memory::Allocator;
 
 use anyhow::{Context as ContextExt, Result};
 #[cfg(test)]
 use bevy::render::render_resource::TextureFormat;
 use bevy::{
-    camera::{RenderTarget, ScalingMode, visibility::RenderLayers},
-    prelude::*,
-    render::render_resource::TextureUsages,
-    window::ExitCondition,
+    camera::RenderTarget, prelude::*, render::render_resource::TextureUsages, window::ExitCondition,
 };
-use resonance_content::{HEIGHT, TitleAssets, WIDTH};
+use resonance_content::{HEIGHT, Required, TitleAssets, WIDTH};
 use resonance_game::clock::PresentationClock;
 use resonance_game::{DirectionRepeat, MenuInput, TitleSession};
 use std::{
@@ -73,7 +85,7 @@ mod preparation_profile;
 mod renderer;
 mod transition_metrics;
 pub use native::{MeshMaterial2d, MeshMaterial3d, set_display_targets};
-pub use renderer::render_plugins;
+pub use renderer::{FrameShaders, render_plugins};
 mod testing;
 pub use display::Resolution;
 mod choice_cursor;
@@ -91,14 +103,12 @@ pub use field_audio::record_field_audio;
 mod field_audit;
 mod field_events;
 pub use field_events::check_field_events;
-mod field_capture;
 mod field_dissolve;
 mod field_effects;
 mod field_model_particles;
 mod field_pose;
 mod field_probe;
 mod field_refraction;
-mod field_rumble;
 mod field_ui;
 pub use field_ui::preview_skit;
 mod field_weapons;
@@ -110,9 +120,7 @@ mod game_over;
 pub(crate) mod glow;
 mod materials;
 mod texture;
-pub use materials::{
-    TitleOutput, TitleSurface, TitleText, install_output_materials, install_surface_material,
-};
+pub use materials::{TitleOutput, TitleSurface, TitleText, install_surface_material};
 mod menu_backdrop;
 mod menu_scene;
 mod model_preview;
@@ -124,16 +132,12 @@ pub use overworld::{Probe as OverworldProbe, capture_overworld};
 mod saves;
 pub use saves::{
     CheckpointRecordingOptions, CheckpointReplay, SaveOptions, prepare_checkpoint_fixture,
-    prepare_overworld_test_fixture, record_battle, record_checkpoint, record_checkpoint_window,
-    record_new_game, run_menu_probe, run_overworld_field_probe, run_title_load_probe,
+    prepare_overworld_test_fixture, run_menu_probe, run_overworld_field_probe,
+    run_title_load_probe,
 };
-mod new_game_capture;
 mod performance;
 mod secondary_motion;
-pub use performance::{
-    PerformanceOptions, ScenarioBenchmark, run_frame_benchmark, run_movie_probe,
-    run_offscreen_benchmark, run_offscreen_title, run_window_benchmark, run_window_probe,
-};
+pub use performance::{PerformanceOptions, PerformanceProbe, run_movie_probe};
 mod playthrough;
 mod scene;
 mod screenshot;
@@ -147,13 +151,13 @@ pub use field_view::{
 pub use field_probe::{FieldCapture, capture_field, capture_field_sequence};
 mod timing;
 mod title_field;
-use audio::{GameAudio, PlaybackAssets};
+use audio::PlaybackAssets;
 use audio_output::Player as AudioPlayer;
 use scene::{FieldAssets, animate_field, prepare_field, update_materials};
 #[derive(Resource)]
 struct PendingAudio(Option<PlaybackAssets>);
 
-#[derive(Resource, Clone)]
+#[derive(Resource, Clone, Default)]
 pub struct RunOptions {
     /// Force next-tick smoothing on, overriding the saved preference.
     /// Deterministic captures always disable it.
@@ -179,6 +183,28 @@ pub struct RunOptions {
     pub record_title_ticks: u32,
 }
 impl RunOptions {
+    /// Device-free audio and strict content checks shared by diagnostic runs.
+    fn probe(root: &std::path::Path) -> Self {
+        Self {
+            assets: root.into(),
+            silent: true,
+            paranoid: true,
+            record_title_ticks: 1000,
+            ..default()
+        }
+    }
+
+    fn scenario(root: &std::path::Path, saves: SaveOptions, capture: Option<PathBuf>) -> Self {
+        Self {
+            reveal: saves.load.is_none(),
+            saves,
+            capture,
+            skip_intro: true,
+            record_title_ticks: 0,
+            ..Self::probe(root)
+        }
+    }
+
     fn headless(&self) -> bool {
         self.capture.is_some() || self.record_playthrough.is_some()
     }
@@ -201,31 +227,38 @@ struct Clock(PresentationClock);
 struct TitleActive;
 #[derive(Resource)]
 struct Events(resonance_events::EventRuntime);
-#[derive(Resource)]
+
+/// Immutable slot order from the authored artwork. The paint program and the
+/// render entities reference this same table even after language replacement.
+#[derive(Resource, Default)]
 struct Art {
-    manifest: TitleAssets,
-    images: Vec<TitleImage>,
-}
-#[derive(Clone, Default)]
-struct TitleImage {
-    handle: Handle<Image>,
-    size: [u32; 2],
+    slots: Vec<resonance_game::menu::script::paint::query::TitleSlot>,
+    images: Vec<Handle<Image>>,
 }
 #[derive(Component)]
-struct TitleQuad {
-    index: usize,
-    row: Option<usize>,
-    selected_index: Option<usize>,
-    top: f32,
-}
+struct TitleQuad(usize);
 
 impl Art {
-    fn textures(
-        manifest: &TitleAssets,
-    ) -> impl Iterator<Item = &resonance_content::font::UiTexture> {
-        manifest
-            .iter()
-            .flat_map(|art| std::iter::once(&art.image).chain(art.selected_image.iter()))
+    fn new(manifest: &TitleAssets, images: Vec<Handle<Image>>) -> Self {
+        use resonance_game::menu::script::paint::query::TitleSlot;
+        let mut index = 0;
+        let mut slots = Vec::with_capacity(manifest.len());
+        for art in manifest {
+            let selected = index + i32::from(art.selected_image.is_some());
+            slots.push(TitleSlot {
+                count: manifest.len() as i32,
+                row: art.choice.map_or(-1, |choice| choice.row() as i32),
+                top: art.top,
+                images: [index, selected],
+                sizes: [
+                    &art.image,
+                    art.selected_image.as_ref().unwrap_or(&art.image),
+                ]
+                .map(|texture| [texture.width as f32, texture.height as f32]),
+            });
+            index = selected + 1;
+        }
+        Self { slots, images }
     }
 
     fn quads(
@@ -233,27 +266,21 @@ impl Art {
         mesh: Handle<Mesh>,
         text: &mut Assets<TitleText>,
     ) -> Vec<(Mesh2d, MeshMaterial2d<TitleText>, Transform, TitleQuad)> {
-        let mut quads = Vec::with_capacity(self.manifest.len());
-        let mut index = 0;
-        for artwork in &self.manifest {
-            let selected_index = artwork.selected_image.as_ref().map(|_| index + 1);
-            quads.push((
-                Mesh2d(mesh.clone()),
-                MeshMaterial2d(text.add(TitleText {
-                    source: self.images[index].handle.clone(),
-                    opacity_pulse: Vec4::ZERO,
-                })),
-                Transform::from_xyz(0., 0., 1.),
-                TitleQuad {
-                    index,
-                    row: artwork.choice.map(|choice| choice.row()),
-                    selected_index,
-                    top: artwork.top,
-                },
-            ));
-            index += 1 + usize::from(selected_index.is_some());
-        }
-        quads
+        self.slots
+            .iter()
+            .enumerate()
+            .map(|(index, slot)| {
+                (
+                    Mesh2d(mesh.clone()),
+                    MeshMaterial2d(text.add(TitleText {
+                        source: self.images[slot.images[0] as usize].clone(),
+                        opacity_pulse: Vec4::ZERO,
+                    })),
+                    Transform::from_xyz(0., 0., 1.),
+                    TitleQuad(index),
+                )
+            })
+            .collect()
     }
 }
 
@@ -268,7 +295,7 @@ struct FieldCamera;
 #[derive(Component)]
 struct FieldOverlayCamera;
 type FieldCameraFilter = Or<(With<FieldCamera>, With<FieldOverlayCamera>)>;
-#[derive(Resource, Default, Clone)]
+#[derive(Default, Clone)]
 struct PendingInput {
     held: MenuInput,
     pressed: MenuInput,
@@ -277,19 +304,41 @@ struct PendingInput {
 }
 
 impl PendingInput {
-    fn record_replay(&mut self, replay: &resonance_game::replay::TitleReplay, tick: u32) {
-        let held = replay.held(tick);
-        self.pressed = MenuInput {
-            up: held.up && !self.held.up,
-            down: held.down && !self.held.down,
-            accept: held.accept && !self.held.accept,
-            reveal: (held.up && !self.held.up)
-                || (held.down && !self.held.down)
-                || (held.accept && !self.held.accept),
+    fn reset_edges(&mut self) {
+        *self = Self {
+            held: self.held,
+            ..default()
         };
-        self.held = held;
     }
 
+    /// Hardware may pulse between two fixed ticks. A replay specifies only
+    /// held states and replaces the previous sample on each tick.
+    fn sample(&mut self, held: MenuInput, edges: MenuInput) {
+        let previous = std::mem::replace(&mut self.held, held);
+        let pressed = &mut self.pressed;
+        pressed.up |= edges.up || held.up && !previous.up;
+        pressed.down |= edges.down || held.down && !previous.down;
+        pressed.accept |= edges.accept || held.accept && !previous.accept;
+        pressed.reveal |= pressed.up || pressed.down || pressed.accept;
+    }
+
+    fn gather(&mut self, physical: &input::PhysicalState, map: &resonance_content::input::Keymap) {
+        use input::PhysicalState;
+        use resonance_content::input::StandardAction::*;
+        let sample = |test: fn(&PhysicalState, &_, _) -> bool| {
+            let active = |a, b| test(physical, map, a) || test(physical, map, b);
+            let up = active(MoveUp, OrderUp);
+            let down = active(MoveDown, OrderCancel);
+            let accept = active(Confirm, Start);
+            MenuInput {
+                up,
+                down,
+                accept,
+                reveal: up || down || accept,
+            }
+        };
+        self.sample(sample(PhysicalState::down), sample(PhysicalState::edge));
+    }
     fn consume(&mut self, clock: PresentationClock) -> MenuInput {
         let pressed = std::mem::take(&mut self.pressed);
         MenuInput {
@@ -303,15 +352,7 @@ impl PendingInput {
     }
 }
 
-pub fn run(options: RunOptions) -> Result<()> {
-    run_with_performance(options, PerformanceOptions::default())
-}
-
-pub fn run_with_performance(options: RunOptions, performance: PerformanceOptions) -> Result<()> {
-    run_with_display(options, performance, None)
-}
-
-pub fn run_with_display(
+pub fn run(
     options: RunOptions,
     performance: PerformanceOptions,
     resolution: Option<Resolution>,
@@ -324,10 +365,8 @@ pub fn run_with_display(
     info!(
         "Starting presentation; headless={headless}, checkpoint={checkpoint:?}, resolution={resolution:?}"
     );
-    anyhow::ensure!(
-        !headless || resolution.unwrap_or_default() == Resolution::default(),
-        "oracle recordings require native resolution"
-    );
+    (!headless || resolution.unwrap_or_default() == Resolution::default())
+        .require("oracle recordings require native resolution")?;
     let (mut app, recording) = build_app(options, DisplaySource::Player(resolution))
         .context("initializing game presentation")?;
     performance::install(&mut app, performance, headless)
@@ -346,6 +385,25 @@ pub fn run_with_display(
         }
     };
     failures.finish(result)
+}
+
+/// Drive asynchronous plugin initialization before starting a manual frame loop.
+fn finish_plugins(
+    app: &mut App,
+    seconds: u64,
+    timeout: &str,
+    configure: impl FnOnce(&mut App),
+) -> Result<()> {
+    let began = Instant::now();
+    while app.plugins_state() == bevy::app::PluginsState::Adding {
+        (began.elapsed().as_secs() < seconds).require_with(|| format!("{timeout}"))?;
+        bevy::tasks::tick_global_task_pools_on_main_thread();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    configure(app);
+    app.finish();
+    app.cleanup();
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -368,10 +426,8 @@ fn build_app(
     display_source: DisplaySource,
 ) -> Result<(App, Option<PathBuf>)> {
     let diagnostics = resonance_content::diagnostics::Diagnostics::new(options.paranoid);
-    anyhow::ensure!(
-        options.capture_at.is_none() || options.capture.is_some(),
-        "capture target requires an output path"
-    );
+    (options.capture_at.is_none() || options.capture.is_some())
+        .require("capture target requires an output path")?;
     options.skip_intro |= options.saves.load.is_some()
         || options.replay.is_some()
         || matches!(options.capture_at, Some(CaptureAt::TitleTick(_)));
@@ -416,10 +472,7 @@ fn build_app(
         }
         DisplaySource::Player(override_size) => {
             let mut preferences = app.world_mut().resource_mut::<config::Preferences>();
-            let size = override_size.unwrap_or(Resolution {
-                width: preferences.settings.resolution[0],
-                height: preferences.settings.resolution[1],
-            });
+            let size = override_size.unwrap_or_else(|| preferences.settings.resolution.into());
             preferences.settings.resolution = [size.width, size.height];
             preferences
                 .settings
@@ -474,7 +527,7 @@ fn build_app(
         .insert_resource(options)
         .insert_resource(Clock(initial_clock))
         .insert_resource(Replay(replay))
-        .init_resource::<PendingInput>()
+        .init_resource::<crate::input::Controls>()
         .init_resource::<FieldAssets>()
         .init_resource::<scene::SampledImages>()
         .init_resource::<timing::Ready>()
@@ -483,30 +536,13 @@ fn build_app(
         ))
         .insert_resource(ClearColor(Color::BLACK))
         .add_plugins(plugins)
-        .add_plugins(materials::install_output_materials)
         .add_plugins(materials::install_surface_material)
-        .add_plugins(glow::install)
         .add_plugins(field_view::FieldPlugin)
         .add_plugins(overworld::OverworldPlugin)
-        .init_asset::<GameAudio>()
-        .init_asset::<field_audio::FieldSource>()
         .init_resource::<audio::MenuSounds>()
-        .init_asset::<movie::MovieAudio>()
         .add_systems(
             PreUpdate,
-            (
-                gather_input
-                    .run_if(|state: loading::Transitions| !state.loading_assets())
-                    .run_if(not(resource_exists::<saves::ScenarioInput>)),
-                field_audio::acknowledge,
-            )
-                .after(bevy::input::InputSystems),
-        )
-        .add_systems(
-            FixedPreUpdate,
-            gather_input
-                .after(bevy::input::InputSystems)
-                .run_if(resource_exists::<saves::ScenarioInput>),
+            field_audio::acknowledge.after(bevy::input::InputSystems),
         )
         .add_systems(
             FixedPostUpdate,
@@ -522,14 +558,16 @@ fn build_app(
         .add_systems(
             FixedUpdate,
             (
-                timing::advance_clock,
-                boot::advance,
+                (timing::advance_clock, boot::advance)
+                    .chain()
+                    .in_set(timing::Tick::Clock),
                 advance
-                    .before(field_view::advance_live)
+                    .in_set(timing::Tick::Title)
                     .run_if(not(resource_exists::<new_game::Request>)),
-                new_game::advance.run_if(battle::field_running),
+                new_game::advance
+                    .in_set(timing::Tick::Movie)
+                    .run_if(battle::field_running),
             )
-                .chain()
                 .run_if(resource_exists::<title_field::Scene>)
                 .run_if(not(resource_exists::<language::Pending>)),
         )
@@ -537,17 +575,17 @@ fn build_app(
             Update,
             (
                 saves::update,
-                new_game::enter,
                 new_game::skip_test_battles,
                 (
-                    new_game::transition.run_if(battle::field_running),
+                    new_game::transition.run_if(
+                        battle::field_running.or_else(resource_exists::<new_game::Request>),
+                    ),
                     session_screen::update,
                 )
                     .chain(),
                 prepare_field,
                 update_materials,
                 animate_field,
-                skin_bounds,
                 field_camera,
                 glow::update,
                 timing::prepare,
@@ -589,6 +627,8 @@ fn build_app(
     session_screen::install(&mut app);
     credits::install(&mut app);
     input::install(&mut app);
+    timing::order(&mut app);
+    input::install_players(&mut app);
     display::install(&mut app);
     testing::install(&mut app);
     if offscreen {
@@ -663,11 +703,11 @@ fn setup(
         &mut commands,
         &mut meshes,
         &mut outputs,
-        Camera {
+        Some(Camera {
             order: -1,
             clear_color: ClearColorConfig::Custom(Color::BLACK),
             ..default()
-        },
+        }),
     );
     commands.entity(quad).insert(display::OutputQuad);
     commands.entity(camera).insert(display::OutputCamera);
@@ -678,8 +718,7 @@ fn setup(
 fn setup_title(
     mut commands: Commands,
     server: Res<AssetServer>,
-    mut art: ResMut<Art>,
-    scene: Res<title_field::Scene>,
+    mut scene: ResMut<title_field::Scene>,
     events: Res<Events>,
     mut images: ResMut<Assets<Image>>,
     mut field: ResMut<FieldAssets>,
@@ -693,29 +732,40 @@ fn setup_title(
     let source = targets.source.clone();
     let size = display.0;
     targets.spawn_overlay(&mut commands, -3);
-    movie::setup(
+    let quad = meshes.add(Rectangle::new(1., 1.));
+    let mut artwork = |source, opacity_pulse| {
+        (
+            Mesh2d(quad.clone()),
+            MeshMaterial2d(text.add(TitleText {
+                source,
+                opacity_pulse,
+            })),
+        )
+    };
+    let (image, scale) = movie.surface(&mut images, size);
+    targets.intro(
         &mut commands,
-        &mut images,
-        &mut meshes,
-        &mut text,
-        &mut movie,
-        source.clone(),
-        size,
+        3,
+        false,
+        (movie::MovieSurface, artwork(image, Vec4::X), scale),
+        movie::MovieCamera,
     );
-    boot::setup(
-        &mut commands,
-        &server,
-        &mut meshes,
-        &mut text,
-        &mut boot,
-        source.clone(),
-    );
-    art.images = Art::textures(&art.manifest)
-        .map(|image| TitleImage {
-            handle: server.load(image.path.clone()),
-            size: [image.width, image.height],
-        })
+    if let Some(image) = boot.load(&server) {
+        targets.intro(
+            &mut commands,
+            4,
+            true,
+            (boot::LogoQuad, artwork(image, Vec4::ZERO)),
+            boot::BootCamera,
+        );
+    }
+    let manifest = std::mem::take(&mut scene.art);
+    let handles = manifest
+        .iter()
+        .flat_map(|art| art.images())
+        .map(|path| server.load(path.to_owned()))
         .collect();
+    let art = Art::new(&manifest, handles);
     commands.spawn((
         Camera3d {
             depth_texture_usages: (TextureUsages::RENDER_ATTACHMENT
@@ -733,16 +783,15 @@ fn setup_title(
         FieldCamera,
     ));
     field.load(&scene.assets, &events.0, &server, &mut commands);
-    let quad = meshes.add(Rectangle::new(1., 1.));
     commands.spawn_batch(art.quads(quad, &mut text));
+    commands.insert_resource(art);
 }
 
-#[allow(clippy::too_many_arguments)] // Readiness, movie handoff, and audio asset ownership.
+#[allow(clippy::too_many_arguments)] // Readiness, movie handoff, and audio ownership.
 fn start_audio(
     options: Res<RunOptions>,
     mut commands: Commands,
     mut music: ResMut<PendingAudio>,
-    mut assets: ResMut<Assets<GameAudio>>,
     mut sounds: ResMut<audio::MenuSounds>,
     ready: Res<timing::Ready>,
     movie: Res<movie::Playback>,
@@ -756,26 +805,7 @@ fn start_audio(
     if let Some(music) = music.0.take() {
         let (source, control) = music.session(!options.skip_intro);
         sounds.control = Some(control);
-        commands.spawn(AudioPlayer(assets.add(source)));
-    }
-}
-
-fn skin_bounds(
-    mut commands: Commands,
-    meshes: Query<
-        Entity,
-        (
-            With<bevy::mesh::skinning::SkinnedMesh>,
-            Without<bevy::camera::visibility::NoFrustumCulling>,
-        ),
-    >,
-) {
-    // Bind-pose bounds do not cover the title's widely separated foliage joints.
-    // This small scene does not need per-frame skinned-bounds computation.
-    for mesh in &meshes {
-        commands
-            .entity(mesh)
-            .insert(bevy::camera::visibility::NoFrustumCulling);
+        commands.spawn(AudioPlayer::new(source));
     }
 }
 
@@ -785,10 +815,10 @@ fn field_camera(
     prediction: Option<Res<field_view::Prediction>>,
     mut cameras: Query<&mut Transform, With<FieldCamera>>,
 ) {
-    let Some(events) = events else {
-        return;
-    };
-    let Some(camera) = &events.0.world.camera else {
+    let Some(camera) = events
+        .as_ref()
+        .and_then(|events| events.0.world.camera.as_ref())
+    else {
         return;
     };
     let track = &scene.assets.camera_tracks[&camera.resource];
@@ -798,65 +828,23 @@ fn field_camera(
     };
     let mut pose = Transform::from_translation(Vec3::from_array(key.position))
         .with_rotation(Quat::from_array(key.orientation));
-    if let Some((_, next, alpha)) = prediction
-        .as_ref()
-        .and_then(|p| p.title().map(|(s, e)| (s, e, p.alpha)))
-        && let Some(next_camera) = next
-            .world
-            .camera
-            .as_ref()
-            .filter(|c| c.resource == camera.resource && c.start_tick == camera.start_tick)
-        && let Ok(key) = next_camera.sample_previous(track)
+    if let Some(p) = prediction
+        && let Some((_, next)) = p.title()
+        && let Some(next) = &next.world.camera
+        && next.resource == camera.resource
+        && next.start_tick == camera.start_tick
+        && let Ok(key) = next.sample_previous(track)
     {
-        let future = Transform::from_translation(Vec3::from_array(key.position))
-            .with_rotation(Quat::from_array(key.orientation));
-        pose.translation = pose.translation.lerp(future.translation, alpha);
-        pose.rotation = pose.rotation.slerp(future.rotation, alpha);
+        pose.translation = pose
+            .translation
+            .lerp(Vec3::from_array(key.position), p.alpha);
+        pose.rotation = pose
+            .rotation
+            .slerp(Quat::from_array(key.orientation), p.alpha);
     }
     for mut camera in &mut cameras {
         *camera = pose;
     }
-}
-
-fn gather_input(
-    input: Res<ButtonInput<KeyCode>>,
-    gamepads: Query<&Gamepad>,
-    mut pending: ResMut<PendingInput>,
-    replay: Option<Res<Replay>>,
-    preferences: Option<Res<config::Preferences>>,
-) {
-    if replay.is_some_and(|r| r.0.is_some()) {
-        return;
-    }
-    // Preserve presses across render frames with no fixed update; consume them
-    // only once if the next render frame contains several fixed updates.
-    use resonance_content::input::StandardAction as A;
-    let map = preferences
-        .as_ref()
-        .map(|p| p.settings.keymap.clone())
-        .unwrap_or_default();
-    let mut physical = crate::input::PhysicalState::keyboard(&input);
-    for pad in &gamepads {
-        physical.merge(&crate::input::PhysicalState::gamepad(pad));
-    }
-    let up = physical.down(&map, A::MoveUp) || physical.down(&map, A::OrderUp);
-    let down = physical.down(&map, A::MoveDown) || physical.down(&map, A::OrderCancel);
-    let accept = physical.down(&map, A::Confirm) || physical.down(&map, A::Start);
-    pending.pressed.up |=
-        up && !pending.held.up || physical.edge(&map, A::MoveUp) || physical.edge(&map, A::OrderUp);
-    pending.pressed.down |= down && !pending.held.down
-        || physical.edge(&map, A::MoveDown)
-        || physical.edge(&map, A::OrderCancel);
-    pending.pressed.accept |= accept && !pending.held.accept
-        || physical.edge(&map, A::Confirm)
-        || physical.edge(&map, A::Start);
-    pending.pressed.reveal |= pending.pressed.up || pending.pressed.down || pending.pressed.accept;
-    pending.held = MenuInput {
-        up,
-        down,
-        accept,
-        reveal: up || down || accept,
-    };
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
@@ -871,7 +859,6 @@ struct TitleContext<'w> {
 struct SelectorContext<'w> {
     selector: Option<ResMut<'w, saves::title::Selector>>,
     memory: Option<ResMut<'w, battle::MenuMemory>>,
-    controls: Option<ResMut<'w, field_view::Controls>>,
     overlay: Option<Res<'w, field_ui::MenuOverlay>>,
     images: Option<Res<'w, Assets<Image>>>,
 }
@@ -915,21 +902,18 @@ fn advance(
     replay: Option<Res<Replay>>,
     clock: Res<Clock>,
     mut events: Option<ResMut<Events>>,
-    mut pending: ResMut<PendingInput>,
+    mut player: ResMut<input::Controls>,
     ready: Res<timing::Ready>,
     sounds: Res<audio::MenuSounds>,
     movie: Res<movie::Playback>,
     boot: Res<boot::Playback>,
     title: TitleContext,
     mut script: SelectorContext,
-    loading: Option<Res<loading::Pending>>,
     game_over: Option<Res<game_over::Active>>,
-    scenario: Option<ResMut<saves::ScenarioInput>>,
 ) {
     if game_over.is_some()
         || !title.at_title()
         || script.waiting_for_artwork()
-        || loading.is_some()
         || movie.active
         || boot.active()
         || !ready.0
@@ -949,20 +933,17 @@ fn advance(
     if title.waiting_for_language() {
         return;
     }
-    if let Some(replay) = replay.as_ref().and_then(|replay| replay.0.as_ref()) {
-        pending.record_replay(replay, menu.0.tick + 1);
-    }
+    player.accept();
+    let controls = if let Some(replay) = replay.as_ref().and_then(|r| r.0.as_ref()) {
+        player.title.pressed = default();
+        player.title.sample(replay.held(menu.0.tick + 1), default());
+        default()
+    } else {
+        player.consume()
+    };
+    let pending = &mut player.title;
     let pressed = pending.pressed;
     let input = pending.consume(clock.0);
-    if let Some(mut scenario) = scenario {
-        scenario.acknowledge_input();
-    }
-    let controls = script
-        .controls
-        .as_deref_mut()
-        .filter(|_| replay.as_ref().is_none_or(|r| r.0.is_none()))
-        .map(field_view::Controls::consume)
-        .unwrap_or_default();
     let (destination, cue) =
         match selector.step(&mut menu.0, input, pressed, pending.held, controls) {
             Ok(step) => step,
@@ -978,7 +959,7 @@ fn advance(
     }
     match destination {
         Some(resonance_game::TitleAction::NewGame) => {
-            commands.insert_resource(new_game::Request(None));
+            commands.insert_resource(new_game::Request::Start(None));
         }
         Some(
             action @ (resonance_game::TitleAction::Load | resonance_game::TitleAction::Customize),
@@ -1043,13 +1024,14 @@ fn layout(
 #[cfg(test)]
 mod input_tests {
     use super::*;
+    use input::Controls;
 
     #[test]
     fn quick_tap_survives_frames_without_a_fixed_update() {
         let mut app = App::new();
         app.init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<PendingInput>()
-            .add_systems(Update, gather_input);
+            .init_resource::<crate::input::Controls>()
+            .add_systems(Update, input::gather);
         let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
         keys.press(KeyCode::ArrowDown);
         keys.release(KeyCode::ArrowDown);
@@ -1058,7 +1040,7 @@ mod input_tests {
             .resource_mut::<ButtonInput<KeyCode>>()
             .clear();
         app.update();
-        let mut pending = app.world_mut().resource_mut::<PendingInput>();
+        let pending = &mut app.world_mut().resource_mut::<Controls>().title;
         assert!(!pending.held.down);
         let pressed = std::mem::take(&mut pending.pressed);
         assert!(pressed.down && pressed.reveal);

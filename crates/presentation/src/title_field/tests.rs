@@ -1,35 +1,34 @@
 use super::*;
-use anyhow::{Context as ContextExt, Result};
+use crate::test_support::Overlay;
+use crate::test_support::prelude::*;
+use anyhow::Result;
 use resonance_content::{library::Mod, startup};
-use std::{fs, path::PathBuf};
 
 #[test]
 #[ignore = "requires a complete current named library; prepares day/night title and editable overrides"]
 fn original_named_title_prepares_both_backgrounds_without_inventories() -> Result<()> {
-    let root = std::env::var_os("RESONANCE_TEST_ASSETS")
-        .map(PathBuf::from)
-        .context("set RESONANCE_TEST_ASSETS to current named content")?;
-    let work = tempfile::tempdir()?;
-    let library = Library::open(&root, &[])?;
+    let install = Install::new()?;
+    let library = &install.base;
+    let root = &install.root;
     let day_key = library.native_key::<resonance_content::field::document::Definition>(474)?;
     let night_key = library.native_key::<resonance_content::field::document::Definition>(531)?;
-    let day = capture(&library, true, 12, Diagnostics::new(true), || false)?;
-    let mut night = capture(&library, false, 23, Diagnostics::new(true), || false)?;
+    let day = capture(library, true, 12, Diagnostics::new(true), || false)?;
+    let mut night = capture(library, false, 23, Diagnostics::new(true), || false)?;
     assert_eq!(day.scene.assets.key, day_key);
     assert_eq!(night.scene.assets.key, night_key);
     assert!(day.boot.is_some() && night.boot.is_none());
-    assert_eq!(day.art.len(), 5);
-    assert_eq!(day.art.len(), night.art.len());
+    assert_eq!(day.scene.art.len(), 5);
+    assert_eq!(day.scene.art.len(), night.scene.art.len());
     for (day_texture, night_texture) in day
+        .scene
         .art
         .iter()
         .flat_map(startup::Artwork::images)
-        .zip(night.art.iter().flat_map(startup::Artwork::images))
+        .zip(night.scene.art.iter().flat_map(startup::Artwork::images))
     {
-        assert_eq!(day_texture, night_texture);
-        assert_eq!(
-            day.files.read(day_texture)?,
-            night.files.read(night_texture)?
+        observe!(
+            day_texture => night_texture,
+            day.files.read(day_texture)? => night.files.read(night_texture)?,
         );
     }
     assert!(
@@ -37,9 +36,18 @@ fn original_named_title_prepares_both_backgrounds_without_inventories() -> Resul
             .keys()
             .all(|path| !path.starts_with("assets/") && !path.ends_with(".preload.json"))
     );
-    assert!(!root.join("title.json").exists());
-    assert!(!root.join("title-audio.json").exists());
-    assert!(!root.join("title-sounds.json").exists());
+    for stale in [
+        "title.json",
+        "title-audio.json",
+        "title-sounds.json",
+        "audio/instruments/title",
+        "audio/music/title",
+    ] {
+        assert!(
+            !root.join(stale).exists(),
+            "unexpected legacy asset {stale}"
+        );
+    }
     let definition = day.files.document::<startup::Definition>(startup::PATH)?;
     assert_eq!(
         definition.music,
@@ -66,9 +74,11 @@ fn original_named_title_prepares_both_backgrounds_without_inventories() -> Resul
         day_events.step()?;
         night.events.step()?;
     }
-    assert!(!day.audio.is_empty() && !night.audio.is_empty());
+    for audio in [&day.audio, &night.audio] {
+        assert_eq!(audio.cue_count(), menu.cues.len());
+    }
     let cues = render_audio(day.audio.cue_only())?;
-    assert!(cues.iter().any(|sample| *sample != 0.));
+    assert!(cues.iter().flatten().any(|sample| *sample != 0.));
     let actual = render_audio(day.audio.clone())?;
     let song = resonance_content::music::capture(
         &mut library.snapshot(),
@@ -76,19 +86,12 @@ fn original_named_title_prepares_both_backgrounds_without_inventories() -> Resul
             .catalogue::<resonance_content::music::Definition>()?
             .get(&definition.music)?
             .file,
-        &|| false,
     )?;
     let recording = resonance_audio::recording::Prepared::from_source(song)?;
     let mut player = recording.start(resonance_audio::SOURCE_RATE)?;
     let mut fade = resonance_audio::volume::Startup::new(2000, 100, 1185)?;
     let mut gain = 0.;
-    for (index, (pcm, cue)) in actual
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .zip(cues.as_chunks::<2>().0)
-        .enumerate()
-    {
+    for (index, (pcm, cue)) in actual.iter().zip(cues).enumerate() {
         let frame = player.next_frame()?.unwrap_or([0.; 2]);
         if index.is_multiple_of(resonance_audio::CONTROL_FRAMES) {
             gain = fade.value_at(index as u64);
@@ -102,23 +105,16 @@ fn original_named_title_prepares_both_backgrounds_without_inventories() -> Resul
             );
         }
     }
-    assert!(actual.iter().any(|sample| *sample != 0.));
-    assert!(!root.join("audio/instruments/title").exists());
-    assert!(!root.join("audio/music/title").exists());
-
-    let modification = work.path().join("night-menu");
+    assert!(actual.iter().flatten().any(|sample| *sample != 0.));
+    let modification = Overlay::empty()?;
     let mut replacement = definition.clone();
     replacement.day_field = night_key.clone();
-    fs::create_dir_all(modification.join("ui/title"))?;
-    fs::write(
-        modification.join(startup::PATH),
-        serde_json::to_vec(&replacement)?,
-    )?;
+    modification.save(startup::PATH, &replacement)?;
     let modified = Library::open(
-        &root,
+        root,
         &[Mod {
             name: "night-menu".into(),
-            root: modification,
+            root: modification.path(),
         }],
     )?;
     let changed = capture(&modified, false, 12, Diagnostics::new(true), || false)?;
@@ -134,25 +130,22 @@ fn original_named_title_prepares_both_backgrounds_without_inventories() -> Resul
         day.scene.assets.key, day_key,
         "retained title keeps its selected background"
     );
-    assert!(capture(&library, true, 12, Diagnostics::new(false), || true).is_err());
+    assert!(capture(library, true, 12, Diagnostics::new(false), || true).is_err());
     if let Some(output) = std::env::var_os("RESONANCE_NAMED_TITLE_CAPTURE") {
         let output = PathBuf::from(output);
-        let mut options = crate::test_support::run_options(&root);
+        let mut options = crate::test_support::run_options(root);
         options.capture = Some(output.clone());
         options.capture_at = Some(crate::CaptureAt::TitleTick(120));
         options.reveal = true;
-        options.saves.directory = Some(work.path().join("saves"));
+        options.saves.directory = Some(install.path("saves"));
         let (app, _) = crate::build_app_with_display(options, Default::default())?;
-        let resident = app.world().resource::<crate::loading::Resident>().clone();
+        let resident = app.read_resource::<crate::loading::Resident>().clone();
         crate::playthrough::capture(app, crate::CaptureAt::TitleTick(120), &output)?;
-        assert!(output.is_file());
-        assert_eq!(
-            resident
-                .unprepared_reads
-                .load(std::sync::atomic::Ordering::Relaxed),
-            0
+        observe!(
+            output.is_file(),
+            resident.unprepared_reads.load(std::sync::atomic::Ordering::Relaxed) => 0,
+            !resident.diagnostics.has_errors(),
         );
-        assert!(!resident.diagnostics.has_errors());
         println!(
             "Named title rendered at tick 120 with no unprepared reads: {}",
             output.display()
@@ -160,19 +153,23 @@ fn original_named_title_prepares_both_backgrounds_without_inventories() -> Resul
     }
     println!(
         "Named title prepared both backgrounds, {} artwork entries, startup logos and live audio; scripts advanced 120 updates",
-        day.art.len()
+        day.scene.art.len()
     );
     Ok(())
 }
 
-fn render_audio(assets: crate::audio::PlaybackAssets) -> Result<Vec<f32>> {
-    use resonance_playback::Decodable;
+fn render_audio(assets: crate::audio::PlaybackAssets) -> Result<Vec<[f32; 2]>> {
+    use resonance_audio::playback::Decodable;
     let (source, control) = assets.session(false);
     let mut decoder = source.decoder();
     let mut pcm = Vec::new();
     for cue in ["navigate", "confirm", "back", "error"] {
         control.play(cue)?;
-        pcm.extend(decoder.by_ref().take(resonance_audio::SOURCE_RATE as usize));
+        pcm.extend(
+            decoder
+                .by_ref()
+                .take(resonance_audio::SOURCE_RATE as usize / 2),
+        );
         control.check()?;
     }
     Ok(pcm)

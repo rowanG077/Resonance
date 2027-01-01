@@ -6,6 +6,11 @@ pub const BLOCK_FRAMES: usize = 160;
 pub const CONTROL_FRAMES: usize = 32;
 pub const CONTROLS_PER_BLOCK: usize = BLOCK_FRAMES / CONTROL_FRAMES;
 
+#[cfg(feature = "cook")]
+pub mod cook;
+#[cfg(feature = "playback")]
+pub mod playback;
+
 pub mod control;
 pub mod cue;
 pub mod data;
@@ -25,6 +30,9 @@ pub mod sample;
 pub mod sequence;
 pub mod stream;
 pub mod volume;
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixtures;
 
 mod release;
 pub use release::RELEASE_FRAMES;

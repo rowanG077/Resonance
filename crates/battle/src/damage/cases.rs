@@ -1,0 +1,207 @@
+//! Test a single contact with real actors, preserving the distinction between
+//! probing alternative inputs and landing successive hits on the same target.
+use super::*;
+use crate::{Activity, Ex, ProtectionMode, Side, conditions::ConditionLabel, tests::actor};
+
+/// Common inputs for direct damage and full-battle contact tables. Each
+/// change applies to the actual recipient and marker before resolution.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ContactCase {
+    Open,
+    Guard(GuardKind),
+    BreakGuard,
+    HitArmor,
+    Avoid,
+    Absorb,
+    Immune,
+    Active(u16),
+    Lethal,
+    Protected(ProtectionMode),
+    Nullified,
+    Suppressed,
+}
+
+impl ContactCase {
+    pub fn apply(self, target: &mut Actor, rule: &mut HitRule) {
+        use ContactCase::*;
+        match self {
+            Open => {}
+            Guard(kind) => {
+                target.guard.active = true;
+                target.guard.kind = kind;
+            }
+            BreakGuard => {
+                target.guard.active = true;
+                rule.breaks_guard = true;
+            }
+            HitArmor => target.reaction.armor.threshold = 10,
+            Avoid => {
+                target.equip_ex([Ex::SuppressSmallHits]);
+                target.equipment.max_hp = 10_000;
+            }
+            Absorb => target.equipment.affinities[0] = Affinity::Absorb,
+            Immune => target.equipment.affinities[0] = Affinity::Immune,
+            Active(ticks) => target.overlimit = crate::OverLimit::active(ticks).unwrap(),
+            Lethal => target.hp = 1,
+            Protected(mode) => target.reaction.protection.mode = mode,
+            Nullified => target.equip_ex([Ex::NullifyDamage]),
+            Suppressed => rule.suppress_reaction = true,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Combat {
+    pub owner: Actor,
+    pub target: Actor,
+    pub rule: HitRule,
+    /// Physical power. Magic reads the caster's live power.
+    pub context: HitContext,
+    /// A seeded stream takes precedence over per-draw overrides and fallback.
+    pub random: Option<Random>,
+    pub fallback: fn(Draw) -> u16,
+    pub rolls: Vec<(Draw, u16)>,
+}
+
+pub(crate) struct Impact {
+    pub hit: HitResult,
+    pub label: Option<ConditionLabel>,
+    pub draws: Vec<Draw>,
+}
+
+pub(crate) fn fixed_arte_hit(power: u16) -> HitRule {
+    HitRule {
+        overlimit_pause: true,
+        arte: true,
+        ..crate::tests::fixed_hit(power)
+    }
+}
+
+impl Default for HitContext {
+    fn default() -> Self {
+        Self {
+            activity: Activity::Idle,
+            power: 100,
+            available: [2; 2],
+            incoming: [0.; 3],
+            scale: Default::default(),
+            mode: ContactMode::Ordinary,
+            element: None,
+        }
+    }
+}
+
+impl Combat {
+    pub fn stunning(amount: u16) -> Self {
+        let mut c = Self::new(DamageKind::Slash, Power::Fixed(amount));
+        c.rule.hitstun = 60;
+        c.rule.stagger = 200;
+        c.rule.stun_chance = 255;
+        c.random = Some(Random::new(1));
+        c
+    }
+
+    #[track_caller]
+    pub fn expect_no_response(&mut self, hit: HitResult, source: Side) {
+        assert!(
+            self.respond(hit, &actor(source), self.context.incoming)
+                .is_none()
+        );
+        let chance = self.rule.stun_chance;
+        let random = self.random.as_mut().expect("expected seeded hit");
+        let draw = |_| Ok(random.next_u16());
+        assert!(!crate::stun::roll(&self.owner, &self.target, chance, hit, draw).unwrap());
+    }
+
+    pub fn respond(
+        &mut self,
+        hit: HitResult,
+        owner: &Actor,
+        direction: [f32; 3],
+    ) -> Option<crate::reaction::ContactReaction> {
+        crate::reaction::respond(
+            owner,
+            &mut self.target,
+            self.rule,
+            hit,
+            direction,
+            false,
+            self.context.mode,
+        )
+    }
+
+    pub fn new(kind: DamageKind, power: Power) -> Self {
+        let rule = HitRule {
+            kind,
+            power,
+            overlimit_pause: true,
+            ..crate::tests::hit()
+        };
+        Self::between(actor(Side::Party), actor(Side::Enemy), rule)
+    }
+
+    pub fn between(owner: Actor, target: Actor, rule: HitRule) -> Self {
+        Self {
+            owner,
+            target,
+            rule,
+            context: Default::default(),
+            random: None,
+            fallback: neutral_roll,
+            rolls: vec![],
+        }
+    }
+
+    pub fn defending(kind: DamageKind, power: Power) -> Self {
+        let mut combat = Self::new(kind, power);
+        std::mem::swap(&mut combat.owner, &mut combat.target);
+        combat
+    }
+
+    /// Set base attack stats at full casting strength.
+    pub fn attacks(&mut self, slash: i32, accuracy: i32, intelligence: i32) {
+        self.owner.casting_state.power_percent = 100;
+        let stats = &mut self.owner.equipment.stats;
+        stats.slash = slash;
+        stats.accuracy = accuracy;
+        stats.intelligence = intelligence;
+    }
+
+    pub fn health(&mut self, hp: i32) {
+        self.target.set_test_hp(hp, hp);
+    }
+
+    pub fn guard(&mut self, stance: Option<GuardKind>) {
+        self.target.guard.active = stance.is_some();
+        self.target.guard.kind = stance.unwrap_or_default();
+    }
+
+    /// A single hypothetical hit leaves both actors and the RNG untouched.
+    pub fn probe(&self) -> HitResult {
+        self.clone().strike().hit
+    }
+
+    /// Advance the same pair. Record draw order even for controlled rolls.
+    #[track_caller]
+    pub fn strike(&mut self) -> Impact {
+        let mut draws = vec![];
+        let hp = self.target.hp;
+        let mut context = self.context;
+        context.element = resolve_element(self.rule.element, &self.owner);
+        if self.rule.kind == DamageKind::Magic {
+            context.power = self.owner.casting_state.power_percent.into();
+        }
+        let (hit, label) = context.resolve(self.rule, &self.owner, &mut self.target, &mut |draw| {
+            draws.push(draw);
+            if let Some(random) = &mut self.random {
+                return random.next_u16();
+            }
+            self.rolls
+                .iter()
+                .find_map(|&(kind, roll)| (kind == draw).then_some(roll))
+                .unwrap_or_else(|| (self.fallback)(draw))
+        });
+        assert_eq!(hit.hp_change, self.target.hp - hp, "{hit:?}");
+        Impact { hit, label, draws }
+    }
+}

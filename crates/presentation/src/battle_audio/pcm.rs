@@ -1,5 +1,6 @@
 //! Native playback of prepared mono or stereo PCM.
 use super::*;
+use resonance_content::Required;
 
 const RELEASE_MILLISECONDS: u64 = 5;
 const RELEASE_FRAMES: u64 = RATE as u64 * RELEASE_MILLISECONDS / 1000;
@@ -12,17 +13,13 @@ pub(super) struct Sampler {
 }
 impl Sampler {
     pub(super) fn duration(clip: &Clip) -> Result<u64> {
-        ensure!(
-            clip.rate > 0
-                && (1..=2).contains(&clip.channels)
-                && clip.sample_count() > 0
-                && clip.sample_count().is_multiple_of(clip.channels),
-            "invalid battle stream dimensions"
-        );
-        Ok(
-            ((clip.sample_count() / clip.channels) as u64 * u64::from(RATE))
-                .div_ceil(u64::from(clip.rate)),
-        )
+        let format = clip.page.format;
+        (clip.rate > 0
+            && (1..=2).contains(&format.channels)
+            && format.frames > 0
+            && (clip.page.pcm.is_empty() || format.samples()? == clip.page.pcm.len()))
+        .require("invalid battle stream dimensions")?;
+        Ok(clip.duration_frames())
     }
 
     pub(super) fn new(clip: Arc<Clip>) -> Result<Self> {
@@ -44,7 +41,7 @@ impl Sampler {
     }
 
     pub(super) fn channels(&self) -> usize {
-        self.clip.channels
+        self.clip.channels()
     }
 
     pub(super) fn sample(&mut self) -> Option<[f32; 2]> {
@@ -90,8 +87,7 @@ mod tests {
                         [0.25, -0.25]
                     }
                 );
-                assert_eq!(output.last(), Some(&[0.; 2]));
-                assert!(sampler.finished());
+                resonance_content::observe!(output.last() => Some(&[0.; 2]), sampler.finished());
             }
         }
         Ok(())

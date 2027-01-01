@@ -1,14 +1,18 @@
 //! Diagnose inserted silence without changing PCM or relaxing comparison gates.
 use super::hash;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use hound::{SampleFormat, WavReader};
+use resonance_content::Required;
 use serde::Serialize;
 use std::path::Path;
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(clap::Args, Clone, Copy, Serialize)]
 pub(crate) struct Window {
+    #[arg(long)]
     pub reference_start_frame: u32,
+    #[arg(long, default_value_t = 0)]
     pub actual_start_frame: u32,
+    #[arg(long)]
     pub frames: u32,
 }
 
@@ -60,7 +64,7 @@ fn scan(
         }
         let gap = report.reference_end_frame - gap_start;
         if gap > 0 {
-            ensure!(report.gaps.len() < 100_000, "excessive silence gaps");
+            (report.gaps.len() < 100_000).require("excessive silence gaps")?;
             report.gaps.push(Gap {
                 actual_frame: window.actual_start_frame + frame,
                 reference_frame: gap_start,
@@ -83,20 +87,16 @@ pub(crate) fn analyze(reference: &Path, actual: &Path, window: Window) -> Result
     let mut a = WavReader::open(reference)?;
     let mut b = WavReader::open(actual)?;
     let spec = a.spec();
-    ensure!(
-        spec == b.spec()
-            && spec.channels == 2
-            && spec.bits_per_sample == 16
-            && spec.sample_format == SampleFormat::Int,
-        "silence analysis requires matching stereo PCM16 WAVs"
-    );
-    ensure!(
-        window.frames > 0
-            && u64::from(window.actual_start_frame) + u64::from(window.frames)
-                <= u64::from(b.duration())
-            && window.reference_start_frame < a.duration(),
-        "invalid silence-analysis window"
-    );
+    (spec == b.spec()
+        && spec.channels == 2
+        && spec.bits_per_sample == 16
+        && spec.sample_format == SampleFormat::Int)
+        .require("silence analysis requires matching stereo PCM16 WAVs")?;
+    (window.frames > 0
+        && u64::from(window.actual_start_frame) + u64::from(window.frames)
+            <= u64::from(b.duration())
+        && window.reference_start_frame < a.duration())
+    .require("invalid silence-analysis window")?;
     a.seek(window.reference_start_frame)?;
     b.seek(window.actual_start_frame)?;
     fn frames(

@@ -19,16 +19,27 @@ Audio is still recorded and compared.
 
 ```sh
 cargo build --workspace --bins --examples
-target/debug/resonance-oracle pair tools/oracle/cases/school-grounds-pair.json \
-  --disc /path/to/Disc1.rvz --output local/oracle/school-grounds-pair
+target/debug/resonance-oracle pair PATH-TO-PAIR.json \
+  --disc /path/to/Disc1.rvz --output local/oracle/paired-run
 ```
 
-Each `*-pair.json` pins the disc, native save/replay, Dolphin savestate and consumed
-DTM prefix, emulator profile, common starting state and named comparisons. Its
-matching `*-keyboard.json` supplies ordinary native input. Case descriptions
-record fixture grants, source observations, timing origins and coverage limits.
-The suite directory covers field travel, dialogue, skits, shops, menus and saves;
-use the manifests as the case catalogue.
+Each `*-pair.json` pins the disc, native save and replay, Dolphin savestate and
+consumed DTM prefix, emulator profile, common starting state and named
+comparisons. The paired manifest and the native input have separate versions.
+The 99 historical manifests under [cases](cases/) still pin version 1 keyboard
+inputs. The current native recorder and `pair` both require version 2 inputs.
+
+Before using a historical case, obtain the pinned starting files and record a
+[step replay](#native-probes) from that save. Retain each named capture and
+verify the controller timing against the reference before pinning the new
+input hash. Twelve cases also require capture assertions and five require
+timed story changes. An input-only translation would lose those checks
+or starting conditions. Keep the original pins until the replacements
+have been verified.
+
+For Tech and Unison, `navigation_matched` reports the result before the
+animation checks. Inspect `unobserved` for the expected values of any
+missing observations. A matching selection alone cannot pass the comparison.
 
 Pair checks use native 640×480 framebuffer output, before display-position
 adjustment, matching Dolphin XFB dumps. Native metadata must declare
@@ -52,9 +63,19 @@ bounded GameCube main memory independently of the guest CPU's address-translatio
 mode. Each real VI acknowledges that mode, and invalid reads reject the capture.
 The ordinary MemoryWatcher interface remains available to other tools.
 
-`--native-reference local/previous-pair` also reuses native output for comparison
-analysis. It requires the same pinned save/replay and records the original
-renderer hash when available. **It does not validate subsequent runtime edits.**
+`--native-reference local/previous-pair` reuses a completed native recording.
+Use it alone to retry Dolphin or with `--reference` to repeat just the comparison.
+The native stage writes its receipt to `report.json` before Dolphin runs.
+`native_complete: true` permits reuse even when a later gate fails or the
+comparison stops early. Older runs without this receipt require a fresh capture.
+
+Reuse verifies the previous case, pinned save and replay, original renderer
+digest, and every native output including images, scene data, audio and slots.
+The new case can change comparison gates while keeping the same native inputs.
+Each invocation reads the entire cooked tree once to hash relative paths and
+file contents, including lazy media. Keep it unchanged and store output outside
+it. The recorded namespace must match the unmodified library's descriptor
+and text and audio languages. **Reuse does not test subsequent runtime edits.**
 Do not loosen tolerances or retime inputs to hide a regression. An intentional
 native convenience can differ from the source; keep the failing comparison and
 explain it in the run report.
@@ -155,9 +176,27 @@ target/debug/examples/checkpoint_replay SAVE REPLAY.json \
   local/native/replay local/all-assets
 ```
 
-Input changes use one-based game updates and hold keys until the next change;
-capture zero is the initialized field. Preparation/readbacks consume no game or
-audio time. `recording.json` retains pose, progression, identity and audio commands.
+A version 2 replay can record a starting frame, press Menu for one
+accepted update, then release it for 60 updates before the next capture.
+
+```json
+{
+  "version": 2,
+  "steps": [
+    {"do": "capture", "name": "initial"},
+    {"do": "hold", "keys": ["menu"], "updates": 1},
+    {"do": "hold", "keys": [], "updates": 60},
+    {"do": "capture", "name": "opened"}
+  ]
+}
+```
+
+A hold counts accepted inputs. The recording also counts presentation
+updates, which can differ while controls are unavailable. Check the
+`update` and `presentation_counter` of each capture in `recording.json`.
+For a menu, read the script slots under `menu.ui` using the full name,
+for example `menu::status_state::focus`. A missing slot is distinct from
+zero. The recording also retains pose, progression, identity and audio commands.
 An optional final `WIDTHxHEIGHT` tests other display layouts; paired Dolphin
 acceptance remains at native resolution. Save restores restart field animations and
 music, so register source animation/audio origins separately.
@@ -272,6 +311,65 @@ Regenerate the manifest from the private authored packages and cooked data with
 `enemy_catalogue.py --packages PATH --assets PATH`. Shared spell recipes are
 grouped without dropping any enemy binding; enemy-local tracks retain their
 body context, including rows with a physical technique tag.
+
+## Recorded combat clocks and cameras
+
+These checks use numeric observations of GQSEAF, disc one, revision 0.
+The [caster fixtures](../../crates/game/tests/battle_preparation/physics/residents.json)
+pin full observation streams by SHA-256. A separate [recording index](../../crates/game/tests/battle_preparation/physics/resident-sources.json)
+binds each trace to its starting state, actor, saved shortcut, EX slots,
+native selector and first visit without the timed effect. The [view fixtures](../../crates/presentation/src/battle_view/fixtures/recorded-views.json)
+pin camera states. Public CI checks the roster against the index and
+[arte catalogue](cases/battle-artes.json) and runs the projection test.
+The last command replays the casts with a stock installed battle library.
+
+```sh
+python3 -B -m unittest discover -s tools/oracle -p test_combat_recordings.py
+cargo test --locked -p resonance-presentation --lib battle_and_hud_project_the_recorded_actor_centers
+RESONANCE_TEST_ASSETS="$PWD/local/steam-assets" cargo test --locked -p resonance-game --features test-support --test battle_preparation -- --ignored physics:: phantom_cast_releases
+```
+
+For a provenance check, point the [offline verifier](combat_recordings.py)
+at the root of the private duration recordings. It reads `snapshots.tar.zst`
+and `slot-review/snapshots.tar.zst` with `zstd`. Each trace directory
+or its `live` child must contain `receipt.json`, `input.dtm` and
+`trace.jsonl`. It checks input and observation hashes, locates each
+state by digest and decodes it with the existing Dolphin state reader.
+It reads the actor, shortcut and EX slots from the saved party. For
+example, artes 137 and 138 use selectors 276 and 277, respectively.
+Artes 229 and 230 share a selector and can produce identical traces.
+The saved shortcuts still distinguish them. The verifier scans the full
+stream for selector, slot and condition intervals before comparing the
+fixture clocks. It needs neither a compiled player nor installed assets.
+
+```sh
+python3 -B tools/oracle/combat_recordings.py "$DURATION_RECORDINGS"
+```
+
+- **Casts.** Match the input visit to the start of action 5, phase 0.
+  The caster starts chanting on the next visit. Compare combat ticks,
+  TP changes, primary slot occupancy, return to idle and active conditions
+  independently. A slot begins at age zero in the recording. The public
+  battle frame reports the next age once that visit has finished.
+  At every visit, check which of attack up, defense up and enchantment
+  are active. A timed buff stays active at zero and disappears one tick later.
+  The 35 casts cover 38,223 visits, 3,375 occupied slot samples and
+  19 timed effects through their first inactive visit.
+  The controlled opponent isolates timing from AI and hit geometry.
+  Controller polling before admission is outside the comparison.
+- **Views.** The 28 recorded states retain 142 distinct combinations of
+  camera matrix and actor center across 24 views. Project the centers
+  with the original matrix rows. Compare the renderer at 640 by 448,
+  allowing for the raster sample position, and the HUD and audio at
+  640 by 480. Compare depth rejection even for offscreen targets.
+  These observations check placement given the pose. Camera tracking
+  and final pixel colors require separate evidence.
+
+The verifier reads 57 distinct states across the two sets. The Fire Ball
+recording identifies three allocated projectiles eight visits apart.
+It lacks the lifecycle and position samples needed to pin the first
+motion cue. The caster tests check the spacing. Keep full arte comparisons
+dependent on their original starting states and input movies.
 
 ## Effect comparisons
 

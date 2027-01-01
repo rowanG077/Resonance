@@ -1,15 +1,18 @@
 //! Prepared credit pages scroll against the music clock while the field waits.
 use super::*;
 use crate::audio_output::{Player, Sink};
+use resonance_audio::playback::{Decodable, SOURCE_RATE, Source};
 use resonance_content::{
     HEIGHT, WIDTH,
-    credits::{Manifest, Operation},
+    credits::{
+        Manifest,
+        document::{Alignment, Block},
+    },
     library::StreamReader,
 };
 use resonance_events::session_screen::{Request, Target};
 use resonance_game::clock::UPDATE_HZ;
 use resonance_media::{Mpeg1, VideoFrame, VideoStream};
-use resonance_playback::{ChannelCount, Decodable, SOURCE_RATE, SampleRate, Source};
 use std::{collections::VecDeque, sync::Arc};
 
 const UI_DEPTH: f32 = 500.;
@@ -21,33 +24,12 @@ mod named_tests;
 #[path = "credits_tests.rs"]
 mod tests;
 
-struct Draw {
-    batch: Batch,
-    size: [u32; 2],
-    material: Handle<Surface>,
-}
-
-fn surface(image: &Handle<Image>, opaque: bool) -> Surface {
-    Surface {
-        source: image.clone(),
-        sampling: image.clone(),
-        frame_mask: image.clone(),
-        color_mask: image.clone(),
-        coverage: default(),
-        interpolation: UiInterpolation::Center,
-        opaque,
-        additive: false,
-        texture_effect: default(),
-    }
-}
-
 pub(super) struct Artwork {
     manifest: Manifest,
-    images: Vec<Handle<Image>>,
-    draws: Vec<Draw>,
+    draws: Vec<(Surface, Batch)>,
     audio: Audio,
     background: Option<StreamReader>,
-    pub layers: Vec<Layer>,
+    pub canvas: Option<DrawList>,
 }
 
 /// Finish all fallible work against one field capture, before changing live canvases.
@@ -71,6 +53,7 @@ impl Prepared {
         }
         let manifest = Manifest::load(files)?;
         let background = manifest
+            .roll
             .background
             .as_deref()
             .map(|path| {
@@ -80,15 +63,7 @@ impl Prepared {
                 Ok::<_, anyhow::Error>(source)
             })
             .transpose()?;
-        let audio = Audio {
-            clip: Arc::new(crate::field_audio::Clip::prepare(
-                files.read(&manifest.music.path)?,
-                &manifest.music,
-            )?),
-            rate: manifest.music.sample_rate,
-            gain: 1.,
-            mono: false,
-        };
+        let audio = Audio::prepare(&manifest, files)?;
         let batches = layout(&manifest, font, widths)?;
         let pictures = manifest
             .pictures
@@ -111,73 +86,56 @@ impl Prepared {
     pub(super) fn install(
         self,
         field: &super::Artwork,
-        materials: &mut Assets<Surface>,
         image_assets: &mut Assets<Image>,
     ) -> Artwork {
-        let Self {
-            manifest,
-            batches,
-            pictures,
-            audio,
-            background,
-        } = self;
-        let font = &field.font;
-        let mut images = Vec::new();
-        let mut surfaces = Vec::new();
-        for picture in pictures {
-            let image = image_assets.add(picture);
-            surfaces.push(materials.add(surface(&image, false)));
-            images.push(image);
-        }
-        let black = materials.add(surface(field.font_image(), true));
-        let draws = batches
+        let font = field.dialogue.font().clone();
+        let black = Surface {
+            opaque: true,
+            ..Surface::new(field.font_image().clone(), font.size)
+        };
+        let pictures = self
+            .pictures
             .into_iter()
-            .enumerate()
-            .map(|(i, batch)| Draw {
-                batch,
-                size: if i < 2 {
-                    [font.width, font.height]
-                } else {
-                    let picture = &manifest.pictures[i - 2];
-                    [picture.width, picture.height]
-                },
-                material: match i {
-                    0 => black.clone(),
-                    1 => field.surfaces[FONT_ATLAS].clone(),
-                    _ => surfaces[i - 2].clone(),
-                },
-            })
-            .filter(|draw| !draw.batch.indices.is_empty())
+            .zip(&self.manifest.pictures)
+            .map(|(image, spec)| Surface::new(image_assets.add(image), [spec.width, spec.height]));
+        let draws = [black, font]
+            .into_iter()
+            .chain(pictures)
+            .zip(self.batches)
+            .filter(|(_, batch)| !batch.is_empty())
             .collect();
         Artwork {
-            manifest,
-            images,
+            manifest: self.manifest,
             draws,
-            audio,
-            background,
-            layers: Vec::new(),
+            audio: self.audio,
+            background: self.background,
+            canvas: None,
         }
     }
 }
 
 impl Artwork {
+    pub fn surfaces(&self) -> impl Iterator<Item = &Surface> {
+        self.draws.iter().map(|(surface, ..)| surface)
+    }
     pub fn ready(&self, images: &Assets<Image>) -> bool {
-        self.images.iter().all(|image| images.contains(image.id()))
+        self.surfaces().all(|surface| surface.images_ready(images))
     }
 
     pub fn prepare(&mut self, commands: &mut Commands) {
-        if !self.layers.is_empty() {
-            return;
-        }
-        for (i, draw) in self.draws.drain(..).enumerate() {
-            self.layers.push(Layer::with_batch(
-                draw.material,
-                UI_DEPTH + i as f32,
-                draw.batch,
-                draw.size,
-                commands,
-            ));
-        }
+        self.canvas.get_or_insert_with(|| {
+            let canvas = DrawList::new(commands, default());
+            let mut draws = canvas.data.draws();
+            for (i, (material, batch)) in self.draws.iter_mut().enumerate() {
+                draws.push(UiDraw::new(
+                    UI_DEPTH + i as f32,
+                    material.clone(),
+                    std::mem::take(batch),
+                ));
+            }
+            drop(draws);
+            canvas
+        });
     }
 
     pub fn render(
@@ -191,7 +149,7 @@ impl Artwork {
         let progress = request
             .filter(|r| r.target == Target::Credits)
             .map(|r| r.operation.progress());
-        let scroll = &self.manifest.program.scroll;
+        let scroll = &self.manifest.roll.scroll;
         let offset = progress.map_or(0., |p| {
             ((p.position as f64
                 + if p.ready && p.outcome.is_none() {
@@ -214,27 +172,26 @@ impl Artwork {
             roll = video.render(
                 resolution,
                 offset,
-                self.manifest.program.style.movie_column_x,
+                self.manifest.roll.style.movie_column_x,
                 visible,
                 commands,
             );
         }
-        for (i, layer) in self.layers.iter_mut().enumerate() {
-            layer.show(visible, commands);
-            roll.translation.z = UI_DEPTH + i as f32;
-            commands
-                .entity(layer.entity)
-                .insert(if i == 0 { black } else { roll });
+        if let Some(canvas) = &self.canvas {
+            canvas.show(visible, commands);
+            for (i, draw) in canvas.data.draws().iter_mut().enumerate() {
+                roll.translation.z = UI_DEPTH + i as f32;
+                draw.pose = if i == 0 { black } else { roll };
+            }
         }
     }
 }
 
 /// Keep the animated backdrop stationary while the text scrolls over it.
 struct Background {
-    size: [u32; 2],
-    texture: Handle<Image>,
-    movie: Layer,
-    trim: Layer,
+    material: Surface,
+    movie: DrawList,
+    picture: Batch,
     stream: VideoStream,
     frames: VecDeque<VideoFrame>,
 }
@@ -247,30 +204,18 @@ impl Background {
         let texture = world
             .resource_mut::<Assets<Image>>()
             .add(crate::movie::surface_image(w, h));
-        let material = world
-            .resource_mut::<Assets<Surface>>()
-            .add(surface(&texture, true));
-        let mut batch = Batch::default();
-        batch.quad(
+        let batch = Batch::single(
             [0., 0., WIDTH as f32, HEIGHT as f32],
             [0., 0., w as f32, h as f32],
             [1.; 4],
         );
-        let mut commands = world.commands();
-        let movie = Layer::with_batch(
-            material.clone(),
-            UI_DEPTH + 0.5,
-            batch,
-            [w, h],
-            &mut commands,
-        );
-        // Draw above the text and all (u8-indexed) picture layers.
-        let trim = Layer::new(material, UI_DEPTH + 258., &mut commands);
         Ok(Self {
-            size: [w, h],
-            texture,
-            movie,
-            trim,
+            material: Surface {
+                opaque: true,
+                ..Surface::new(texture, [w, h])
+            },
+            movie: DrawList::new(&mut world.commands(), default()),
+            picture: batch,
             stream,
             frames: default(),
         })
@@ -284,13 +229,9 @@ impl Background {
         visible: bool,
         commands: &mut Commands,
     ) -> Transform {
-        let [width, height] = self.size;
+        let [width, height] = self.material.size;
         let movie = crate::movie::movie_scale(width, height, resolution);
         let canvas = Vec2::new(WIDTH as f32, HEIGHT as f32);
-        self.movie.show(visible, commands);
-        commands.entity(self.movie.entity).insert(
-            Transform::from_xyz(0., 0., UI_DEPTH + 0.5).with_scale(movie / canvas.extend(1.)),
-        );
         let (scale, center, page_height) = if let Some(x) = column_x {
             let scale = movie.x / width as f32;
             (scale, f32::from(x) * scale - movie.x * 0.5, movie.y)
@@ -321,8 +262,16 @@ impl Background {
                 );
             }
         }
-        self.trim.update(trim, self.size);
-        self.trim.show(visible, commands);
+        // Draw the trim above the text and all (u8-indexed) picture layers.
+        if visible {
+            self.movie.paint(commands, |draw| {
+                draw(UI_DEPTH + 0.5, &self.material, &self.picture);
+                draw(UI_DEPTH + 258., &self.material, &trim);
+            });
+            self.movie.data.draws()[0].pose.scale = movie / canvas.extend(1.);
+        } else {
+            self.movie.show(false, commands);
+        }
         let y = page_height * 0.5 + (offset - half.y) * scale;
         Transform::from_xyz(center, y, UI_DEPTH).with_scale(Vec3::new(scale, scale, 1.))
     }
@@ -330,15 +279,15 @@ impl Background {
 
 /// Advances can be narrower than the last glyph. Fit the actual quad bounds
 /// and preserve the original spacing and alignment of every row that fits.
-fn fit_line(row: &mut [[f32; 3]]) {
-    let (Some(first), Some(last)) = (row.first(), row.last_chunk::<4>()) else {
+fn fit_line(row: &mut [UiQuad]) {
+    let (Some(first), Some(last)) = (row.first(), row.last()) else {
         return;
     };
-    let (left, right) = (first[0], last[1][0]);
+    let (left, right) = (first.positions[0][0], last.positions[1][0]);
     let half = WIDTH as f32 * 0.5;
     if left < -half || right > half {
         let scale = (WIDTH as f32 / (right - left)).min(1.);
-        for [x, _, _] in row {
+        for [x, _, _] in positions_mut(row) {
             *x = (*x - (left + right) * 0.5) * scale;
         }
     }
@@ -350,22 +299,21 @@ fn layout(
     font: &BitmapFont,
     widths: &std::collections::BTreeMap<char, u16>,
 ) -> Result<Vec<Batch>> {
-    let program = &manifest.program;
-    let [width, height] = program.style.glyph_size.map(f32::from);
-    let advance = |c: char| -> Result<f32> {
-        if program.style.movie_column_x.is_some()
-            && let Some(&advance) = widths.get(&c)
-        {
-            return Ok((f32::from(advance) * width / 48.).trunc());
-        }
-        Ok(font
+    let style = &manifest.roll.style;
+    let [width, height] = style.glyph_size.map(f32::from);
+    let glyph = |c: char| -> Result<_> {
+        let glyph = font
             .glyphs
             .get(&c)
-            .with_context(|| format!("uncooked credits glyph {c:?}"))?
-            .advance as f32
-            * width
-            / height)
+            .with_context(|| format!("uncooked credits glyph {c:?}"))?;
+        let crop = style.movie_column_x.and_then(|_| widths.get(&c).copied());
+        let step = crop.map_or(glyph.advance as f32 * width / height, |pixels| {
+            (f32::from(pixels) * width / 48.).trunc()
+        });
+        let cell = if crop.is_some() { step } else { width };
+        Ok((step, cell, dialogue_uv(glyph.rect, crop)))
     };
+    let tint = style.color.map(|v| f32::from(v) / 255.);
     let mut batches = vec![Batch::default(); 2 + manifest.pictures.len()];
     batches[0].quad(
         [0., 0., WIDTH as f32, HEIGHT as f32],
@@ -373,75 +321,65 @@ fn layout(
         [0., 0., 0., 1.],
     );
     let (mut x, mut y) = (0., 0.);
-    let mut line = 0;
-    for (i, op) in program.operations.iter().enumerate() {
-        match op {
-            Operation::Text { text } => {
-                for c in text.chars() {
-                    let glyph = font
-                        .glyphs
-                        .get(&c)
-                        .with_context(|| format!("uncooked credits glyph {c:?}"))?;
-                    let step = advance(c)?;
-                    let crop = program
-                        .style
-                        .movie_column_x
-                        .and_then(|_| widths.get(&c).copied());
-                    let cell = if crop.is_some() { step } else { width };
-                    batches[1].quad(
-                        [x, y, x + cell, y + height],
-                        dialogue_uv(glyph.rect, crop),
-                        program.style.color.map(|v| f32::from(v) / 255.),
-                    );
-                    x += step;
-                }
-            }
-            Operation::CenterLine => {
-                let mut length = 0.;
-                for op in program.operations[i + 1..].iter().take_while(|op| {
-                    !matches!(op, Operation::Newline | Operation::VerticalSpace { .. })
-                }) {
-                    match op {
-                        Operation::Text { text } => {
-                            for c in text.chars() {
-                                length += advance(c)?;
-                            }
-                        }
-                        Operation::Tab => length += f32::from(program.style.tab_width),
-                        _ => {}
-                    }
-                }
-                x = (WIDTH as f32 - length) / 2.;
-            }
-            Operation::Newline | Operation::VerticalSpace { .. } => {
-                let positions = &mut batches[1].positions;
-                fit_line(&mut positions[line..]);
-                line = positions.len();
+    let tab = f32::from(style.tab_width);
+    let line_height = f32::from(style.line_height);
+    for block in &manifest.roll.blocks {
+        match block {
+            Block::Gap { gap } => {
                 x = 0.;
-                y += if let Operation::VerticalSpace { pixels } = op {
-                    *pixels as f32
-                } else {
-                    f32::from(program.style.line_height)
-                };
+                y += *gap as f32;
             }
-            Operation::Tab => x += f32::from(program.style.tab_width),
-            Operation::PositionX { pixels } => x = *pixels,
-            Operation::Picture { index } => {
-                let picture = &manifest.pictures[usize::from(*index)];
-                let (w, h) = (picture.width as f32, picture.height as f32);
-                batches[2 + usize::from(*index)].quad(
-                    [x, y, x + w, y + h],
-                    [0., 0., w, h],
-                    [1.; 4],
-                );
+            Block::Image {
+                image,
+                size,
+                offset_x,
+            } => {
+                let slot = manifest
+                    .picture(image, *size)
+                    .context("missing credits picture")?;
+                let [w, h] = size.map(|n| n as f32);
+                x = *offset_x;
+                batches[2 + slot].quad(bounds([x, y, w, h]), [0., 0., w, h], [1.; 4]);
             }
-            Operation::IgnoredControl { .. } => {}
+            Block::Text {
+                lines,
+                align,
+                line_spacing,
+            } => {
+                let spacing = line_spacing.map_or(line_height, f32::from);
+                for (i, line) in lines.iter().enumerate() {
+                    let start = batches[1].len();
+                    if *align == Alignment::Center {
+                        let mut length = 0.;
+                        for c in line.chars() {
+                            length += if c == '\t' { tab } else { glyph(c)?.0 };
+                        }
+                        x = (WIDTH as f32 - length) / 2.;
+                    }
+                    for c in line.chars() {
+                        if c == '\t' {
+                            x += tab;
+                        } else {
+                            let (step, cell, uv) = glyph(c)?;
+                            batches[1].quad(bounds([x, y, cell, height]), uv, tint);
+                            x += step;
+                        }
+                    }
+                    fit_line(&mut batches[1][start..]);
+                    x = 0.;
+                    y += if i + 1 == lines.len() {
+                        line_height
+                    } else {
+                        spacing
+                    };
+                }
+            }
         }
     }
     Ok(batches)
 }
 
-#[derive(Asset, TypePath, Clone)]
+#[derive(Clone)]
 pub(crate) struct Audio {
     clip: Arc<crate::field_audio::Clip>,
     rate: u32,
@@ -449,17 +387,27 @@ pub(crate) struct Audio {
     mono: bool,
 }
 
+impl Audio {
+    fn prepare(manifest: &Manifest, files: &Files) -> Result<Self> {
+        Ok(Self {
+            clip: Arc::new(crate::field_audio::Clip::prepare(
+                files.read(&manifest.music.path)?,
+                &manifest.music,
+            )?),
+            rate: manifest.music.sample_rate,
+            gain: 1.,
+            mono: false,
+        })
+    }
+}
+
 pub(crate) struct Frames {
     audio: Audio,
     frame: u64,
-    right: Option<f32>,
 }
 impl Iterator for Frames {
-    type Item = f32;
-    fn next(&mut self) -> Option<f32> {
-        if let Some(right) = self.right.take() {
-            return Some(right);
-        }
+    type Item = [f32; 2];
+    fn next(&mut self) -> Option<Self::Item> {
         let mut sample = self.audio.clip.sample(
             self.frame * u64::from(self.audio.rate),
             SOURCE_RATE,
@@ -470,25 +418,16 @@ impl Iterator for Frames {
             let mono = (sample[0] + sample[1]) / 2.;
             sample.fill(mono);
         }
-        self.right = Some(sample[1]);
-        Some(sample[0])
+        Some(sample)
     }
 }
-impl Source for Frames {
-    fn channels(&self) -> ChannelCount {
-        ChannelCount::new(2).unwrap()
-    }
-    fn sample_rate(&self) -> SampleRate {
-        SampleRate::new(SOURCE_RATE).unwrap()
-    }
-}
+impl Source for Frames {}
 impl Decodable for Audio {
     type Decoder = Frames;
-    fn decoder(&self) -> Frames {
+    fn decoder(self) -> Frames {
         Frames {
-            audio: self.clone(),
+            audio: self,
             frame: 0,
-            right: None,
         }
     }
 }
@@ -513,12 +452,7 @@ impl Playback {
 }
 
 pub(crate) fn install(app: &mut App) {
-    app.init_asset::<Audio>().add_systems(
-        FixedUpdate,
-        advance
-            .after(crate::timing::advance_clock)
-            .before(crate::field_view::advance_live),
-    );
+    app.add_systems(FixedUpdate, advance.in_set(crate::timing::Tick::Credits));
 }
 
 pub(crate) fn start(world: &mut World) -> Result<()> {
@@ -533,7 +467,7 @@ pub(crate) fn start(world: &mut World) -> Result<()> {
     begin(
         world,
         art.audio.clone(),
-        art.manifest.final_hold_ticks,
+        art.manifest.roll.final_hold_ticks,
         art.background.clone(),
     )
 }
@@ -544,7 +478,7 @@ fn begin(
     final_hold: u32,
     background: Option<StreamReader>,
 ) -> Result<()> {
-    let events = world.resource::<crate::new_game::Session>().events();
+    let events = &world.resource::<crate::new_game::Session>().events;
     let operation = events
         .world
         .screen_request
@@ -562,8 +496,7 @@ fn begin(
     let background = background
         .map(|source| Background::new(world, source))
         .transpose()?;
-    let audio = world.resource_mut::<Assets<Audio>>().add(audio);
-    let audio = world.spawn(Player(audio)).id();
+    let audio = world.spawn(Player::new(audio)).id();
     operation.advance(0).map_err(anyhow::Error::msg)?;
     world.insert_resource(Playback {
         operation,
@@ -581,7 +514,6 @@ pub(crate) fn retire(world: &mut World) {
         world.despawn(playback.audio);
         if let Some(video) = playback.background {
             world.despawn(video.movie.entity);
-            world.despawn(video.trim.entity);
         }
     }
 }
@@ -616,7 +548,7 @@ fn advance(world: &mut World) {
             {
                 world
                     .resource_mut::<Assets<Image>>()
-                    .get_mut(&video.texture)
+                    .get_mut(&video.material.source)
                     .context("credits movie texture missing")?
                     .data = Some(frame.rgba);
             }
@@ -640,10 +572,9 @@ fn advance(world: &mut World) {
         return;
     }
     let mut session = world.resource_mut::<crate::new_game::Session>();
-    session.advance_play_time();
-    session.events_mut().world.played_ticks = session.play_time().total();
     if complete {
-        let request = session.events_mut().world.screen_request.take().unwrap();
+        // The resumed field advances play time later in this same fixed tick.
+        let request = session.events.world.screen_request.take().unwrap();
         if let Err(error) = request.operation.complete(Some(0)) {
             crate::diagnostics::fatal(
                 world,
@@ -652,5 +583,8 @@ fn advance(world: &mut World) {
             );
         }
         retire(world);
+    } else {
+        session.play_time.advance();
+        session.events.world.played_ticks = session.play_time.total();
     }
 }

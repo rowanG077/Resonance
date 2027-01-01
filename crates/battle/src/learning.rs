@@ -1,173 +1,164 @@
 //! Learning rules evaluated after a technique use. Only prepared actions can be published.
-use crate::TechniqueId;
-use anyhow::{Context, Result, ensure};
-use resonance_content::{
-    arte::{Catalogue, LearningRoute, LearningRules, document::Key},
-    characters::Key as CharacterKey,
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+use crate::prelude::*;
+use crate::{PreparedTechnique, TechniqueId};
+use resonance_content::arte::{
+    Catalogue, LearningRoute, LearningRules, MAX_USES,
+    document::{Entry, Key},
+    elemental::LEARNING_USES,
 };
 
 const BASE_LEARNING_ODDS: u32 = 8;
 const MIN_SUCCESSOR_CHANCE_PERCENT: u32 = 5;
 
-#[derive(Debug, Clone)]
-pub struct LearningCatalogue {
-    data: Arc<LearningData>,
-    learn_elemental_artes: bool,
-    learn_both_arte_paths: bool,
-}
-#[derive(Debug)]
-struct LearningData {
-    entries: resonance_content::resources::Catalogue<resonance_content::arte::document::Entry>,
-    definitions: Vec<LearningRow>,
-    learning: BTreeMap<CharacterKey, Vec<TechniqueId>>,
-}
-#[derive(Debug)]
-struct LearningRow {
-    learning: LearningRules<TechniqueId>,
-    elemental: bool,
-    learning_level: Option<u8>,
-    capabilities: resonance_content::arte::TechniqueCapabilities,
-}
-
-impl LearningCatalogue {
-    pub fn new(catalogue: Arc<Catalogue>) -> Result<Self> {
-        // Every prepared arte handle must fit, including entries no rule references.
-        ensure!(
-            catalogue.entries().len() <= usize::from(u16::MAX) + 1,
-            "too many techniques"
-        );
-        let id = |key: &Key| -> Result<TechniqueId> {
-            Ok(TechniqueId(u16::try_from(
-                catalogue.entries().resolve(key)?,
-            )?))
-        };
-        let definitions = catalogue
-            .entries()
-            .values()
-            .map(|entry| {
-                let source = &entry.rules;
-                let rule = &source.learning;
-                Ok(LearningRow {
-                    elemental: entry.menu.elemental_base.is_some(),
-                    learning_level: entry.learning_level(),
-                    capabilities: source.capabilities,
-                    learning: LearningRules {
-                        route: rule.route,
-                        parent: rule.parent.as_ref().map(id).transpose()?,
-                        technical_successor: rule
-                            .technical_successor
-                            .as_ref()
-                            .map(id)
-                            .transpose()?,
-                        strike_successor: rule.strike_successor.as_ref().map(id).transpose()?,
-                        parent_uses: rule.parent_uses,
-                        prerequisites: rule
-                            .prerequisites
-                            .iter()
-                            .map(|group| {
-                                Ok(resonance_content::arte::LearningPrerequisite {
-                                    any_of: group.any_of.iter().map(id).collect::<Result<_>>()?,
-                                    minimum_uses: group.minimum_uses,
-                                })
-                            })
-                            .collect::<Result<_>>()?,
-                        excludes: rule.excludes.iter().map(id).collect::<Result<_>>()?,
-                        minimum_angel_progress: rule.minimum_angel_progress,
-                    },
-                })
-            })
-            .collect::<Result<_>>()?;
-        // Steam rolls for base artes in the character's learning slot order.
-        let learning = catalogue
-            .learning()
+impl Training {
+    /// A form selects its own ordered slots while sharing the admitted learning links.
+    pub fn new(
+        catalogue: &Arc<Catalogue>,
+        repertoire: &[Key],
+        mut entry: LearningEntry,
+    ) -> Result<Self> {
+        let slots = repertoire
             .iter()
-            .map(|(owner, keys)| Ok((owner.clone(), keys.iter().map(id).collect::<Result<_>>()?)))
-            .collect::<Result<_>>()?;
-        Ok(Self {
-            data: Arc::new(LearningData {
-                entries: catalogue.entries().clone(),
-                definitions,
-                learning,
-            }),
-            learn_elemental_artes: false,
-            learn_both_arte_paths: false,
-        })
-    }
-    pub fn technique_id(&self, key: &Key) -> Result<TechniqueId> {
-        Ok(TechniqueId(u16::try_from(
-            self.data
-                .entries
-                .resolve(key)
-                .with_context(|| format!("unknown learning arte {key}"))?,
-        )?))
-    }
-
-    pub fn with_elemental_learning(mut self, enabled: bool) -> Self {
-        self.learn_elemental_artes = enabled;
-        self
-    }
-
-    pub fn with_both_arte_paths(mut self, enabled: bool) -> Self {
-        self.learn_both_arte_paths = enabled;
-        self
-    }
-
-    pub fn prepare_member(&self, mut entry: LearningEntry) -> Result<LearningMember> {
-        let allowed: BTreeSet<TechniqueId> = self
-            .data
-            .learning
-            .get(&entry.character)
-            .context("missing character learning list")?
-            .iter()
-            .copied()
-            .collect();
-        ensure!(
-            entry.level != 0 && entry.current.is_subset(&allowed),
-            "invalid learning member"
-        );
+            .map(|key| catalogue.technique_id(key))
+            .collect::<Result<Arc<[_]>>>()?;
+        (entry.level != 0 && entry.current.iter().all(|id| slots.contains(id)))
+            .require("invalid learning member")?;
         // Saved usage can outlive an arte's place on this character's learning list.
-        entry.counts.retain(|id, _| allowed.contains(id));
-        ensure!(
-            entry
-                .counts
-                .values()
-                .all(|count| *count <= resonance_content::arte::MAX_USES),
-            "invalid technique usage history"
-        );
+        entry.counts.retain(|id, _| slots.contains(id));
+        entry
+            .counts
+            .values()
+            .all(|count| *count <= MAX_USES)
+            .require("invalid technique usage history")?;
         for &id in &entry.current {
             entry.counts.entry(id).or_insert(0);
         }
-        Ok(LearningMember {
-            catalogue: self.clone(),
+        Ok(Training {
+            acquired: Vec::new(),
+            forgotten: BTreeSet::new(),
+            theft: Vec::new(),
+            catalogue: Arc::clone(catalogue),
             entry,
-            allowed,
+            slots,
         })
-    }
-
-    fn row(&self, id: TechniqueId) -> &LearningRow {
-        &self.data.definitions[id.index()]
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct LearningEntry {
-    pub character: CharacterKey,
     pub level: u8,
     pub balance: i8,
     pub angel_progress: u32,
+    pub learn_elemental_artes: bool,
+    pub learn_both_arte_paths: bool,
     pub current: BTreeSet<TechniqueId>,
     pub counts: BTreeMap<TechniqueId, u16>,
 }
 
+/// Live policy and progress of one fighter. Some encounters provide actions
+/// without a learning list. They can still restrict autonomous use.
+#[derive(Debug, Default, Clone)]
+pub struct Repertoire {
+    pub(crate) training: Option<Box<Training>>,
+    disabled: BTreeSet<ActionKey>,
+}
+
+impl Repertoire {
+    pub fn new(training: Training) -> Self {
+        Self {
+            training: Some(Box::new(training)),
+            ..Self::default()
+        }
+    }
+
+    pub fn training(&self) -> Option<&Training> {
+        self.training.as_deref()
+    }
+
+    pub(crate) fn activate(
+        setup: &mut crate::ActorSetup,
+        actions: &crate::ActionDefinitions,
+        balance: i8,
+    ) -> Self {
+        let mut repertoire = std::mem::take(&mut setup.repertoire);
+        if let Some(training) = &mut repertoire.training {
+            // The final loadout is authoritative, including any entry overrides.
+            training.entry.balance = balance;
+            // Title credit counts only the theft actions bound to this fighter.
+            training.theft.clear();
+            for row in &setup.techniques {
+                if let crate::ActionDefinition::Attack(attack) = &actions[row.action]
+                    && attack
+                        .events
+                        .iter()
+                        .any(|(_, event)| matches!(event, crate::AttackEvent::Steal(_)))
+                {
+                    training.theft.push(row.catalogue);
+                }
+            }
+        }
+        repertoire
+    }
+
+    pub(crate) fn validate(
+        &self,
+        party: bool,
+        controlled: bool,
+        actions: &BTreeSet<ActionKey>,
+    ) -> Result<()> {
+        (party || self.training.is_none()).require("technique learning needs a party actor")?;
+        (controlled || self.disabled.is_empty())
+            .require("disabled techniques require a controller")?;
+        self.disabled
+            .is_subset(actions)
+            .require("disabled technique is outside the actor's prepared capacity")
+    }
+
+    pub(crate) fn enabled(&self, action: ActionKey) -> bool {
+        !self.disabled.contains(&action)
+    }
+
+    pub fn set_enabled(&mut self, action: ActionKey, enabled: bool) -> bool {
+        if enabled {
+            self.disabled.remove(&action)
+        } else {
+            self.disabled.insert(action)
+        }
+    }
+
+    fn acquire(&mut self, technique: PreparedTechnique) -> Result<bool> {
+        let training = self
+            .training
+            .as_mut()
+            .context("technique acquisition needs a learning member")?;
+        if !training.mark_acquired(technique.catalogue)? {
+            return Ok(false);
+        }
+        self.set_enabled(technique.action, true);
+        Ok(true)
+    }
+
+    pub(crate) fn forget(&mut self, technique: PreparedTechnique) -> Result<()> {
+        self.training
+            .as_mut()
+            .context("Tech forget needs a learning member")?
+            .forget(technique.catalogue)?;
+        self.set_enabled(technique.action, false);
+        Ok(())
+    }
+}
+
+/// The catalogue and slot order are shared. Counts survive forgetting, and
+/// an arte can accumulate uses before it is permanently learned.
 #[derive(Debug, Clone)]
-pub struct LearningMember {
-    catalogue: LearningCatalogue,
+pub struct Training {
+    catalogue: Arc<Catalogue>,
     entry: LearningEntry,
-    allowed: BTreeSet<TechniqueId>,
+    slots: Arc<[TechniqueId]>,
+    theft: Vec<TechniqueId>,
+    // Bounded by the learning list even when the same arte is relearned.
+    acquired: Vec<TechniqueId>,
+    forgotten: BTreeSet<TechniqueId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,37 +174,90 @@ pub struct LearningAttempt {
     pub airborne: bool,
 }
 
-impl LearningMember {
+impl Training {
     pub fn current(&self) -> &BTreeSet<TechniqueId> {
         &self.entry.current
     }
     pub fn counts(&self) -> &BTreeMap<TechniqueId, u16> {
         &self.entry.counts
     }
+    fn slot(&self, id: TechniqueId) -> (&Key, &Entry) {
+        self.catalogue
+            .entries()
+            .entry(id.index())
+            .expect("validated learning slot")
+    }
+
+    /// Bind every available action in learning order, including unlearned
+    /// artes. Companion priority is applied only after action IDs are bound.
+    pub fn slots(&self) -> impl ExactSizeIterator<Item = (TechniqueId, &Key, &Entry)> {
+        self.slots.iter().map(|&id| {
+            let (key, entry) = self.slot(id);
+            (id, key, entry)
+        })
+    }
+
+    pub fn battle_priority(&self, id: TechniqueId) -> u64 {
+        self.catalogue.battle_priority(id.0)
+    }
+
+    /// Final membership changes are idempotent on a party snapshot. Release
+    /// bindings before assigning newly learned artes in first-acquisition order.
+    pub fn forgotten(&self) -> impl Iterator<Item = &Key> {
+        self.forgotten.iter().map(|&id| self.slot(id).0)
+    }
+    pub fn acquired(&self) -> impl Iterator<Item = &Key> {
+        self.acquired
+            .iter()
+            .filter(|&&id| self.learned(id))
+            .map(|&id| self.slot(id).0)
+    }
+    pub fn uses(&self) -> impl Iterator<Item = (&Key, u16)> {
+        self.counts()
+            .iter()
+            .map(|(&id, &uses)| (self.slot(id).0, uses))
+    }
+
+    pub(crate) fn theft_uses(&self, id: TechniqueId) -> Option<u16> {
+        self.theft.contains(&id).then(|| {
+            self.theft
+                .iter()
+                .map(|&technique| self.count(technique))
+                .fold(0, u16::saturating_add)
+        })
+    }
+
     pub(crate) fn record_use(&mut self, id: TechniqueId) -> Option<()> {
-        if !self.allowed.contains(&id) {
+        if !self.slots.contains(&id) {
             return None;
         }
         let count = self.entry.counts.entry(id).or_default();
-        *count = count
-            .saturating_add(1)
-            .min(resonance_content::arte::MAX_USES);
+        *count = count.saturating_add(1).min(MAX_USES);
         Some(())
     }
-    pub(crate) fn mark_acquired(&mut self, id: TechniqueId) -> Result<bool> {
-        ensure!(
-            self.allowed.contains(&id),
-            "acquired technique is outside learning list"
-        );
+    fn mark_acquired(&mut self, id: TechniqueId) -> Result<bool> {
+        self.slots
+            .contains(&id)
+            .require("acquired technique is outside learning list")?;
+        if !self.entry.current.insert(id) {
+            return Ok(false);
+        }
         self.entry.counts.entry(id).or_insert(0);
-        Ok(self.entry.current.insert(id))
+        self.forgotten.remove(&id);
+        if !self.acquired.contains(&id) {
+            self.acquired.push(id);
+        }
+        Ok(true)
     }
     pub(crate) fn forget(&mut self, id: TechniqueId) -> Result<bool> {
-        ensure!(
-            self.allowed.contains(&id),
-            "forgotten technique is outside learning list"
-        );
-        Ok(self.entry.current.remove(&id))
+        self.slots
+            .contains(&id)
+            .require("forgotten technique is outside learning list")?;
+        let removed = self.entry.current.remove(&id);
+        if removed {
+            self.forgotten.insert(id);
+        }
+        Ok(removed)
     }
     fn learned(&self, id: TechniqueId) -> bool {
         self.entry.current.contains(&id)
@@ -221,20 +265,6 @@ impl LearningMember {
     fn count(&self, id: TechniqueId) -> u16 {
         self.entry.counts.get(&id).copied().unwrap_or(0)
     }
-    fn eligible(&self, id: TechniqueId, attempt: LearningAttempt) -> bool {
-        let row = self.catalogue.row(id);
-        let capabilities = row.capabilities;
-        self.allowed.contains(&id)
-            && !self.entry.current.contains(&id)
-            && self.entry.angel_progress >= row.learning.minimum_angel_progress
-            && row
-                .learning_level
-                .is_some_and(|level| self.entry.level >= level)
-            && capabilities.spell == (attempt.mode == LearningMode::Casting)
-            && (capabilities.regal_family == Some(crate::RegalArteFamily::Aerial))
-                == attempt.airborne
-    }
-
     /// Visit base artes in learning slot order, consuming a roll for each eligible rule.
     pub fn select_after_count(
         &self,
@@ -242,88 +272,85 @@ impl LearningMember {
         available: impl Fn(TechniqueId) -> bool,
         mut random: impl FnMut() -> u32,
     ) -> Result<Option<TechniqueId>> {
+        let catalogue = &self.catalogue;
+        let both = self.entry.learn_both_arte_paths;
+        let route = LearningRoute::from_balance(self.entry.balance);
+        let casting = attempt.mode == LearningMode::Casting;
+        let rules = |id: TechniqueId| &catalogue.links()[id.index()];
+        let eligible = |id: TechniqueId| {
+            let (_, entry) = self.slot(id);
+            let capabilities = entry.rules.capabilities;
+            !self.learned(id)
+                && self.entry.angel_progress >= rules(id).minimum_angel_progress
+                && entry
+                    .learning_level()
+                    .is_some_and(|level| self.entry.level >= level)
+                && capabilities.spell == casting
+                && (capabilities.regal_family == Some(crate::RegalArteFamily::Aerial))
+                    == attempt.airborne
+                && self.meets_arte_requirements(rules(id))
+        };
         if let Some(current) = attempt.current {
-            ensure!(self.allowed.contains(&current), "unknown current technique");
-            let row = self.catalogue.row(current);
-            let spell = row.capabilities.spell;
-            if spell != (attempt.mode == LearningMode::Casting) {
+            self.slots
+                .contains(&current)
+                .require("unknown current technique")?;
+            let (_, entry) = self.slot(current);
+            if entry.rules.capabilities.spell != casting {
                 return Ok(None);
             }
-            if self.catalogue.learn_elemental_artes
-                && row.elemental
+            let count = self.count(current);
+            if self.entry.learn_elemental_artes
+                && entry.menu.elemental_base.is_some()
                 && !self.learned(current)
-                && self.count(current) >= resonance_content::arte::elemental::LEARNING_USES
+                && count >= LEARNING_USES
                 && available(current)
             {
                 return Ok(Some(current));
             }
-            let (next, opposite) = if self.entry.balance <= 0 {
-                (
-                    row.learning.technical_successor,
-                    row.learning.strike_successor,
-                )
-            } else {
-                (
-                    row.learning.strike_successor,
-                    row.learning.technical_successor,
-                )
-            };
-            let both_paths = self.catalogue.learn_both_arte_paths;
-            for next in [next, opposite.filter(|_| both_paths)]
-                .into_iter()
-                .flatten()
-            {
-                let requirements = &self.catalogue.row(next).learning;
-                if !available(next)
-                    || !self.eligible(next, attempt)
-                    || self.count(current) < requirements.parent_uses
-                    || (!both_paths && opposite.is_some_and(|id| self.learned(id)))
-                    || !self.meets_arte_requirements(requirements)
+            let links = rules(current);
+            let mut paths = [links.technical_successor, links.strike_successor];
+            if route == LearningRoute::Strike {
+                paths.reverse();
+            }
+            let opposite = paths[1];
+            if !both {
+                paths[1] = None;
+            }
+            let chance = (u32::from(self.entry.balance.unsigned_abs()) / 2)
+                .max(MIN_SUCCESSOR_CHANCE_PERCENT);
+            for next in paths.into_iter().flatten() {
+                if available(next)
+                    && self.slots.contains(&next)
+                    && count >= rules(next).parent_uses
+                    && (both || opposite.is_none_or(|id| !self.learned(id)))
+                    && eligible(next)
+                    && (both || random() % 100 < chance)
                 {
-                    continue;
-                }
-                let chance = (u32::from(self.entry.balance.unsigned_abs()) / 2)
-                    .max(MIN_SUCCESSOR_CHANCE_PERCENT);
-                if both_paths || random() % 100 < chance {
                     return Ok(Some(next));
                 }
             }
-            if attempt.mode == LearningMode::Martial {
+            if !casting {
                 return Ok(None);
             }
         }
-        for &id in &self.catalogue.data.learning[&self.entry.character] {
-            let row = self.catalogue.row(id);
-            if available(id)
-                && row.learning.parent.is_none()
-                && self.eligible(id, attempt)
-                && self.base_eligible(&row.learning)
-                && (self.catalogue.learn_both_arte_paths
-                    || random().is_multiple_of(BASE_LEARNING_ODDS))
-            {
-                return Ok(Some(id));
-            }
-        }
-        Ok(None)
-    }
-
-    fn base_eligible(&self, rule: &LearningRules<TechniqueId>) -> bool {
-        let route_matches = match rule.route {
-            Some(LearningRoute::Technical) => self.entry.balance <= 0,
-            Some(LearningRoute::Strike) => self.entry.balance > 0,
-            None => true,
-        };
-        (route_matches || self.catalogue.learn_both_arte_paths)
-            && self.meets_arte_requirements(rule)
+        // Steam rolls for base artes in the character's learning slot order.
+        Ok(self.slots.iter().copied().find(|&id| {
+            let rule = rules(id);
+            available(id)
+                && rule.parent.is_none()
+                && (both || rule.route.is_none_or(|path| path == route))
+                && eligible(id)
+                && (both || random().is_multiple_of(BASE_LEARNING_ODDS))
+        }))
     }
 
     fn meets_arte_requirements(&self, rule: &LearningRules<TechniqueId>) -> bool {
         !rule.excludes.iter().any(|&id| {
             let opposite_path = rule
                 .route
-                .zip(self.catalogue.row(id).learning.route)
+                .zip(self.catalogue.links()[id.index()].route)
                 .is_some_and(|(candidate, excluded)| candidate != excluded);
-            self.learned(id) && !(self.catalogue.learn_both_arte_paths && opposite_path)
+            self.learned(id) && !(self.entry.learn_both_arte_paths && opposite_path)
         }) && rule.prerequisites.iter().all(|group| {
             group
                 .any_of
@@ -333,84 +360,42 @@ impl LearningMember {
     }
 }
 
-/// Learned membership and learning operands for one actor. Prepared action
-/// capacity is separate; catalogue metadata alone does not make an action usable.
-#[derive(Debug, Clone)]
-pub struct TechniqueLearningMember {
-    pub actor: crate::ActorId,
-    pub member: LearningMember,
-}
-
 /// A successful acquisition published by the battle owner. The action handle
 /// names the existing actor-owned prepared technique; the event creates no executable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TechniqueAcquisition {
-    pub actor: crate::ActorId,
+    pub actor: ActorId,
     pub catalogue: TechniqueId,
-    pub action: crate::ActionKey,
+    pub action: ActionKey,
 }
 
-impl crate::PreparedBattle {
-    /// Join saved-party learning parameters. Acquisitions update the battle-local copy and are
-    /// persisted with results.
-    pub fn with_technique_learning_members(
-        mut self,
-        rows: Vec<TechniqueLearningMember>,
-    ) -> Result<Self> {
-        let mut actors = BTreeSet::new();
-        for row in &rows {
-            ensure!(
-                self.actors
-                    .get(row.actor.index())
-                    .is_some_and(|actor| actor.side == crate::Side::Party),
-                "technique learning member needs a prepared party actor"
-            );
-            ensure!(
-                actors.insert(row.actor),
-                "duplicate technique learning member"
-            );
-        }
-        self.technique_learning_members = rows;
-        Ok(self)
+impl Battle {
+    pub fn training(&self, actor: ActorId) -> Option<&Training> {
+        self.runtime.get(actor.index())?.repertoire.training()
     }
-}
 
-impl crate::Battle {
     /// Read the current live membership for a prepared usage identity. A
     /// missing owner means this encounter has no learning projection for it.
     /// Historical ledger rows remain valid after the live member forgets one.
-    pub fn current_techniques(&self, actor: crate::ActorId) -> Option<&BTreeSet<TechniqueId>> {
-        self.learning_members
-            .iter()
-            .find(|row| row.actor == actor)
-            .map(|row| row.member.current())
+    pub fn current_techniques(&self, actor: ActorId) -> Option<&BTreeSet<TechniqueId>> {
+        Some(self.training(actor)?.current())
     }
 
     pub(crate) fn is_direct_arte_upgrade(
         &self,
-        actor: crate::ActorId,
+        actor: ActorId,
         arte: TechniqueId,
         next: TechniqueId,
     ) -> bool {
-        self.learning_members
-            .iter()
-            .find(|row| row.actor == actor)
-            .and_then(|row| row.member.catalogue.data.definitions.get(arte.index()))
-            .is_some_and(|row| {
-                row.learning.technical_successor == Some(next)
-                    || row.learning.strike_successor == Some(next)
+        self.training(actor)
+            .and_then(|member| member.catalogue.links().get(arte.index()))
+            .is_some_and(|links| {
+                [links.technical_successor, links.strike_successor].contains(&Some(next))
             })
     }
 
-    pub fn technique_is_current(
-        &self,
-        actor: crate::ActorId,
-        catalogue: TechniqueId,
-    ) -> Option<bool> {
-        self.learning_members
-            .iter()
-            .find(|row| row.actor == actor)
-            .map(|row| row.member.current().contains(&catalogue))
+    pub fn technique_is_current(&self, actor: ActorId, catalogue: TechniqueId) -> Option<bool> {
+        Some(self.current_techniques(actor)?.contains(&catalogue))
     }
 
     /// Publish one selected acquisition only when its complete action body was
@@ -418,53 +403,31 @@ impl crate::Battle {
     /// direct callers cannot publish an unavailable action.
     pub fn record_technique_acquisition(
         &mut self,
-        actor: crate::ActorId,
+        actor: ActorId,
         catalogue: TechniqueId,
-    ) -> Result<crate::ActionKey> {
-        ensure!(!self.ended, "technique acquisition after battle completion");
-        let action = self
-            .prepared
-            .actor_setup
-            .get(actor.index())
-            .and_then(|setup| setup.technique_by_id(catalogue))
-            .map(|row| row.action)
-            .with_context(|| {
-                format!(
-                    "unprepared learning action for actor {} technique {}",
-                    actor.index(),
-                    catalogue
-                )
-            })?;
-        let row = self
-            .learning_members
-            .iter_mut()
-            .find(|row| row.actor == actor)
-            .context("technique acquisition needs a learning member")?;
-        if !row.member.mark_acquired(catalogue)? {
-            return Ok(action);
-        }
-        if let Some(control) = self
-            .runtime
-            .get_mut(actor.index())
-            .and_then(|state| state.control.as_mut())
-        {
-            control.disabled_techniques.remove(&action);
-        }
-        self.ledger
-            .technique_acquisitions
-            .push(TechniqueAcquisition {
+    ) -> Result<ActionKey> {
+        (!self.ended).require("technique acquisition after battle completion")?;
+        let technique = *self.prepared_technique(actor, catalogue).with_context(|| {
+            format!(
+                "unprepared learning action for actor {} technique {catalogue}",
+                actor.index()
+            )
+        })?;
+        let action = technique.action;
+        if self.runtime[actor].repertoire.acquire(technique)? {
+            let event = TechniqueAcquisition {
                 actor,
                 catalogue,
                 action,
+            };
+            self.ledger.technique_acquisitions.push(event);
+            let spell = self.prepared.casting(action).is_some();
+            self.pending_cues.push(Cue::TechniqueAcquired {
+                actor,
+                action,
+                spell,
             });
-        self.pending_cues.push(crate::Cue::TechniqueAcquired {
-            actor,
-            action,
-            spell: matches!(
-                &self.prepared.actions[action].execution,
-                crate::ActionExecution::Casting(_)
-            ),
-        });
+        }
         Ok(action)
     }
 

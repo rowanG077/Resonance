@@ -1,16 +1,10 @@
 //! Driver for tools/residency_probe.py; diagnostics stay outside the regression.
 use super::scenario::Scenario;
-use anyhow::{Result, ensure};
-use bevy::{prelude::*, time::TimeUpdateStrategy};
-use std::{
-    io::Write,
-    path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
-    },
-    time::Duration,
-};
+use crate::test_support::prelude::*;
+use anyhow::Result;
+use bevy::prelude::*;
+use resonance_game::clock::UPDATE_STEP;
+use std::io::Write;
 
 #[test]
 #[ignore = "diagnostic tool; run through tools/residency_probe.py"]
@@ -66,39 +60,12 @@ fn residency_probe() -> Result<()> {
     if let Some(rounds) = benchmark_rounds {
         return benchmark(&mut scenario, resolution, rounds);
     }
-    for map in [
-        Some(332),
-        Some(340),
-        Some(341),
-        Some(376),
-        Some(520),
-        Some(374),
-        Some(332),
-        None,
-        Some(332),
-        None,
-    ] {
-        // Build the initial save fixture before timing production admission.
-        match map {
-            Some(map) => {
-                scenario.request_scene(map)?;
-                scenario.wait_for_scene(map)?;
-            }
-            None => {
-                scenario.request_world()?;
-                scenario.wait_for_world()?;
-            }
-        }
+    let fields = [332, 340, 341, 376, 520, 374, 332];
+    for map in fields.into_iter().map(Some).chain([None, Some(332), None]) {
+        scenario.enter(map)?;
         eprintln!(
             "Scene {map:?}: {:.1} ms",
-            scenario
-                .app
-                .world()
-                .resource::<crate::transition_metrics::Trace>()
-                .last
-                .as_ref()
-                .unwrap()
-                .total_ms
+            scenario.last_transition().total_ms
         );
         if let Some(output) = &output {
             capture_scene(&mut scenario, output, map)?;
@@ -107,38 +74,25 @@ fn residency_probe() -> Result<()> {
     let request = scenario.battle()?;
     eprintln!(
         "Battle entry: {:.1} ms",
-        scenario
-            .app
-            .world()
-            .resource::<crate::transition_metrics::Trace>()
-            .last
-            .as_ref()
-            .unwrap()
-            .total_ms
+        scenario.last_transition().total_ms
     );
     if let Some(output) = &output {
         let capture_tick = scenario
             .app
-            .world()
-            .resource::<crate::battle::Owner>()
+            .read_resource::<crate::battle::Owner>()
             .frame_update()
             .unwrap()
             + 16;
-        scenario
-            .app
-            .insert_resource(TimeUpdateStrategy::ManualDuration(
-                resonance_game::clock::UPDATE_STEP,
-            ));
+        scenario.clock(UPDATE_STEP);
         scenario.wait("battle capture did not advance", |app| {
-            app.world()
-                .resource::<crate::battle::Owner>()
+            app.read_resource::<crate::battle::Owner>()
                 .frame_update()
                 .is_some_and(|tick| {
                     assert!(tick <= capture_tick, "battle passed capture tick: {tick}");
                     tick == capture_tick
                 })
         })?;
-        capture(&mut scenario.app, &output.join("battle.png"))?;
+        capture(&mut scenario, &output.join("battle.png"))?;
     }
     scenario.return_from_battle(request)?;
     let profile = crate::preparation_profile::take();
@@ -149,18 +103,17 @@ fn residency_probe() -> Result<()> {
 }
 
 fn benchmark(scenario: &mut Scenario, resolution: crate::Resolution, rounds: u32) -> Result<()> {
-    ensure!(rounds > 0, "benchmark rounds must be positive");
+    (rounds > 0).require("benchmark rounds must be positive")?;
     let path = std::env::var_os("RESONANCE_BENCHMARK_JSONL")
         .ok_or_else(|| anyhow::anyhow!("benchmark output path required"))?;
     let mut output = std::fs::File::create(path)?;
     let adapter = scenario
         .app
-        .world()
-        .resource::<bevy::render::renderer::RenderAdapterInfo>();
+        .read_resource::<bevy::render::renderer::RenderAdapterInfo>();
     let metadata = serde_json::json!({
         "kind": "metadata", "rounds": rounds, "resolution": resolution,
         "adapter": format!("{:?}", **adapter),
-        "anti_aliasing": format!("{:?}", scenario.app.world().resource::<crate::anti_aliasing::AntiAliasingSettings>().0),
+        "anti_aliasing": format!("{:?}", scenario.app.read_resource::<crate::anti_aliasing::AntiAliasingSettings>().0),
         "boot_ms": scenario.boot_ms, "formation": 1, "arena": 13,
         "simulation": "held field clock; realtime battle clock; shatter minimum duration disabled",
         "shatter_minimum_duration_disabled": true,
@@ -183,7 +136,7 @@ fn benchmark(scenario: &mut Scenario, resolution: crate::Resolution, rounds: u32
         record(scenario, &mut output, "field_battle", round)?;
         scenario.return_from_battle(request)?;
         record(scenario, &mut output, "battle_return", round)?;
-        scenario.enter_world()?;
+        scenario.enter(None)?;
         record(scenario, &mut output, "field_to_world", round)?;
         let request = scenario.battle_realtime()?;
         record(scenario, &mut output, "world_battle", round)?;
@@ -198,13 +151,9 @@ fn benchmark(scenario: &mut Scenario, resolution: crate::Resolution, rounds: u32
 }
 
 fn settle_field(scenario: &mut Scenario) -> Result<()> {
-    scenario
-        .app
-        .insert_resource(TimeUpdateStrategy::ManualDuration(
-            resonance_game::clock::UPDATE_STEP,
-        ));
+    scenario.clock(UPDATE_STEP);
     scenario.wait("benchmark field entry fade did not open", |app| {
-        let events = app.world().resource::<crate::new_game::Session>().events();
+        let events = &app.read_resource::<crate::new_game::Session>().events;
         events.world.brightness() >= 1.
     })?;
     let _ = crate::preparation_profile::take();
@@ -212,12 +161,8 @@ fn settle_field(scenario: &mut Scenario) -> Result<()> {
 }
 
 fn record(scenario: &Scenario, output: &mut std::fs::File, kind: &str, round: u32) -> Result<()> {
-    let trace = scenario
-        .app
-        .world()
-        .resource::<crate::transition_metrics::Trace>();
-    let transition = trace.last.as_ref().unwrap();
-    ensure!(transition.outcome == "ready", "benchmark transition failed");
+    let transition = scenario.last_transition();
+    (transition.outcome == "ready").require("benchmark transition failed")?;
     let value = serde_json::json!({
         "kind": kind, "round": round, "transition": transition,
         "preparation_scopes": crate::preparation_profile::take(),
@@ -233,13 +178,9 @@ fn record(scenario: &Scenario, output: &mut std::fs::File, kind: &str, round: u3
 
 fn capture_scene(scenario: &mut Scenario, output: &Path, map: Option<u32>) -> Result<()> {
     if map.is_some() {
-        scenario
-            .app
-            .insert_resource(TimeUpdateStrategy::ManualDuration(
-                resonance_game::clock::UPDATE_STEP,
-            ));
+        scenario.clock(UPDATE_STEP);
         scenario.wait("field entry fade did not open", |app| {
-            let events = app.world().resource::<crate::new_game::Session>().events();
+            let events = &app.read_resource::<crate::new_game::Session>().events;
             events
                 .world
                 .fade
@@ -248,7 +189,7 @@ fn capture_scene(scenario: &mut Scenario, output: &Path, map: Option<u32>) -> Re
         })?;
     }
     capture(
-        &mut scenario.app,
+        scenario,
         &output.join(match map {
             None => "world.png".into(),
             Some(map) => format!("field.{map}.png"),
@@ -256,14 +197,8 @@ fn capture_scene(scenario: &mut Scenario, output: &Path, map: Option<u32>) -> Re
     )
 }
 
-fn capture(app: &mut App, path: &Path) -> Result<()> {
-    let failed = Arc::new(AtomicBool::new(false));
-    let written = Arc::new(AtomicU32::new(0));
-    crate::new_game_capture::screenshot_held(app, path.into(), failed.clone(), written.clone())?;
-    ensure!(
-        !failed.load(Ordering::Acquire) && written.load(Ordering::Acquire) == 1,
-        "scene readback failed"
-    );
-    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+fn capture(scenario: &mut Scenario, path: &Path) -> Result<()> {
+    crate::test_support::gpu::capture_held(&mut scenario.app, path)?;
+    scenario.clock(Duration::ZERO);
     Ok(())
 }

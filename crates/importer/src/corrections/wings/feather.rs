@@ -1,0 +1,82 @@
+//! Restore Lloyd's scrolling sparkle layer over the stationary Steam feathers.
+use crate::{model, prelude::*, ui_images};
+use resonance_content::field::{LOCAL_MODEL_RESOURCES, document};
+use resonance_formats::ktx2;
+use symphonia_constants::{FieldId, FieldModelId};
+
+pub(super) fn cook(job: Import<'_>, models: &document::ModelMappings) -> Result<()> {
+    let output = job.output;
+    let mask = sparkle_mask(job.source)?;
+    // Great Seed uses the shared model. The Tower has its own copy and clips.
+    let tower = FieldId::TowerOfSalvation0152.resource_name().unwrap();
+    let actors: document::Actors = output.load(&format!("fields/{tower}/actors.jsonc"))?;
+    for (key, descriptor) in [
+        (
+            models.target(FieldModelId::BlueFeather.raw())?,
+            "npc_all_b359_OBJ000.TOMDLB_D",
+        ),
+        (
+            actors.local_target(LOCAL_MODEL_RESOURCES.start)?,
+            "ela_d05_b000_OBJ000.TOMDLB_D",
+        ),
+    ] {
+        let mut model: document::Model = output.entry(key)?;
+        let [part] = model.parts.as_mut_slice() else {
+            bail!("unexpected feather parts in {key}");
+        };
+        let [material] = part.materials.as_mut_slice() else {
+            bail!("unexpected feather materials in {key}");
+        };
+        (part.textures.len() == 1 && material.multiply.is_none())
+            .require_with(|| format!("unexpected feather stages in {key}"))?;
+        // The feather controller scrolls texture 1 on all three passes.
+        let mut binding = material.color.clone().context("missing feather sampler")?;
+        binding.texture = 1;
+        material.multiply = Some(binding);
+        material.depth_write = true;
+        let path = format!("{key}/textures/body-texture-1.ktx2");
+        output.save_bytes(&path, &mask)?;
+        part.textures.push(path);
+        output.save_bytes(&part.mesh, &feather_mesh(job.source, descriptor)?)?;
+        output.publish(key, &model)?;
+    }
+    Ok(())
+}
+
+fn sparkle_mask(source: &Source) -> Result<Vec<u8>> {
+    // Blue Sparkle Wings repeats the motif in red. Map its 24–255 range
+    // to the original mask's 126–255 opacity, leaving feather RGB untouched.
+    let mut image = ui_images::read(source, "NPC_ALL_B357_PIC000_PIC000.totexb_d")?;
+    (image.dimensions() == (64, 64)).require("unexpected wing sparkle sheet")?;
+    for pixel in image.pixels_mut() {
+        let intensity = f32::from(pixel[0].saturating_sub(24)) / 231.;
+        *pixel = image::Rgba([255, 255, 255, 126 + (intensity * 129.).round() as u8]);
+    }
+    Ok(ktx2::encode_rgba8(64, 64, image.as_raw())?)
+}
+
+fn feather_mesh(source: &Source, descriptor: &str) -> Result<Vec<u8>> {
+    let mut native = model::Model::read(source, descriptor)?;
+    let [mesh] = native.meshes.as_mut_slice() else {
+        bail!("unexpected feather mesh in {descriptor}");
+    };
+    let [uvs] = mesh.texcoords.as_slice() else {
+        bail!("unexpected feather UVs in {descriptor}");
+    };
+    // Steam shifts whole triangles by integer repeats. Removing those shifts
+    // before fitting UV1 puts every corner within 0.028 texel of the original.
+    let sparkles = uvs
+        .iter()
+        .map(|[u, v]| {
+            [
+                u.rem_euclid(1.) * 7.841 - 2.746,
+                v.rem_euclid(1.) * 2.07975 - 0.3981,
+            ]
+        })
+        .collect();
+    mesh.texcoords.push(sparkles);
+    // Replace Steam's baked dimming with RGB565 white and let the mask fade it.
+    mesh.colors
+        .fill([248. / 255., 252. / 255., 248. / 255., 1.]);
+    native.glb(&native.materials.tints())
+}

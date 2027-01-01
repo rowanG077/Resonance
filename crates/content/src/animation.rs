@@ -1,17 +1,15 @@
 //! Standard glTF animation tracks and renderer-independent skeletal poses.
+use crate::prelude::*;
 mod codec;
 pub use crate::media::validate_reference;
 pub use codec::{Bank, BankWriter};
 mod named;
 pub use named::NamedMotion;
 mod tracks;
-pub use tracks::{Channel, Interpolation, Motion, NodeTrack, Track};
+pub use tracks::{Channel, Interpolation, Motion, NodeTrack, Track, keys};
 pub mod pose;
 mod skeleton;
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
-pub use skeleton::joint_names_from_glb;
-pub(crate) use skeleton::scene_nodes_from_glb;
+pub use skeleton::{Geometry, joint_names_from_glb};
 pub(crate) use skeleton::{node_parents, rest_transform};
 
 /// The game animation clock. glTF timestamps are stored in seconds.
@@ -21,7 +19,7 @@ pub const FRAME_HZ: f32 = 30.;
 #[derive(Debug, Clone, Eq, Ord, PartialEq, PartialOrd, Hash)]
 pub struct MotionRef {
     pub source: crate::media::StorageKey,
-    pub clip: Option<String>,
+    pub clip: Option<std::sync::Arc<str>>,
 }
 
 /// Capture the binding and GLB without changing the authored reference.
@@ -35,7 +33,8 @@ pub(crate) fn capture(snapshot: &mut crate::library::Snapshot, reference: &str) 
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Skeleton {
-    pub bones: Vec<Bone>,
+    /// Captured actors, weapons and effects share the same ordered bind pose.
+    pub bones: std::sync::Arc<Vec<Bone>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -68,12 +67,19 @@ impl TransformChannels {
         self.0 & 1 != 0
     }
 
+    fn rotation(self) -> bool {
+        self.0 & 4 != 0
+    }
+    fn translation(self) -> bool {
+        self.0 & 8 != 0
+    }
+
     pub fn any(self) -> bool {
         self.0 != 0
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy, PartialEq)]
 #[serde(default)]
 pub struct Transform {
     pub translation: [f32; 3],
@@ -95,55 +101,109 @@ impl Default for Transform {
 /// Column-major affine matrix, in the model's authored coordinate system.
 pub type Matrix = [[f32; 4]; 4];
 
-#[derive(Debug, Clone)]
-pub struct Pose {
-    pub local: Vec<Transform>,
-    pub global: Vec<Matrix>,
+/// Walk a forest once in parent-first order, even when node IDs are unsorted.
+/// Check each starting node in file order before inspecting its ancestors.
+/// The reusable path avoids recursion on deep editor hierarchies.
+pub fn walk_forest(
+    count: usize,
+    cycle: &str,
+    parent: impl Fn(usize) -> Option<usize>,
+    check: impl Fn(usize) -> Result<()>,
+    mut visit: impl FnMut(usize, Option<usize>),
+) -> Result<()> {
+    let mut state = vec![0_u8; count];
+    let mut path = Vec::new();
+    for start in 0..count {
+        check(start)?;
+        let mut cursor = Some(start);
+        while let Some(node) = cursor {
+            let mark = state.get_mut(node).context("invalid bone parent")?;
+            if *mark == 2 {
+                break;
+            }
+            (*mark == 0).require_with(|| format!("{cycle}"))?;
+            *mark = 1;
+            path.push(node);
+            cursor = parent(node);
+        }
+        while let Some(node) = path.pop() {
+            visit(node, parent(node));
+            state[node] = 2;
+        }
+    }
+    Ok(())
+}
+
+impl Bone {
+    fn in_parent(&self, local: pose::LocalPose) -> pose::LocalPose {
+        self.parent_transform.map_or(local, |matrix| {
+            pose::LocalPose::Affine(multiply(matrix, local.matrix()))
+        })
+    }
 }
 
 impl Skeleton {
+    pub fn bones_mut(&mut self) -> &mut Vec<Bone> {
+        std::sync::Arc::make_mut(&mut self.bones)
+    }
+
+    fn walk(
+        &self,
+        check: impl Fn(usize) -> Result<()>,
+        visit: impl FnMut(usize, Option<usize>),
+    ) -> Result<()> {
+        walk_forest(
+            self.bones.len(),
+            "cyclic bone hierarchy",
+            |i| self.bones[i].parent.map(usize::from),
+            check,
+            visit,
+        )
+    }
+
     pub fn single(name: impl Into<String>) -> Self {
-        Self {
-            bones: vec![Bone {
+        Self::roots([name])
+    }
+
+    pub fn roots(names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let bones = names
+            .into_iter()
+            .map(|name| Bone {
                 name: name.into(),
                 parent: None,
                 parent_transform: None,
                 shadow_bounds: true,
                 bind: Transform::default(),
-            }],
+            })
+            .collect();
+        Self {
+            bones: std::sync::Arc::new(bones),
         }
     }
 
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.bones.is_empty() && self.bones.len() <= u16::MAX as usize,
-            "invalid bone count"
-        );
-        for (index, bone) in self.bones.iter().enumerate() {
-            ensure!(!bone.name.is_empty(), "empty name for bone {index}");
-            bone.bind.validate()?;
-            if let Some(matrix) = bone.parent_transform {
-                ensure!(
-                    matrix.iter().flatten().all(|value| value.is_finite()),
-                    "invalid parent transform for bone {index}"
-                );
-            }
-            let mut cursor = bone.parent;
-            let mut depth = 0;
-            while let Some(parent) = cursor {
-                ensure!(
-                    usize::from(parent) != index && depth < self.bones.len(),
-                    "cyclic bone hierarchy"
-                );
-                cursor = self
-                    .bones
-                    .get(usize::from(parent))
-                    .context("invalid bone parent")?
-                    .parent;
-                depth += 1;
-            }
-        }
-        Ok(())
+        (!self.bones.is_empty() && self.bones.len() <= u16::MAX as usize)
+            .require("invalid bone count")?;
+        self.walk(
+            |index| {
+                let bone = &self.bones[index];
+                (!bone.name.is_empty()).require_with(|| format!("empty name for bone {index}"))?;
+                bone.bind.validate()?;
+                if let Some(matrix) = bone.parent_transform {
+                    matrix
+                        .iter()
+                        .flatten()
+                        .all(|value| value.is_finite())
+                        .require_with(|| format!("invalid parent transform for bone {index}"))?;
+                }
+                Ok(())
+            },
+            |_, _| {},
+        )
+    }
+
+    pub fn names(&self) -> impl ExactSizeIterator<Item = &String> + Clone {
+        self.bones.iter().map(|bone| &bone.name)
     }
 
     pub fn bone(&self, name: &str) -> Option<u16> {
@@ -153,15 +213,13 @@ impl Skeleton {
             .map(|i| i as u16)
     }
 
-    pub fn bind_pose(&self) -> Result<Pose> {
-        self.pose(self.bones.iter().map(|b| b.bind).collect())
+    pub fn bind_pose(&self) -> Result<pose::Palette> {
+        pose::Palette::bind(self)
     }
 
-    pub fn sample(&self, motion: &Motion, frame: f32) -> Result<Pose> {
-        ensure!(
-            frame.is_finite() && frame >= 0. && frame <= motion.duration_frames,
-            "motion frame outside clip"
-        );
+    /// Rebasing flat motion deltas needs only the authored local TRS channels.
+    pub(crate) fn sample_trs(&self, motion: &Motion, frame: f32) -> Result<Vec<Transform>> {
+        motion.check_frame(frame)?;
         let mut local = self.bones.iter().map(|bone| bone.bind).collect::<Vec<_>>();
         for track in &motion.tracks {
             let bind = local
@@ -169,7 +227,7 @@ impl Skeleton {
                 .context("motion bone outside skeleton")?;
             *bind = track.sample(frame, *bind)?;
         }
-        self.pose(local)
+        Ok(local)
     }
 
     /// Attachment queries evaluate the original curves, including affine keys,
@@ -182,23 +240,19 @@ impl Skeleton {
         point: [f32; 3],
     ) -> Result<[f32; 3]> {
         let point = transform_point(self.sample_matrix(motion, frame, bone)?, point);
-        ensure!(
-            point.iter().all(|v| v.is_finite()),
-            "invalid attachment position"
-        );
+        point
+            .iter()
+            .all(|v| v.is_finite())
+            .require("invalid attachment position")?;
         Ok(point)
     }
 
     pub fn sample_matrix(&self, motion: &Motion, frame: f32, bone: u16) -> Result<Matrix> {
-        self.sample_layered_matrix(&[(motion, frame)], bone)
-    }
-
-    /// Later layers replace only the bones they animate, retaining other branches.
-    pub fn sample_layered_matrix(&self, layers: &[(&Motion, f32)], bone: u16) -> Result<Matrix> {
-        self.sample_adjusted_matrix(layers, bone, false, &|_, _, local| local)
+        self.sample_adjusted_matrix(&[(motion, frame)], bone, false, &|_, _, local| local)
     }
 
     /// Apply local joint adjustments before composing the attachment's ancestor chain.
+    /// Without channel composition, each layer replaces only the bones it animates.
     pub fn sample_adjusted_matrix(
         &self,
         layers: &[(&Motion, f32)],
@@ -207,144 +261,44 @@ impl Skeleton {
         adjust: &impl Fn(u16, &Bone, pose::LocalPose) -> pose::LocalPose,
     ) -> Result<Matrix> {
         for &(motion, frame) in layers {
-            ensure!(
-                frame.is_finite() && frame >= 0. && frame <= motion.duration_frames,
-                "motion frame outside clip"
-            );
+            motion.check_frame(frame)?;
         }
-        self.sampled_global(layers, bone, 0, compose_channels, adjust)
-    }
-
-    fn sampled_global(
-        &self,
-        layers: &[(&Motion, f32)],
-        index: u16,
-        depth: usize,
-        compose_channels: bool,
-        adjust: &impl Fn(u16, &Bone, pose::LocalPose) -> pose::LocalPose,
-    ) -> Result<Matrix> {
-        ensure!(depth < self.bones.len(), "cyclic attachment hierarchy");
-        let bone = self
-            .bones
-            .get(usize::from(index))
-            .context("missing attachment bone")?;
-        let mut tracks = layers.iter().filter_map(|&(motion, frame)| {
-            motion
-                .tracks
-                .iter()
-                .find(|track| track.bone == index)
-                .map(|track| (track, frame))
-        });
-        let mut local = pose::LocalPose::Trs(bone.bind);
-        if compose_channels {
-            for (track, frame) in tracks {
-                let bind = match local {
-                    pose::LocalPose::Trs(previous) => previous,
-                    pose::LocalPose::Affine(_) => bone.bind,
-                };
-                local = pose::sample_bone(bind, Some(track), frame)?.value();
+        // Evaluate adjustments from the requested joint upwards, then compose
+        // parent first to retain the authored floating-point multiplication order.
+        let mut path = Vec::new();
+        let mut cursor = Some(bone);
+        while let Some(index) = cursor {
+            (path.len() < self.bones.len()).require("cyclic attachment hierarchy")?;
+            let bone = self
+                .bones
+                .get(usize::from(index))
+                .context("missing attachment bone")?;
+            let mut tracks = layers.iter().filter_map(|&(motion, frame)| {
+                motion
+                    .tracks
+                    .iter()
+                    .find(|track| track.bone == index)
+                    .map(|track| (track, frame))
+            });
+            let mut local = pose::LocalPose::Trs(bone.bind);
+            if compose_channels {
+                for (track, frame) in tracks {
+                    let bind = match local {
+                        pose::LocalPose::Trs(previous) => previous,
+                        pose::LocalPose::Affine(_) => bone.bind,
+                    };
+                    local = track.sample_pose(frame, bind)?;
+                }
+            } else if let Some((track, frame)) = tracks.next_back() {
+                local = track.sample_pose(frame, bone.bind)?;
             }
-        } else if let Some((track, frame)) = tracks.next_back() {
-            local = pose::sample_bone(bone.bind, Some(track), frame)?.value();
+            path.push(bone.in_parent(adjust(index, bone, local)).matrix());
+            cursor = bone.parent;
         }
-        let local = pose::BonePose::complete(adjust(index, bone, local)).matrix();
-        let local = bone
-            .parent_transform
-            .map_or(local, |parent| multiply(parent, local));
-        match bone.parent {
-            Some(parent) => Ok(multiply(
-                self.sampled_global(layers, parent, depth + 1, compose_channels, adjust)?,
-                local,
-            )),
-            None => Ok(local),
-        }
-    }
-
-    /// Blend local transforms, then compose the hierarchy. The combat clock
-    /// supplies the transition weight; this function does not advance time.
-    pub fn blend(&self, from: &Pose, to: &Pose, weight: f32) -> Result<Pose> {
-        ensure!(
-            from.local.len() == self.bones.len()
-                && to.local.len() == self.bones.len()
-                && weight.is_finite()
-                && (0. ..=1.).contains(&weight),
-            "invalid pose blend"
-        );
-        self.pose(
-            from.local
-                .iter()
-                .zip(&to.local)
-                .map(|(a, b)| a.blend(*b, weight))
-                .collect(),
-        )
-    }
-
-    pub fn pose(&self, local: Vec<Transform>) -> Result<Pose> {
-        let matrices = local
-            .iter()
-            .map(|transform| transform.matrix())
-            .collect::<Vec<_>>();
-        self.pose_with_matrices(local, &matrices)
-    }
-
-    /// Explicit local matrices retain model-controller products that contain shear.
-    pub fn pose_with_matrices(&self, local: Vec<Transform>, matrices: &[Matrix]) -> Result<Pose> {
-        ensure!(
-            local.len() == self.bones.len() && matrices.len() == local.len(),
-            "pose bone count differs from skeleton"
-        );
-        Ok(Pose {
-            local,
-            global: self.global_matrices(matrices)?,
-        })
-    }
-
-    pub fn global_matrices(&self, matrices: &[Matrix]) -> Result<Vec<Matrix>> {
-        ensure!(
-            matrices.len() == self.bones.len(),
-            "pose bone count differs from skeleton"
-        );
-        let mut global = vec![None; matrices.len()];
-        for index in 0..matrices.len() {
-            self.compose(index, matrices, &mut global, 0)?;
-        }
-        Ok(global.into_iter().map(Option::unwrap).collect())
-    }
-
-    fn compose(
-        &self,
-        index: usize,
-        local: &[Matrix],
-        global: &mut [Option<Matrix>],
-        depth: usize,
-    ) -> Result<Matrix> {
-        ensure!(depth < self.bones.len(), "cyclic bone hierarchy");
-        if let Some(matrix) = *global.get(index).context("invalid bone parent")? {
-            return Ok(matrix);
-        }
-        let matrix = self.bones[index]
-            .parent_transform
-            .map_or(local[index], |parent| multiply(parent, local[index]));
-        let matrix = if let Some(parent) = self.bones[index].parent {
-            multiply(
-                self.compose(usize::from(parent), local, global, depth + 1)?,
-                matrix,
-            )
-        } else {
-            matrix
-        };
-        global[index] = Some(matrix);
-        Ok(matrix)
-    }
-}
-
-impl Pose {
-    pub fn point(&self, bone: u16, point: [f32; 3]) -> Result<[f32; 3]> {
-        let matrix = self
-            .global
-            .get(usize::from(bone))
-            .context("missing posed bone")?;
-        Ok(transform_point(*matrix, point))
+        path.into_iter()
+            .rev()
+            .reduce(multiply)
+            .context("missing attachment bone")
     }
 }
 
@@ -377,47 +331,39 @@ impl Transform {
     }
 
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.translation
-                .iter()
-                .chain(&self.scale)
-                .chain(&self.rotation)
-                .all(|v| v.is_finite())
-                && dot(self.rotation, self.rotation) > 0.5,
-            "invalid bone transform"
-        );
-        Ok(())
+        (self
+            .translation
+            .iter()
+            .chain(&self.scale)
+            .chain(&self.rotation)
+            .all(|v| v.is_finite())
+            && dot(self.rotation, self.rotation) > 0.5)
+            .require("invalid bone transform")
+    }
+
+    fn represents(self, matrix: Matrix) -> bool {
+        self.matrix()
+            .into_iter()
+            .flatten()
+            .zip(matrix.into_iter().flatten())
+            .all(|(value, original)| (value - original).abs() <= 0.0001 * (1. + original.abs()))
     }
 
     pub fn matrix(self) -> Matrix {
-        let [x, y, z, w] = normalize(self.rotation);
-        let [sx, sy, sz] = self.scale;
-        [
-            [
-                (1. - 2. * (y * y + z * z)) * sx,
-                2. * (x * y + z * w) * sx,
-                2. * (x * z - y * w) * sx,
-                0.,
-            ],
-            [
-                2. * (x * y - z * w) * sy,
-                (1. - 2. * (x * x + z * z)) * sy,
-                2. * (y * z + x * w) * sy,
-                0.,
-            ],
-            [
-                2. * (x * z + y * w) * sz,
-                2. * (y * z - x * w) * sz,
-                (1. - 2. * (x * x + y * y)) * sz,
-                0.,
-            ],
-            [
-                self.translation[0],
-                self.translation[1],
-                self.translation[2],
-                1.,
-            ],
-        ]
+        // Cyclic coordinate order keeps the quaternion expansion and multiplication
+        // order identical for all three scaled basis columns.
+        let q = normalize(self.rotation);
+        let mut matrix = [[0.; 4]; 4];
+        for i in 0..3 {
+            let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+            let scale = self.scale[i];
+            matrix[i][i] = (1. - 2. * (q[j] * q[j] + q[k] * q[k])) * scale;
+            matrix[i][j] = 2. * (q[i] * q[j] + q[k] * q[3]) * scale;
+            matrix[i][k] = 2. * (q[i] * q[k] - q[j] * q[3]) * scale;
+        }
+        matrix[3][..3].copy_from_slice(&self.translation);
+        matrix[3][3] = 1.;
+        matrix
     }
 }
 
@@ -450,10 +396,8 @@ pub fn matrix_rotation(matrix: Matrix) -> Result<[f32; 4]> {
         q[k] = (m(i, k) + m(k, i)) * scale;
     }
     let length = q.iter().map(|v| v * v).sum::<f32>();
-    ensure!(
-        q.iter().all(|v| v.is_finite()) && length.is_finite() && length > 0.,
-        "invalid native matrix rotation"
-    );
+    (q.iter().all(|v| v.is_finite()) && length.is_finite() && length > 0.)
+        .require("invalid native matrix rotation")?;
     Ok(q.map(|v| v / length.sqrt()))
 }
 
@@ -468,6 +412,14 @@ pub fn multiply(a: Matrix, b: Matrix) -> Matrix {
             -0.0 + a[0][row] * b[0] + a[1][row] * b[1] + a[2][row] * b[2] + a[3][row] * b[3]
         })
     })
+}
+
+/// glTF uses Y-up. Field cameras and collision meshes use X/Y followed by height.
+pub(crate) fn to_gltf([x, y, height]: [f32; 3]) -> [f32; 3] {
+    [x, height, -y]
+}
+pub(crate) fn from_gltf([x, height, z]: [f32; 3]) -> [f32; 3] {
+    [x, -z, height]
 }
 
 #[inline]
@@ -539,5 +491,50 @@ mod multiply_tests {
                 assert!(e.to_bits() == x.to_bits() || (e.is_nan() && x.is_nan()));
             }
         }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixture {
+    use super::*;
+    use glam::Quat;
+
+    /// A single joint, with optional helper nodes between it and its parent.
+    pub fn clip(duration_frames: f32, nodes: impl IntoIterator<Item = NodeTrack>) -> Motion {
+        let nodes = nodes
+            .into_iter()
+            .map(Into::into)
+            .collect::<smallvec::SmallVec<[_; 1]>>();
+        let mut tracks = Vec::new();
+        if !nodes.is_empty() {
+            tracks.push(Track { bone: 0, nodes });
+        }
+        Motion {
+            duration_frames,
+            tracks,
+        }
+    }
+
+    pub use super::keys;
+
+    pub fn rotation(to: Quat) -> Channel<4> {
+        keys(
+            Interpolation::Linear,
+            [0., 1.],
+            [Quat::IDENTITY.to_array(), to.to_array()],
+        )
+    }
+
+    pub fn cubic<const N: usize>(
+        end: f32,
+        start: [f32; N],
+        out: [f32; N],
+        finish: [f32; N],
+    ) -> Channel<N> {
+        keys(
+            Interpolation::CubicSpline,
+            [0., end],
+            [[0.; N], start, out, [0.; N], finish, [0.; N]],
+        )
     }
 }

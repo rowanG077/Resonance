@@ -1,41 +1,22 @@
 //! Named normal-attack roles and directional combo choices.
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "kebab-case")]
-pub enum Role {
-    Neutral,
-    Rising,
-    Thrust,
-    Low,
-    Finisher,
-    AerialSlash,
-    AerialThrust,
+asset_choices! {
+    mapped name -> &'static str;
+    #[derive(PartialOrd, Ord)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum Role {
+        Neutral => "neutral",
+        Rising => "rising",
+        Thrust => "thrust",
+        Low => "low",
+        Finisher => "finisher",
+        AerialSlash => "aerial-slash",
+        AerialThrust => "aerial-thrust",
+    }
 }
 
 impl Role {
-    pub const ALL: [Self; 7] = [
-        Self::Neutral,
-        Self::Rising,
-        Self::Thrust,
-        Self::Low,
-        Self::Finisher,
-        Self::AerialSlash,
-        Self::AerialThrust,
-    ];
-
     pub fn airborne(self) -> bool {
         matches!(self, Self::AerialSlash | Self::AerialThrust)
     }
@@ -51,28 +32,11 @@ impl Role {
             (false, Direction::Side) => Self::Low,
         }
     }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Neutral => "neutral",
-            Self::Rising => "rising",
-            Self::Thrust => "thrust",
-            Self::Low => "low",
-            Self::Finisher => "finisher",
-            Self::AerialSlash => "aerial-slash",
-            Self::AerialThrust => "aerial-thrust",
-        }
-    }
 }
 
-#[derive(
-    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse, strict, Default, PartialEq, Eq)]
 pub struct Choices {
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub directions: BTreeSet<Role>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Role>,
 }
 

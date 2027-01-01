@@ -1,44 +1,5 @@
 //! Mapped field buttons, sampled once per gameplay update.
-use resonance_content::input::StandardAction;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-#[repr(u16)]
-pub enum Button {
-    Left = 0x0001,
-    Right = 0x0002,
-    Down = 0x0004,
-    Up = 0x0008,
-    Skit = 0x0010,
-    NextPage = 0x0020,
-    PreviousPage = 0x0040,
-    Accept = 0x0100,
-    Cancel = 0x0200,
-    Ring = 0x0400,
-    Menu = 0x0800,
-    Start = 0x1000,
-}
-
-impl Button {
-    /// The field and shared menus also accept the D-pad's battle orders for navigation.
-    pub const ACTIONS: [(Self, &'static [StandardAction]); 12] = {
-        use StandardAction as A;
-        [
-            (Self::Accept, &[A::Confirm]),
-            (Self::Cancel, &[A::Cancel]),
-            (Self::Skit, &[A::Skit]),
-            (Self::Menu, &[A::Menu]),
-            (Self::Start, &[A::Start]),
-            (Self::Ring, &[A::Alternate]),
-            (Self::PreviousPage, &[A::Previous]),
-            (Self::NextPage, &[A::Next]),
-            (Self::Left, &[A::MoveLeft, A::OrderLeft]),
-            (Self::Right, &[A::MoveRight, A::OrderRight]),
-            (Self::Down, &[A::MoveDown, A::OrderCancel]),
-            (Self::Up, &[A::MoveUp, A::OrderUp]),
-        ]
-    };
-}
+pub use resonance_content::input::FieldButton as Button;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Buttons(u16);
@@ -105,5 +66,14 @@ impl Input {
             2 => self.released.0,
             _ => 0,
         })
+    }
+}
+
+impl crate::GameWorld {
+    /// Releasing the lock and handing back field control are separate:
+    /// the handoff can still be waiting on a fade or foreground interaction.
+    pub(crate) fn clear_input_lock(&mut self) {
+        self.mapped_input_disabled = false;
+        self.mapped_input_foreground = None;
     }
 }

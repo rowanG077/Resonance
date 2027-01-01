@@ -1,20 +1,176 @@
 //! Checked writes into a staged asset library.
-use anyhow::{Context, Result, ensure};
+use crate::{
+    collections::{self, Document},
+    prelude::*,
+};
 use resonance_content::{
-    action,
+    SceneClip, action,
     animation::{BankWriter, Motion, Skeleton},
-    localization::{self, Language},
+    library,
     media::Binding,
-    resources::{Key, Resource},
+    resources::Key,
 };
-use std::{
-    collections::BTreeMap,
-    fs,
-    path::{Component, Path, PathBuf},
-};
+use std::{fs, path::PathBuf};
 
 pub(crate) type AssetFile = (String, Vec<u8>);
 pub(crate) type AssetFiles = Vec<AssetFile>;
+
+/// A conversion reads either an unfinished stage or an admitted installation.
+/// Only the first can infer where a converter put its staged rows.
+#[derive(Clone, Copy)]
+pub(crate) struct Inputs<'a> {
+    pub root: &'a Path,
+    pub members: Option<&'a library::BaseMembers>,
+}
+
+impl<'a> From<&'a Path> for Inputs<'a> {
+    fn from(root: &'a Path) -> Self {
+        Self {
+            root,
+            members: None,
+        }
+    }
+}
+
+impl AsRef<Path> for Inputs<'_> {
+    fn as_ref(&self) -> &Path {
+        self.root
+    }
+}
+
+impl ReadAssets for Inputs<'_> {
+    fn members(&self) -> Option<&library::BaseMembers> {
+        self.members
+    }
+}
+
+impl ReadAssets for Path {}
+
+/// Read access alone never authorizes writing into the previous library.
+pub(crate) trait ReadAssets: AsRef<Path> {
+    fn members(&self) -> Option<&library::BaseMembers> {
+        None
+    }
+
+    fn binding(&self, name: &str) -> Result<Binding> {
+        match self.members() {
+            Some(members) => members
+                .media(name)
+                .cloned()
+                .with_context(|| format!("missing cooked media {name}")),
+            None => crate::media::read(self.as_ref(), name),
+        }
+    }
+
+    /// Keep a loose document byte-for-byte, including comments in mod files.
+    fn optional_bytes(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        Ok(
+            match collections::select(self.as_ref(), self.members(), path)? {
+                Some(Document::File(bytes)) => Some(bytes),
+                Some(Document::Member(value)) => Some(resonance_formats::json::to_vec(&value)?),
+                None => None,
+            },
+        )
+    }
+
+    fn bytes(&self, path: &str) -> Result<Vec<u8>> {
+        if path.contains('#') {
+            let entry = self.binding(path)?;
+            (!entry.source.is_empty())
+                .require_with(|| format!("silent recording has no file: {path}"))?;
+            return read(&self.as_ref().join(entry.source.as_str()));
+        }
+        self.optional_bytes(path)?
+            .with_context(|| format!("missing cooked {path}"))
+    }
+
+    fn reader(&self) -> impl resonance_content::media::Reader {
+        resonance_content::media::reader(
+            move |path| Ok(self.bytes(path)?.into()),
+            move |name| self.binding(name),
+        )
+    }
+
+    fn optional_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<Option<T>> {
+        let Some(document) = collections::select(self.as_ref(), self.members(), path)? else {
+            return Ok(None);
+        };
+        let value = match document {
+            Document::File(bytes) => library::decode(&bytes),
+            Document::Member(value) => serde_json::from_value(value).map_err(Into::into),
+        };
+        value
+            .map(Some)
+            .with_context(|| format!("decode cooked {path}"))
+    }
+
+    fn load<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.optional_json(path)?
+            .with_context(|| format!("missing cooked {path}"))
+    }
+
+    fn entry<T: Resource>(&self, key: &Key<T>) -> Result<T> {
+        self.load(&key.entry_path())
+    }
+}
+
+/// Every write produces a checked, loose file relative to the stage.
+pub(crate) trait Stage: ReadAssets {
+    /// Inspect the whole stage before changing it, including files a
+    /// particular pass will skip. All resulting names are root-relative.
+    fn files(&self) -> Result<BTreeSet<String>> {
+        let root = self.as_ref();
+        let mut files = BTreeSet::new();
+        inspect_files(root, &mut |path| {
+            let path = path.strip_prefix(root)?;
+            let name = asset_path(path)?;
+            (Path::new(&name) == path && files.insert(name))
+                .require_with(|| format!("ambiguous output path {}", path.display()))
+        })?;
+        Ok(files)
+    }
+
+    fn save_bytes(&self, path: impl AsRef<Path>, data: &[u8]) -> Result<()> {
+        write(&self.as_ref().join(path), data)
+    }
+
+    fn save(&self, path: impl AsRef<Path>, data: &impl serde::Serialize) -> Result<()> {
+        self.save_bytes(path, &resonance_formats::json::encode(data)?)
+    }
+
+    fn publish<T: Resource>(&self, key: &Key<T>, data: &T) -> Result<()> {
+        let path = key.entry_path();
+        data.validate().with_context(|| path.clone())?;
+        self.save(path, data)
+    }
+
+    fn family<T: Resource>(&self, records: impl IntoIterator<Item = (Key<T>, T)>) -> Result<()> {
+        for (key, value) in records {
+            self.publish(&key, &value)?;
+        }
+        Ok(())
+    }
+
+    /// Native actions use motion slots on the participant's model.
+    fn action(&self, key: &action::Key, execution: action::Execution) -> Result<()> {
+        self.publish(
+            key,
+            &action::Definition {
+                motions: BTreeMap::new(),
+                execution,
+            },
+        )
+    }
+
+    fn write_files(&self, files: AssetFiles) -> Result<()> {
+        for (path, bytes) in files {
+            self.save_bytes(path, &bytes)?;
+        }
+        Ok(())
+    }
+}
+
+impl Stage for Path {}
 
 /// Preserve source order and reject duplicate keys before a map can hide them.
 pub fn ordered<T: Resource>(
@@ -22,10 +178,7 @@ pub fn ordered<T: Resource>(
 ) -> Result<BTreeMap<Key<T>, i32>> {
     let mut order = BTreeMap::new();
     for (index, key) in keys.into_iter().enumerate() {
-        ensure!(
-            order.insert(key.clone(), i32::try_from(index)?).is_none(),
-            "duplicate entry {key}"
-        );
+        declare!(order, key.clone() => i32::try_from(index)?, "duplicate entry {key}");
     }
     Ok(order)
 }
@@ -47,71 +200,12 @@ pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn write_files<P: AsRef<Path>>(
-    root: &Path,
-    files: impl IntoIterator<Item = (P, Vec<u8>)>,
-) -> Result<()> {
-    for (path, bytes) in files {
-        write(&root.join(path), &bytes)?;
-    }
-    Ok(())
-}
-
-pub fn json(path: &Path, document: &impl serde::Serialize) -> Result<()> {
-    write(path, &resonance_asset_writer::json::encode(document)?)
-}
-
-pub fn json_file<P>(path: P, value: &impl serde::Serialize) -> Result<(P, Vec<u8>)> {
-    Ok((path, resonance_asset_writer::json::encode(value)?))
-}
-
-pub fn resource_file<T: Resource>(key: &Key<T>, value: &T) -> Result<(String, Vec<u8>)> {
-    value.validate().with_context(|| key.entry_path())?;
-    json_file(key.entry_path(), value)
-}
-
-pub fn resource<T: Resource>(library: &Path, key: &Key<T>, value: &T) -> Result<()> {
-    let (path, bytes) = resource_file(key, value)?;
-    write(&library.join(path), &bytes)
-}
-
-/// Native actions use motion slots on the participant's model.
-pub fn action(library: &Path, key: &action::Key, execution: action::Execution) -> Result<()> {
-    resource(
-        library,
-        key,
-        &action::Definition {
-            motions: BTreeMap::new(),
-            execution,
-        },
-    )
-}
-
-/// A full document replacement in a mod also replaces its translations.
-/// Keep them when changing artwork without touching any translated text.
-pub fn copy_localizations(assets: &Path, stage: &Path, path: &str) -> Result<()> {
-    resonance_content::library::validate_path(path)?;
-    for language in Language::ALL {
-        let localized = localization::path(language, path);
-        if let Some(bytes) = crate::authoring::optional_document(assets, &localized)? {
-            write(&stage.join(localized), &bytes)?;
-        }
-    }
-    Ok(())
-}
-
-pub fn clip(
-    motion: String,
-    resource_slot: u16,
-    animation_resource: Option<u32>,
-) -> resonance_content::SceneClip {
-    resonance_content::SceneClip {
+pub fn clip(motion: String, resource_slot: u16, animation_resource: Option<u32>) -> SceneClip {
+    SceneClip {
         motion,
-        joints: Default::default(),
         resource_slot,
-        duration_seconds: 0.,
         animation_resource,
-        pose_chains: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -145,10 +239,7 @@ impl Clips {
 
     fn member(&mut self, name: &str, entry: Binding) -> Result<String> {
         let key = format!("{}#{name}", self.bank);
-        ensure!(
-            self.members.insert(name.into(), entry).is_none(),
-            "duplicate motion {key}"
-        );
+        declare!(self.members, name.into() => entry, "duplicate motion {key}");
         Ok(key)
     }
 
@@ -163,8 +254,30 @@ impl Clips {
         )
     }
 
-    /// Two native slots may carry identical bytes yet be edited separately.
-    pub fn share(&mut self, name: &str, existing: &str) -> Result<String> {
+    /// Native slots with identical payloads still need individually addressable
+    /// clip names. Only reuse within this bank and the caller's decoder.
+    pub fn bind<K: Ord>(
+        &mut self,
+        cache: &mut BTreeMap<K, SceneClip>,
+        payload: K,
+        name: &str,
+        resource_slot: u16,
+        bake: impl FnOnce(&mut Self, &K) -> Result<SceneClip>,
+    ) -> Result<SceneClip> {
+        if let Some(clip) = cache.get(&payload) {
+            let motion = self.share(name, &clip.motion)?;
+            return Ok(SceneClip {
+                motion,
+                resource_slot,
+                ..clip.clone()
+            });
+        }
+        let clip = bake(self, &payload)?;
+        cache.insert(payload, clip.clone());
+        Ok(clip)
+    }
+
+    fn share(&mut self, name: &str, existing: &str) -> Result<String> {
         let entry = existing
             .split_once('#')
             .filter(|(bank, _)| *bank == self.bank)
@@ -188,12 +301,7 @@ pub fn shared_path<K: Ord>(
     key: K,
     create: impl FnOnce(&K) -> Result<String>,
 ) -> Result<String> {
-    if let Some(path) = seen.get(&key) {
-        return Ok(path.clone());
-    }
-    let path = create(&key)?;
-    seen.insert(key, path.clone());
-    Ok(path)
+    intern(seen, key, create).cloned()
 }
 
 /// A disposable output scope, checked against every protected input before use.
@@ -203,10 +311,8 @@ pub struct Destination {
 impl Destination {
     pub fn new(path: &Path, protected: &[&Path]) -> Result<Self> {
         let path = checked(path)?;
-        ensure!(
-            !contains_path(&path, &std::env::current_dir()?)?,
-            "output cannot contain the working directory"
-        );
+        (!contains_path(&path, &std::env::current_dir()?)?)
+            .require("output cannot contain the working directory")?;
         for input in protected {
             let input = checked(input)?;
             if input.exists() {
@@ -214,11 +320,8 @@ impl Destination {
             }
             require_disjoint(&path, &input)?;
         }
-        ensure!(
-            !path.exists() || path.is_dir(),
-            "output must be a directory: {}",
-            path.display()
-        );
+        (!path.exists() || path.is_dir())
+            .require_with(|| format!("output must be a directory: {}", path.display()))?;
         Ok(Self { path })
     }
     pub fn path(&self) -> &Path {
@@ -235,11 +338,8 @@ impl Destination {
 /// Check all participating roots before a multi-step import clears any of them.
 pub fn check_separate_directory(directory: &Path, protected: &[&Path]) -> Result<()> {
     let directory = checked(directory)?;
-    ensure!(
-        !directory.try_exists()? || directory.is_dir(),
-        "expected directory: {}",
-        directory.display()
-    );
+    (!directory.try_exists()? || directory.is_dir())
+        .require_with(|| format!("expected directory: {}", directory.display()))?;
     for path in protected {
         require_disjoint(&directory, &checked(path)?)?;
     }
@@ -247,13 +347,13 @@ pub fn check_separate_directory(directory: &Path, protected: &[&Path]) -> Result
 }
 
 fn require_disjoint(path: &Path, input: &Path) -> Result<()> {
-    ensure!(
-        !contains_path(path, input)? && !contains_path(input, path)?,
-        "output {} overlaps protected input {}",
-        path.display(),
-        input.display()
-    );
-    Ok(())
+    (!contains_path(path, input)? && !contains_path(input, path)?).require_with(|| {
+        format!(
+            "output {} overlaps protected input {}",
+            path.display(),
+            input.display()
+        )
+    })
 }
 
 /// Filesystem identity also catches alternate spellings of an existing directory.
@@ -284,19 +384,18 @@ fn clear_directory(path: &Path) -> Result<()> {
 /// Focused conversion never mixes an existing library with another layout.
 pub fn check_layout(library: &Path) -> Result<()> {
     let root = checked(library)?;
-    ensure!(
-        !checked(&root.join("content.json"))?.try_exists()?,
-        "previous cooked layout in {}; run a full cook",
-        root.display()
-    );
+    (!checked(&root.join("content.json"))?.try_exists()?).require_with(|| {
+        format!(
+            "previous cooked layout in {}; run a full cook",
+            root.display()
+        )
+    })?;
     let header = root.join(resonance_content::library::DESCRIPTOR);
     match fs::symlink_metadata(&header) {
         Ok(metadata) => {
-            ensure!(
-                metadata.is_file(),
-                "expected regular layout header: {}",
-                header.display()
-            );
+            metadata
+                .is_file()
+                .require_with(|| format!("expected regular layout header: {}", header.display()))?;
             let descriptor: resonance_content::library::Descriptor =
                 resonance_content::library::decode(&read(&header)?)?;
             descriptor.validate()
@@ -306,35 +405,20 @@ pub fn check_layout(library: &Path) -> Result<()> {
     }
 }
 
-/// Both complete and focused imports write to an empty staging directory.
-/// Only publication decides which files in the installed library to replace.
-pub fn family<T: Resource>(
-    library: &Path,
-    records: impl IntoIterator<Item = (Key<T>, T)>,
-) -> Result<()> {
-    for (key, record) in records {
-        resource(library, &key, &record)?;
-    }
-    Ok(())
-}
-
 pub(crate) fn inspect(path: &Path) -> Result<()> {
-    inspect_files(path, &mut |_| {})
+    inspect_files(path, &mut |_| Ok(()))
 }
 
-pub fn inspect_files(path: &Path, visit: &mut impl FnMut(&Path)) -> Result<()> {
+fn inspect_files(path: &Path, visit: &mut impl FnMut(&Path) -> Result<()>) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
-    ensure!(
-        !metadata.file_type().is_symlink() && (metadata.is_file() || metadata.is_dir()),
-        "expected regular input/output: {}",
-        path.display()
-    );
+    (!metadata.file_type().is_symlink() && (metadata.is_file() || metadata.is_dir()))
+        .require_with(|| format!("expected regular input/output: {}", path.display()))?;
     if metadata.is_dir() {
         for entry in fs::read_dir(path)? {
             inspect_files(&entry?.path(), visit)?;
         }
     } else {
-        visit(path);
+        visit(path)?;
     }
     Ok(())
 }
@@ -344,32 +428,7 @@ pub fn read(path: &Path) -> Result<Vec<u8>> {
     fs::read(&path).with_context(|| format!("read {}", path.display()))
 }
 
-/// Resolve `..` before checking ancestors; never follow a symbolic link.
-pub(crate) fn checked(path: &Path) -> Result<PathBuf> {
-    let mut result = PathBuf::new();
-    for component in std::path::absolute(path)?.components() {
-        match component {
-            Component::CurDir => continue,
-            Component::ParentDir => {
-                result.pop();
-            }
-            part => result.push(part.as_os_str()),
-        }
-        if matches!(component, Component::Prefix(_)) {
-            continue;
-        }
-        match fs::symlink_metadata(&result) {
-            Ok(metadata) => ensure!(
-                !metadata.file_type().is_symlink(),
-                "symbolic links are not supported: {}",
-                result.display()
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(result)
-}
+pub(crate) use resonance_content::library::reject_links as checked;
 
 #[cfg(test)]
 mod tests {
@@ -389,7 +448,8 @@ mod tests {
             assert!(Destination::new(&alternate, &[&source]).is_err());
             assert!(Destination::new(&alternate.join("child"), &[&source]).is_err());
         }
-        for path in ["items/old/item.jsonc", "audio/old.flac", "movies/old.m1v"] {
+        let previous = ["items/old/item.jsonc", "audio/old.flac", "movies/old.m1v"];
+        for path in previous {
             write(&output.join(path), b"previous output")?;
         }
         let legacy = output.join("content.json");
@@ -402,27 +462,23 @@ mod tests {
             version: resonance_content::library::VERSION - 1,
             game: resonance_content::library::GAME.into(),
         };
-        json(
-            &output.join(resonance_content::library::DESCRIPTOR),
-            &old_layout,
-        )?;
+        output.save(resonance_content::library::DESCRIPTOR, &old_layout)?;
         assert!(check_layout(&output).is_err());
         assert_eq!(fs::read(output.join("audio/old.flac"))?, b"previous output");
         crate::descriptor::cook(&output)?;
-        assert!(Destination::new(&source, &[&source]).is_err());
-        assert!(Destination::new(directory.path(), &[&source]).is_err());
-        assert!(Destination::new(&source.join("output"), &[&source]).is_err());
+        for path in [source.as_path(), directory.path(), &source.join("output")] {
+            assert!(Destination::new(path, &[&source]).is_err(), "{path:?}");
+        }
         check_layout(&output)?;
         // A script refresh replaces scripts and the stock menu declarations.
         write(&output.join("scripts/obsolete.script"), b"previous")?;
         write(&output.join("menus/extra/screen.jsonc"), b"custom")?;
-        crate::scripts::cook(&output)?;
-        assert!(!output.join("scripts/obsolete.script").exists());
-        assert_eq!(
-            fs::read(output.join("menus/extra/screen.jsonc"))?,
-            b"custom"
+        crate::cook_scripts(&output)?;
+        observe!(
+            !output.join("scripts/obsolete.script").exists(),
+            fs::read(output.join("menus/extra/screen.jsonc"))? => b"custom",
         );
-        for path in ["items/old/item.jsonc", "audio/old.flac", "movies/old.m1v"] {
+        for path in previous {
             assert_eq!(fs::read(output.join(path))?, b"previous output");
         }
         write(&output.join("obsolete/unused.bin"), b"previous output")?;
@@ -440,15 +496,13 @@ mod path_tests {
 
     #[test]
     fn filesystem_asset_paths_use_portable_separators_and_stay_relative() -> Result<()> {
+        let portable = "meshes/monsters/assassin/animations/motion-23.glb";
         for path in [
-            "meshes/monsters/assassin/animations/motion-23.glb",
+            portable,
             r"meshes/monsters\assassin\animations\motion-23.glb",
             r"meshes\monsters\assassin\animations\motion-23.glb",
         ] {
-            assert_eq!(
-                asset_path(Path::new(path))?,
-                "meshes/monsters/assassin/animations/motion-23.glb"
-            );
+            assert_eq!(asset_path(Path::new(path))?, portable);
         }
         for path in [
             "",

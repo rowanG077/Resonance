@@ -1,23 +1,20 @@
 //! Exercise cooked Ray through ordinary casting and the independent release lifecycle.
 #![cfg(feature = "test-support")]
+use super::fire_ball::Volley;
 use super::*;
-use resonance_battle::{ActorId, ContactSource, Cue};
 
-#[derive(Debug, PartialEq)]
-struct Trace {
-    shots: Vec<u32>,
-    completed: Option<u32>,
-    hits: usize,
-    random_state: u64,
+#[derive(Clone, Copy, PartialEq)]
+enum Cast {
+    Normal,
+    CancelBeforeRelease,
+    CancelThenDodge,
 }
 
-fn run(cancel_before: bool, cancel_after: bool, miss: bool) -> Result<Trace> {
-    let mut fixture = super::all_party_encounter::ColdEncounter::load()?;
+fn run(fixture: &ColdEncounter, plan: Cast) -> Result<(Volley, u64)> {
+    use Cast::*;
     let mut party = fixture.party(&[4, 1])?;
     party.settings.battle_controls = [1; 4];
-    let index = party
-        .member_index(&party.formation[0])
-        .map_err(anyhow::Error::msg)?;
+    let index = formation_index(&party, 0)?;
     // Learn First Aid up front so the first cast cannot turn into a free learning cast.
     party
         .raise_level(&fixture.session, index, 1, None, || 0)
@@ -40,98 +37,69 @@ fn run(cancel_before: bool, cancel_after: bool, miss: bool) -> Result<Trace> {
     let cost = battle
         .technique_tp_cost(owner, action)
         .context("Ray cost missing")?;
-    let initial_tp = battle.actors()[owner.index()].tp;
-    let mut parent = None;
-    let mut release = None;
-    let mut release_tick = None;
-    let mut shots = Vec::new();
-    let mut projectiles = std::collections::BTreeSet::new();
-    let mut completed = None;
-    let mut hits = 0;
+    let initial_tp = battle.actors()[owner].tp;
+    let mut volley = Volley::default();
     let mut input = request(owner, action, target);
     for tick in 0..1800 {
-        if miss && release_tick.is_some_and(|at| tick == at + 70) {
+        if plan == CancelThenDodge && volley.released_at.is_some_and(|at| tick == at + 70) {
             // Ray can hit any enemy in its fixed pattern, not only the selected target.
             for id in battle.actor_ids().collect::<Vec<_>>() {
-                if battle.actors()[id.index()].side == Side::Enemy {
+                if battle.actors()[id].side == Side::Enemy {
                     battle.restore_fixture_placement(id, [10000., 0., 10000.], None)?;
                 }
             }
         }
-        let interrupt = (cancel_before && tick == 1)
-            || (cancel_after && release_tick.is_some_and(|at| tick == at + 1));
-        if interrupt {
-            input.interrupt.extend(parent);
+        if (plan == CancelBeforeRelease && tick == 1)
+            || (plan == CancelThenDodge && volley.released_at.is_some_and(|at| tick == at + 1))
+        {
+            input.interrupt.extend(volley.parent);
         }
-        let frame = battle.step(std::mem::take(&mut input))?;
-        for cue in &frame.cues {
-            match *cue {
-                Cue::Started {
-                    action: handle,
-                    actor,
-                    ..
-                } if actor == owner && parent.is_none() => parent = Some(handle),
-                Cue::Released {
-                    action: handle,
-                    actor,
-                    ..
-                } if actor == owner => {
-                    assert!(release.replace(handle).is_none(), "Ray released twice");
-                    release_tick = Some(tick);
-                }
-                Cue::ProjectileStarted {
-                    projectile, action, ..
-                } if Some(action) == release => {
-                    shots.push(tick - release_tick.unwrap());
-                    projectiles.insert(projectile);
-                }
-                Cue::Hit {
-                    source: ContactSource::Projectile(id),
-                    ..
-                } if projectiles.contains(&id) => hits += 1,
-                Cue::Completed { action } if Some(action) == release => {
-                    completed = Some(tick - release_tick.unwrap())
-                }
-                _ => {}
-            }
-        }
-        let paid = if release.is_some() { cost } else { 0 };
+        volley.record(
+            &battle.step(std::mem::take(&mut input))?,
+            owner,
+            tick,
+            false,
+            None,
+        );
+        let paid = if volley.release.is_some() { cost } else { 0 };
         assert_eq!(
-            u32::from(battle.actors()[owner.index()].tp),
+            u32::from(battle.actors()[owner].tp),
             u32::from(initial_tp) - paid
         );
-        if completed.is_some() || (cancel_before && tick == 30) {
+        if volley.completed.is_some() || (plan == CancelBeforeRelease && tick == 30) {
             break;
         }
     }
-    if cancel_before {
-        assert!(parent.is_some() && release.is_none() && shots.is_empty());
+    if plan == CancelBeforeRelease {
+        assert!(volley.parent.is_some() && volley.release.is_none() && volley.shots.is_empty());
     } else {
-        assert_eq!(shots, [123, 131, 139, 147, 155, 163, 171, 179, 187]);
-        assert_eq!(completed, Some(293));
-        assert_eq!(battle.action_age(release.unwrap()), None);
-        if miss {
-            assert_eq!(hits, 0);
+        observe!("Ray release";
+            volley.shots => [123, 131, 139, 147, 155, 163, 171, 179, 187];
+            volley.completed => Some(293);
+            battle.action_age(volley.release.unwrap()) => None;
+        );
+        if plan == CancelThenDodge {
+            assert_eq!(volley.hits, 0);
         } else {
-            assert!(hits > 0);
+            assert!(volley.hits > 0);
         }
     }
     assert!(!battle.is_diagnostic() && !assets.files.diagnostics().has_errors());
-    Ok(Trace {
-        shots,
-        completed,
-        hits,
-        random_state: battle.random_state(),
-    })
+    Ok((volley, battle.random_state()))
 }
 
 #[test]
 #[ignore = "requires a full current cook at RESONANCE_TEST_ASSETS; CPU only"]
 fn prepared_ray_pays_at_release_keeps_pattern_after_cancellation_and_repeats_rng() -> Result<()> {
-    run(true, false, false)?;
-    let normal = run(false, false, false)?;
-    assert_eq!(normal, run(false, false, false)?);
-    let detached = run(false, true, true)?;
+    let fixture = ColdEncounter::load()?;
+    let run = |plan| run(&fixture, plan);
+    run(Cast::CancelBeforeRelease)?;
+    // A repeat must preserve the complete volley, including action and projectile
+    // identities, expirations, admission TP and the final random state.
+    let normal = run(Cast::Normal)?;
+    assert_eq!(normal, run(Cast::Normal)?);
+    let (normal, _) = normal;
+    let (detached, _) = run(Cast::CancelThenDodge)?;
     assert_eq!(detached.shots, normal.shots);
     assert_eq!(detached.completed, normal.completed);
     Ok(())

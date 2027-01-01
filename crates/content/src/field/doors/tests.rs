@@ -35,10 +35,7 @@ fn moved_parents_scenery_and_renamed_hinges_move_their_interactions() -> Result<
         }
     }
     doc["nodes"].as_array_mut().unwrap().swap(1, 2);
-    assert_eq!(
-        serde_json::to_value(from_gltf(&doc, [7., 11., 13.])?)?,
-        serde_json::to_value(edited)?
-    );
+    crate::check::same_value(from_gltf(&doc, [7., 11., 13.])?, edited)?;
     Ok(())
 }
 
@@ -57,18 +54,16 @@ fn incomplete_settings_and_cyclic_or_duplicate_hinges_are_rejected() {
             .remove(key);
         assert!(from_gltf(&doc, [0.; 3]).is_err(), "{key}");
     }
-    let mut doc = document();
-    doc["nodes"][1]["children"] = json!([0]);
-    assert!(from_gltf(&doc, [0.; 3]).is_err());
-    let mut doc = document();
-    doc["nodes"][1]["extras"]["resonance_bone"] = json!(1);
-    assert!(from_gltf(&doc, [0.; 3]).is_err());
-    for value in [json!(0), json!(181), json!("thirty")] {
-        let mut doc = document();
-        doc["nodes"][1]["extras"]["door_angle_degrees"] = value;
-        assert!(from_gltf(&doc, [0.; 3]).is_err());
+    let angle = "/nodes/1/extras/door_angle_degrees";
+    for (field, value) in [
+        ("/nodes/1/children", json!([0])),
+        ("/nodes/1/extras/resonance_bone", 1.into()),
+        (angle, 0.into()),
+        (angle, 181.into()),
+        (angle, "thirty".into()),
+        ("/nodes/1/extras/door_action", "swing".into()),
+    ] {
+        let doc = crate::check::changed(&document(), field, value);
+        assert!(from_gltf(&doc, [0.; 3]).is_err(), "{field} in {doc}");
     }
-    let mut doc = document();
-    doc["nodes"][1]["extras"]["door_action"] = json!("swing");
-    assert!(from_gltf(&doc, [0.; 3]).is_err());
 }

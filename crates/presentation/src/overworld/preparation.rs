@@ -1,46 +1,37 @@
 use super::*;
-use resonance_content::{
-    diagnostics::Diagnostics,
-    library::{Library, Snapshot},
-    overworld::document,
-    preparation,
-    prepared::Files,
-    skit,
-};
+use crate::loading::Cache;
 #[cfg(test)]
-use std::path::Path;
+use crate::loading::{Resident, WorldPending};
+use crate::prelude::*;
+use resonance_content::{
+    field_audio::Selection as Audio, library::Snapshot, overworld::document, preparation,
+    prepared::Files, skit,
+};
+use resonance_events::{EventRuntime, party::Party};
+use resonance_game::menu::Resources;
 use symphonia_script::authored::AssetReference;
 
 fn capture_scripts(
     snapshot: &mut Snapshot,
     package: &resonance_content::overworld::Package,
-    diagnostics: &Diagnostics,
-    cancelled: &impl Fn() -> bool,
 ) -> Result<(game::scripts::Programs, Vec<AssetReference>)> {
-    let scenario = resonance_game::screen_resources::capture_program(
-        snapshot,
-        &package.script,
-        diagnostics,
-        cancelled,
-    )?;
+    let scenario = resonance_game::screen_resources::capture_program(snapshot, &package.script)?;
     let programs = game::scripts::Programs::prepare(
         scenario,
         &package.landmarks,
-        &preparation::scripts(snapshot, cancelled)?,
+        &preparation::scripts(snapshot)?,
     )?;
-    let text = if programs.iter().any(|program| {
+    if programs.iter().any(|program| {
         program
             .authored()
             .is_some_and(|module| !module.templates.is_empty())
     }) {
-        Some(resonance_content::session::GameText::load(
-            &Files::capture_snapshot(snapshot, cancelled, diagnostics.clone())?,
-        )?)
-    } else {
-        None
-    };
+        snapshot
+            .library()
+            .validate_message_names(snapshot.diagnostics())?;
+    }
     let library = snapshot.library().clone();
-    let mut resources = crate::new_game::ScriptResources::new(&library, text.as_ref(), |path| {
+    let mut resources = crate::new_game::ScriptResources::new(&library, |path| {
         snapshot.read(path, preparation::ASSET_LIMIT)
     });
     for program in programs.iter() {
@@ -49,206 +40,222 @@ fn capture_scripts(
     Ok((programs, resources.assets))
 }
 
-impl Package {
-    /// Entry rules can select models absent from the static world, including
-    /// during cinematics. A new capture needs the complete selection.
-    pub(crate) fn entry_model_request(
-        prepared: &game::Prepared,
-        session: &game::Session,
-        assets: &[AssetReference],
-    ) -> Result<Option<std::collections::BTreeSet<ModelKey>>> {
-        let library = prepared
-            .files
-            .library()
-            .context("world namespace missing")?;
+/// One dependency set travels from the simulation to the worker. Save restoration,
+/// transitions and language changes all include retained script references.
+#[derive(Default)]
+pub(crate) struct Selection {
+    pub cinematic: Option<document::cinematics::Key>,
+    pub audio: Audio,
+    models: BTreeSet<ModelKey>,
+}
+
+/// A pending model load belongs to one exact capture. A fresh entry can
+/// request the same keys from the same namespace with different scripts.
+pub(crate) struct ModelRequest {
+    world: Arc<game::Prepared>,
+    models: BTreeSet<ModelKey>,
+}
+
+impl PartialEq for ModelRequest {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.world, &other.world) && self.models == other.models
+    }
+}
+impl Eq for ModelRequest {}
+
+impl Selection {
+    pub fn party(library: &Library, party: &Party, assets: Vec<AssetReference>) -> Result<Self> {
+        Self::new(
+            library,
+            Scene::character_models(library, party)?,
+            assets,
+            Audio::default(),
+        )
+    }
+
+    fn new(
+        library: &Library,
+        selected: BTreeMap<Model, ModelKey>,
+        assets: Vec<AssetReference>,
+        mut audio: Audio,
+    ) -> Result<Self> {
+        let mut keys = Vec::new();
+        for asset in assets {
+            if asset.family == "world_model" {
+                keys.push(library.resource_key(&asset)?.clone());
+            } else {
+                audio.script_asset(library, &asset.family, &asset.key)?;
+            }
+        }
+        keys.extend(selected.into_values());
+        Ok(Self {
+            models: document::model_closure(library, &keys)?,
+            cinematic: None,
+            audio,
+        })
+    }
+
+    pub fn active(scene: &Scene, audio: Audio) -> Result<Self> {
+        Self::new(
+            scene.package.namespace(),
+            scene.desired_models()?,
+            scene.session.events.persistent_assets()?,
+            audio,
+        )
+    }
+
+    pub fn transition(library: &Library, events: &EventRuntime) -> Result<Self> {
+        let party = events
+            .world
+            .party
+            .as_ref()
+            .context("world transition party missing")?;
+        let mut request = Self::party(library, party, events.persistent_assets()?)?;
+        if let Some(resonance_events::WorldTarget::Cinematic { key, .. }) = events
+            .world
+            .world_transition
+            .as_ref()
+            .map(|request| &request.target)
+        {
+            request.cinematic = Some(key.clone());
+        }
+        Ok(request)
+    }
+
+    /// Entry rules may select new visible markers, including during cinematics.
+    pub fn entry(prepared: &game::Prepared, session: &game::Session) -> Result<Option<Self>> {
+        let library = prepared.namespace();
         let party = session
             .events
             .world
             .party
             .as_ref()
             .context("world party missing")?;
-        let mut models = Self::required_models(library, party, assets)?;
+        let mut request = Self::party(library, party, session.events.persistent_assets()?)?;
         for (_, appearance) in session.locations.visible(session.travel.state().world) {
             if let Marker::Model(key) = appearance.marker {
-                models.insert(key);
+                request.models.insert(key);
             }
         }
-        let missing = models
-            .iter()
-            .any(|key| !prepared.definition.visuals.models.contains_key(key));
-        Ok(missing.then_some(models))
+        Ok((!request.ready(prepared)).then_some(request))
     }
 
-    /// Visible party choices and actual retained model values select one world media closure.
-    pub(crate) fn required_models(
-        library: &Library,
-        party: &resonance_events::party::Party,
-        assets: &[AssetReference],
-    ) -> Result<std::collections::BTreeSet<document::ModelKey>> {
-        Self::model_closure(library, Scene::character_models(library, party)?, assets)
+    pub fn ready(&self, prepared: &game::Prepared) -> bool {
+        self.models
+            .iter()
+            .all(|key| prepared.definition.visuals.models.contains_key(key))
     }
 
-    pub(super) fn model_closure(
-        library: &Library,
-        selected: BTreeMap<Model, ModelKey>,
-        assets: &[AssetReference],
-    ) -> Result<std::collections::BTreeSet<ModelKey>> {
-        let mut keys = assets
-            .iter()
-            .filter(|asset| asset.family == "world_model")
-            .map(|asset| document::ModelKey::new(asset.key.clone()))
-            .collect::<Result<Vec<_>>>()?;
-        keys.extend(selected.into_values());
-        document::model_closure(library, &keys)
+    pub fn request(&self, scene: &Scene) -> ModelRequest {
+        ModelRequest {
+            world: scene.package.clone(),
+            models: self.models.clone(),
+        }
+    }
+
+    /// Entry rules and active travel can both select additional artwork.
+    /// Neither starts a new visit or reopens the world's scripts.
+    pub fn extend(
+        self,
+        mut package: Package,
+        cache: &mut Cache,
+        cancelled: impl Fn() -> bool + Sync,
+    ) -> Result<Package> {
+        let files = &package.world.menu().files;
+        let mut snapshot = package
+            .world
+            .namespace()
+            .prepare(files.diagnostics().clone(), &cancelled);
+        snapshot.reuse(files.clone())?;
+        cache
+            .audio
+            .augment(&mut package.audio, self.audio, &mut snapshot)?;
+        package.world = Arc::new(package.world.with_models(snapshot, &self.models)?);
+        Ok(package)
     }
 
     #[cfg(test)]
-    pub(crate) fn prepare(
-        root: &Path,
-        cache: &mut crate::loading::Cache,
-        cancelled: impl Fn() -> bool,
-        diagnostics: Diagnostics,
-    ) -> Result<Self> {
-        let library = Library::open(root, &[])?;
-        Self::capture(&library, cache, cancelled, diagnostics).context("prepare named world")
+    pub fn pending(self, library: &Library, resident: &Resident) -> Result<WorldPending> {
+        let library = library.clone();
+        WorldPending::cached("overworld", resident, move |cache, diagnostics, stop| {
+            self.capture(&library, cache, stop, diagnostics)
+        })
     }
 
-    pub(crate) fn capture(
+    pub fn capture(
+        self,
         library: &Library,
-        cache: &mut crate::loading::Cache,
-        cancelled: impl Fn() -> bool,
+        cache: &mut Cache,
+        cancelled: impl Fn() -> bool + Sync,
         diagnostics: Diagnostics,
-    ) -> Result<Self> {
-        Self::capture_for(
-            library,
-            cache,
-            None,
-            &[],
-            &Default::default(),
-            cancelled,
-            diagnostics,
-        )
-    }
-    pub(crate) fn capture_for(
-        library: &Library,
-        cache: &mut crate::loading::Cache,
-        cinematic: Option<&document::cinematics::Key>,
-        state_assets: &[AssetReference],
-        models: &std::collections::BTreeSet<document::ModelKey>,
-        cancelled: impl Fn() -> bool,
-        diagnostics: Diagnostics,
-    ) -> Result<Self> {
-        Self::from_snapshot(
-            cache.snapshot(library)?,
-            cache,
-            cinematic,
-            state_assets,
-            models,
-            cancelled,
-            diagnostics,
-        )
+    ) -> Result<Package> {
+        let (common, snapshot) = cache
+            .common
+            .snapshot(library.prepare(diagnostics, &cancelled))?;
+        self.from_snapshot(snapshot, common.as_deref(), &mut cache.audio)
     }
 
-    pub(crate) fn from_snapshot(
+    pub fn from_snapshot(
+        self,
         mut snapshot: Snapshot,
-        cache: &mut crate::loading::Cache,
-        cinematic: Option<&document::cinematics::Key>,
-        state_assets: &[AssetReference],
-        models: &std::collections::BTreeSet<document::ModelKey>,
-        cancelled: impl Fn() -> bool,
-        diagnostics: Diagnostics,
-    ) -> Result<Self> {
-        if cinematic.is_none()
-            && let Some(common) = cache.common.get()
-            && let Some(world) = &common.world
-            && models
-                .iter()
-                .all(|key| world.world.definition.visuals.models.contains_key(key))
-        {
-            anyhow::ensure!(!cancelled(), "world preparation cancelled");
-            let (programs, references) = capture_scripts(
-                &mut snapshot,
-                &world.world.definition,
-                &diagnostics,
-                &cancelled,
-            )?;
-            let mut audio = world.audio.clone();
-            cache.audio.augment_named(
-                &mut audio,
-                references.iter().chain(state_assets),
-                &mut snapshot,
-                &cancelled,
-            )?;
-            let files = Arc::new(Files::from_snapshot(snapshot, &cancelled, diagnostics)?);
-            let menu_scripts =
-                crate::loading::startup::Common::menu_scripts(Some(&common), &files)?;
-            let world = game::Prepared::with_scripts(
-                world.world.definition.clone(),
-                files,
-                world.world.resources.clone(),
-                programs,
-                menu_scripts,
-            )?;
-            return Ok(Self {
+        common: Option<&crate::loading::startup::Common>,
+        audio_cache: &mut crate::field_audio::Cache,
+    ) -> Result<Package> {
+        let warm = common.and_then(|c| c.world.as_ref());
+        if let Some(world) = warm.filter(|w| self.cinematic.is_none() && self.ready(&w.world)) {
+            let mut audio = self.audio;
+            snapshot.check()?;
+            let (programs, references) = capture_scripts(&mut snapshot, &world.world.definition)?;
+            for asset in references {
+                audio.script_asset(snapshot.library(), &asset.family, &asset.key)?;
+            }
+            let mut bank = world.audio.clone();
+            audio_cache.augment(&mut bank, audio, &mut snapshot)?;
+            let files = Arc::new(Files::from_snapshot(snapshot)?);
+            let world = world.world.with_scripts(files, programs)?;
+            return Ok(Package {
                 world: Arc::new(world),
-                audio,
+                audio: bank,
             });
         }
-        let mut inputs =
-            Inputs::capture(&mut snapshot, &mut cache.audio, &cancelled, &diagnostics)?;
-        if let Some(key) = cinematic {
-            inputs.package.visuals.cinematics =
-                document::cinematics::capture(&mut snapshot, key, &cancelled)?;
-            let mut references = Vec::new();
-            for scene in inputs.package.visuals.cinematics.values() {
-                for key in scene
-                    .presentation
-                    .actions()
-                    .filter_map(|a| a.sound())
-                    .chain(scene.dialogue.iter().map(|line| &line.voice))
-                {
-                    let reference = AssetReference {
-                        family: "sound".into(),
-                        key: key.as_str().into(),
-                    };
-                    if !references.contains(&reference) {
-                        references.push(reference);
-                    }
-                }
-            }
-            cache
-                .audio
-                .augment_named(&mut inputs.audio, &references, &mut snapshot, &cancelled)?;
+        let Self {
+            cinematic,
+            mut audio,
+            models,
+        } = self;
+        let mut inputs = Inputs::capture(&mut snapshot, audio_cache, warm)?;
+        if let Some(key) = &cinematic {
+            let scenes = document::cinematics::capture(&mut snapshot, key)?;
             let library = snapshot.library().clone();
-            let mut resources = crate::new_game::ScriptResources::new(&library, None, |path| {
+            let mut resources = crate::new_game::ScriptResources::new(&library, |path| {
                 snapshot.read(path, preparation::ASSET_LIMIT)
             });
-            for line in inputs
-                .package
-                .visuals
-                .cinematics
-                .values()
-                .flat_map(|scene| &scene.dialogue)
-            {
-                resonance_game::authored::Resources::message(&mut resources, &line.text)?;
+            for scene in scenes.values() {
+                audio.voices.extend(
+                    scene
+                        .presentation
+                        .actions()
+                        .filter_map(|a| a.sound().cloned()),
+                );
+                for line in &scene.dialogue {
+                    audio.voices.insert(line.voice.clone());
+                    resonance_game::authored::Resources::message(&mut resources, &line.text)?;
+                }
             }
+            inputs.package.visuals.cinematics = scenes;
         }
-        preparation::gameplay(&mut snapshot, &diagnostics, &cancelled)?;
-        preparation::ui(&mut snapshot, &diagnostics, &cancelled)?;
-        let skits = Arc::new(skit::document::capture_metadata(&mut snapshot, &cancelled)?);
-        cache
-            .audio
-            .augment_named(&mut inputs.audio, state_assets, &mut snapshot, &cancelled)?;
-        document::capture_models(
-            &mut snapshot,
-            &mut inputs.package.visuals.models,
-            models,
-            &cancelled,
-        )?;
-        let files = Arc::new(Files::from_snapshot(snapshot, &cancelled, diagnostics)?);
-        let menu_scripts =
-            crate::loading::startup::Common::menu_scripts(cache.common.get().as_deref(), &files)?;
-        inputs.prepare(files, skits, menu_scripts, &cancelled)
+        preparation::gameplay(&mut snapshot)?;
+        preparation::ui(&mut snapshot)?;
+        let skits = Arc::new(skit::document::capture(&mut snapshot)?);
+        audio_cache.augment(&mut inputs.audio, audio, &mut snapshot)?;
+        document::capture_models(&mut snapshot, &mut inputs.package.visuals.models, &models)?;
+        let cancelled = snapshot.cancelled();
+        let files = Arc::new(Files::from_snapshot(snapshot)?);
+        let menu = match common {
+            Some(common) => common.menu.recapture(files)?,
+            None => Resources::prepare(files)?,
+        };
+        inputs.prepare(menu, skits, &cancelled)
     }
 }
 
@@ -264,22 +271,25 @@ impl Inputs {
     pub(crate) fn capture(
         snapshot: &mut resonance_content::library::Snapshot,
         audio: &mut crate::field_audio::Cache,
-        cancelled: &impl Fn() -> bool,
-        diagnostics: &Diagnostics,
+        warm: Option<&Package>,
     ) -> Result<Self> {
-        let (definition, package) = document::capture(snapshot, cancelled)?;
-        let (programs, references) = capture_scripts(snapshot, &package, diagnostics, cancelled)?;
-        let choices = definition.audio.resolve(snapshot)?;
-        let environment = definition.audio.environment(snapshot)?;
-        let mut assets = audio.capture_resolved(
-            &environment,
-            choices,
-            snapshot,
-            diagnostics.clone(),
-            cancelled,
-        )?;
-        audio.augment_named(&mut assets, &references, snapshot, cancelled)?;
-        anyhow::ensure!(!cancelled(), "world preparation cancelled");
+        // Only share geometry already pinned by Snapshot::with_common. Recapture
+        // scripts and audio in the same order as a cold entry.
+        let (definition, package) = if let Some(warm) = warm {
+            snapshot
+                .uses_library(warm.world.namespace())
+                .require("world sources changed namespace")?;
+            (
+                document::capture_root(snapshot)?,
+                (*warm.world.definition).clone(),
+            )
+        } else {
+            document::capture(snapshot)?
+        };
+        let (programs, references) = capture_scripts(snapshot, &package)?;
+        let mut assets = audio.capture_named(&definition.audio, snapshot)?;
+        audio.augment_named(&mut assets, &references, snapshot)?;
+        snapshot.check()?;
         Ok(Self {
             package,
             audio: assets,
@@ -289,22 +299,18 @@ impl Inputs {
 
     pub(crate) fn prepare(
         self,
-        files: Arc<Files>,
+        menu: Resources,
         skits: Arc<skit::SkitCatalog>,
-        menu_scripts: Arc<resonance_game::menu::script::Catalog>,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Package> {
-        anyhow::ensure!(!cancelled(), "world preparation cancelled");
-        let fields = files.catalogue()?.clone();
+        (!cancelled()).require("world preparation cancelled")?;
         let world = Arc::new(game::Prepared::from_prepared(
             self.package,
-            files,
+            menu,
             skits,
-            fields,
             self.programs,
-            menu_scripts,
         )?);
-        anyhow::ensure!(!cancelled(), "world preparation cancelled");
+        (!cancelled()).require("world preparation cancelled")?;
         Ok(Package {
             world,
             audio: self.audio,

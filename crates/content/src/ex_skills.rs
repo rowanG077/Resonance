@@ -1,37 +1,24 @@
 //! Named EX skills declare capabilities independently of native numeric selectors.
-use crate::{diagnostics::Diagnostics, menu_data as runtime};
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use crate::menu_data as runtime;
+use crate::prelude::*;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
 
 pub const PATH: &str = "game/ex-skills.jsonc";
-pub type Key = crate::resources::Key<Skill>;
+resource_paths!(Skill as Key; "ex-skill", "ex-skills", "skill.jsonc");
 
 impl crate::characters::CharacterBound for Skill {
     const BINDINGS: &'static str = "bindings/compound-ex-skills.jsonc";
 }
-impl crate::resources::Resource for Skill {
-    const FAMILY: &'static str = "ex-skill";
-    const ROOT: &'static str = "ex-skills";
-    const ENTRY: &'static str = "skill.jsonc";
-}
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse, strict, defaults)]
 pub struct Skill {
     #[serde(default)]
-    pub text: Value,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub text: crate::menu::Caption<runtime::ExCaption>,
     pub effects: BTreeSet<runtime::ExEffect>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stat_bonuses: Vec<runtime::ExStatBonus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_point_tp_cost: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tendency: Option<runtime::ExTendency>,
-    #[serde(default = "constant", skip_serializing_if = "is_constant")]
+    #[initial(runtime::ExActivation::Constant)]
     pub activation: runtime::ExActivation,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub combinations: Vec<Combination>,
 }
 
@@ -46,28 +33,18 @@ impl Skill {
     }
 }
 
-fn constant() -> runtime::ExActivation {
-    runtime::ExActivation::Constant
-}
-fn is_constant(value: &runtime::ExActivation) -> bool {
-    *value == constant()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Combination {
     pub characters: BTreeSet<crate::characters::Key>,
     pub requires: Vec<Key>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Character {
     pub levels: BTreeMap<u8, [Key; 4]>,
     /// Compound skills in menu order.
     pub compounds: Vec<Key>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Configuration {
     pub gem_items: [crate::items::Key; 5],
     #[serde(default)]
@@ -76,35 +53,18 @@ pub struct Configuration {
     pub activation_labels: Value,
 }
 
-pub fn prepare(
-    files: &crate::prepared::Files,
-    items: &runtime::MenuItems,
-) -> Result<runtime::ExSkillData> {
-    let configuration = files.document::<Configuration>(PATH)?;
-    let skills = files.catalogue::<Skill>()?;
+pub fn prepare(library: &Library, items: &runtime::MenuItems) -> Result<runtime::ExSkillData> {
+    let configuration = library.document::<Configuration>(PATH)?;
+    let skills = library.catalogue::<Skill>()?;
     let mut data = runtime::ExSkillData {
-        skills: skills
-            .iter()
-            .map(|(key, skill)| {
-                (
-                    key.clone(),
-                    runtime::ExSkill {
-                        effects: skill.effects.clone(),
-                        stat_bonuses: skill.stat_bonuses.clone(),
-                        save_point_tp_cost: skill.save_point_tp_cost,
-                        tendency: skill.tendency,
-                        activation: skill.activation,
-                    },
-                )
-            })
-            .collect(),
+        skills: skills.clone(),
         characters: BTreeMap::new(),
         gem_items: configuration.gem_items.to_vec(),
-        foraging: files
+        foraging: library
             .document::<runtime::FieldForaging>(crate::foraging::PATH)?
             .clone(),
     };
-    for (owner, entry) in files.catalogue::<crate::characters::Entry>()?.iter() {
+    for (owner, entry) in library.catalogue::<crate::characters::Entry>()?.iter() {
         let Some(character) = &entry.ex else {
             continue;
         };
@@ -135,10 +95,8 @@ pub fn prepare(
                 ))
             })
             .collect::<Result<indexmap::IndexMap<_, _>>>()?;
-        ensure!(
-            compounds.len() == character.compounds.len(),
-            "duplicate compound EX skill for {owner}"
-        );
+        (compounds.len() == character.compounds.len())
+            .require_with(|| format!("duplicate compound EX skill for {owner}"))?;
         data.characters.insert(
             owner.clone(),
             runtime::CharacterExSkills { levels, compounds },
@@ -149,21 +107,17 @@ pub fn prepare(
 }
 
 pub fn captions(
-    files: &crate::prepared::Files,
+    library: &Library,
     diagnostics: &Diagnostics,
 ) -> Result<Option<runtime::ExSkillText>> {
-    let configuration = files.document::<Configuration>(PATH)?;
+    let configuration = library.document::<Configuration>(PATH)?;
     diagnostics.attempt(
         "EX skill captions",
         (|| {
+            if let Some((key, raw)) = library.catalogue::<Skill>()?.unavailable().next() {
+                library.check_caption(key, raw)?;
+            }
             Ok(runtime::ExSkillText {
-                skills: files
-                    .catalogue::<Skill>()?
-                    .iter()
-                    .map(|(key, skill)| {
-                        Ok((key.clone(), serde_json::from_value(skill.text.clone())?))
-                    })
-                    .collect::<Result<_>>()?,
                 labels: serde_json::from_value(configuration.labels.clone())?,
                 activation_labels: serde_json::from_value(configuration.activation_labels.clone())?,
             })

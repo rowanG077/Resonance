@@ -32,33 +32,25 @@
         ],
         "materials": [
           {
-            "meshes": [
-              0
-            ],
             "color": {
               "texture": 0
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 0
           },
           {
-            "meshes": [
-              1
-            ],
             "color": {
               "texture": 1
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 1
           },
           {
-            "meshes": [
-              2
-            ],
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 2
           },
           {
-            "meshes": [
-              3
-            ]
+            "draw_order": 3
           }
         ]
       }
@@ -76,45 +68,35 @@
         ],
         "materials": [
           {
-            "meshes": [
-              0
-            ],
             "color": {
               "texture": 0
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 0
           },
           {
-            "meshes": [
-              1
-            ],
             "color": {
               "texture": 1
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 1
           },
           {
-            "meshes": [
-              2
-            ],
             "color": {
               "texture": 2
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 2
           },
           {
-            "meshes": [
-              3
-            ],
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 3
           },
           {
-            "meshes": [
-              4
-            ],
             "blend": true,
             "depth_write": false,
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 4
           }
         ]
       }
@@ -132,45 +114,35 @@
         ],
         "materials": [
           {
-            "meshes": [
-              0
-            ],
             "color": {
               "texture": 0
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 0
           },
           {
-            "meshes": [
-              1
-            ],
             "color": {
               "texture": 1
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 1
           },
           {
-            "meshes": [
-              2
-            ],
             "color": {
               "texture": 2
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 2
           },
           {
-            "meshes": [
-              3
-            ],
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 3
           },
           {
-            "meshes": [
-              4
-            ],
             "blend": true,
             "depth_write": false,
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 4
           }
         ]
       }
@@ -188,45 +160,35 @@
         ],
         "materials": [
           {
-            "meshes": [
-              0
-            ],
             "color": {
               "texture": 0
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 0
           },
           {
-            "meshes": [
-              1
-            ],
             "color": {
               "texture": 1
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 1
           },
           {
-            "meshes": [
-              2
-            ],
             "color": {
               "texture": 2
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 2
           },
           {
-            "meshes": [
-              3
-            ],
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 3
           },
           {
-            "meshes": [
-              4
-            ],
             "blend": true,
             "depth_write": false,
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 4
           }
         ]
       }
@@ -244,45 +206,35 @@
         ],
         "materials": [
           {
-            "meshes": [
-              0
-            ],
             "color": {
               "texture": 0
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 0
           },
           {
-            "meshes": [
-              1
-            ],
             "color": {
               "texture": 1
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 1
           },
           {
-            "meshes": [
-              2
-            ],
             "color": {
               "texture": 2
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 2
           },
           {
-            "meshes": [
-              3
-            ],
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 3
           },
           {
-            "meshes": [
-              4
-            ],
             "blend": true,
             "depth_write": false,
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 4
           }
         ]
       }
@@ -300,45 +252,35 @@
         ],
         "materials": [
           {
-            "meshes": [
-              0
-            ],
             "color": {
               "texture": 0
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 0
           },
           {
-            "meshes": [
-              1
-            ],
             "color": {
               "texture": 1
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 1
           },
           {
-            "meshes": [
-              2
-            ],
             "color": {
               "texture": 2
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 2
           },
           {
-            "meshes": [
-              3
-            ],
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 3
           },
           {
-            "meshes": [
-              4
-            ],
             "blend": true,
             "depth_write": false,
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 4
           }
         ]
       }
@@ -356,45 +298,35 @@
         ],
         "materials": [
           {
-            "meshes": [
-              0
-            ],
             "color": {
               "texture": 0
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 0
           },
           {
-            "meshes": [
-              1
-            ],
             "color": {
               "texture": 1
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 1
           },
           {
-            "meshes": [
-              2
-            ],
             "color": {
               "texture": 2
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 2
           },
           {
-            "meshes": [
-              3
-            ],
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 3
           },
           {
-            "meshes": [
-              4
-            ],
             "blend": true,
             "depth_write": false,
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 4
           }
         ]
       }
@@ -412,45 +344,35 @@
         ],
         "materials": [
           {
-            "meshes": [
-              0
-            ],
             "color": {
               "texture": 0
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 0
           },
           {
-            "meshes": [
-              1
-            ],
             "color": {
               "texture": 1
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 1
           },
           {
-            "meshes": [
-              2
-            ],
             "color": {
               "texture": 2
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 2
           },
           {
-            "meshes": [
-              3
-            ],
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 3
           },
           {
-            "meshes": [
-              4
-            ],
             "blend": true,
             "depth_write": false,
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 4
           }
         ]
       }
@@ -468,45 +390,35 @@
         ],
         "materials": [
           {
-            "meshes": [
-              0
-            ],
             "color": {
               "texture": 0
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 0
           },
           {
-            "meshes": [
-              1
-            ],
             "color": {
               "texture": 1
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 1
           },
           {
-            "meshes": [
-              2
-            ],
             "color": {
               "texture": 2
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 2
           },
           {
-            "meshes": [
-              3
-            ],
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 3
           },
           {
-            "meshes": [
-              4
-            ],
             "blend": true,
             "depth_write": false,
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 4
           }
         ]
       }
@@ -524,45 +436,35 @@
         ],
         "materials": [
           {
-            "meshes": [
-              0
-            ],
             "color": {
               "texture": 0
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 0
           },
           {
-            "meshes": [
-              1
-            ],
             "color": {
               "texture": 1
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 1
           },
           {
-            "meshes": [
-              2
-            ],
             "color": {
               "texture": 2
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 2
           },
           {
-            "meshes": [
-              3
-            ],
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 3
           },
           {
-            "meshes": [
-              4
-            ],
             "blend": true,
             "depth_write": false,
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 4
           }
         ]
       }
@@ -580,45 +482,35 @@
         ],
         "materials": [
           {
-            "meshes": [
-              0
-            ],
             "color": {
               "texture": 0
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 0
           },
           {
-            "meshes": [
-              1
-            ],
             "color": {
               "texture": 1
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 1
           },
           {
-            "meshes": [
-              2
-            ],
             "color": {
               "texture": 2
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 2
           },
           {
-            "meshes": [
-              3
-            ],
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 3
           },
           {
-            "meshes": [
-              4
-            ],
             "blend": true,
             "depth_write": false,
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 4
           }
         ]
       }
@@ -636,45 +528,35 @@
         ],
         "materials": [
           {
-            "meshes": [
-              0
-            ],
             "color": {
               "texture": 0
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 0
           },
           {
-            "meshes": [
-              1
-            ],
             "color": {
               "texture": 1
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 1
           },
           {
-            "meshes": [
-              2
-            ],
             "color": {
               "texture": 2
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 2
           },
           {
-            "meshes": [
-              3
-            ],
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 3
           },
           {
-            "meshes": [
-              4
-            ],
             "blend": true,
             "depth_write": false,
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 4
           }
         ]
       }
@@ -692,45 +574,35 @@
         ],
         "materials": [
           {
-            "meshes": [
-              0
-            ],
             "color": {
               "texture": 0
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 0
           },
           {
-            "meshes": [
-              1
-            ],
             "color": {
               "texture": 1
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 1
           },
           {
-            "meshes": [
-              2
-            ],
             "color": {
               "texture": 2
             },
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 2
           },
           {
-            "meshes": [
-              3
-            ],
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 3
           },
           {
-            "meshes": [
-              4
-            ],
             "blend": true,
             "depth_write": false,
-            "cull": "none"
+            "cull": "none",
+            "draw_order": 4
           }
         ]
       }

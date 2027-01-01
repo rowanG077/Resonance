@@ -7,17 +7,10 @@ points in a playthrough.
 ## Give a new party spending money
 
 Run `./resonance mod init workshop/starter`, then create
-`workshop/starter/game/party.patch.sym`.
+`workshop/starter/game/party.patch.jsonc`.
 
-```text
-script assets;
-use assets::PartyRules;
-
-pub fn patch(original: PartyRules) -> PartyRules {
-    let mut party = original;
-    party.initial.gald = 500;
-    return party;
-}
+```json
+{ "initial": { "gald": 500 } }
 ```
 
 ```sh
@@ -35,7 +28,9 @@ an established save uses the player's saved money.
 
 The rest of `game/party.jsonc` includes initial members, active formation,
 leader, chef, inventory, recipes, start field and experience thresholds.
-The thresholds use the level as their index. Keep them in ascending order.
+The starting roster must include the chef and everyone in the formation.
+Put the leader in the formation. The thresholds use the level as their
+index. Each one must be at least as high as the one before it.
 The last playable level is the final index or 250, whichever comes first.
 Equal thresholds can give multiple levels in one battle. If the current and
 next levels already share a threshold before battle EXP, the HP and TP growth
@@ -101,23 +96,10 @@ menu breaks ties by title key. Equipping the title leaves the outfit alone.
 Zelos earns Tetra Slash by linking an arte after three different types of
 normal attack. To require four types, run
 `./resonance mod init workshop/chain` and save this as
-`workshop/chain/titles/zelos/tetra-slash/title.patch.sym`.
+`workshop/chain/titles/zelos/tetra-slash/title.patch.jsonc`.
 
-```text
-script assets;
-use assets::Title;
-
-pub fn patch(original: Title) -> Title {
-    let mut title = original;
-    title.awards["battle"] = Title::Award::Battle {
-        order: 13,
-        manual: true,
-        at_entry: false,
-        formation: None,
-        check: Title::BattleCheck::NormalChain { minimum: 4 }
-    };
-    return title;
-}
+```json
+{ "awards": { "battle": { "check": { "minimum": 4 } } } }
 ```
 
 ```sh
@@ -125,7 +107,8 @@ pub fn patch(original: Title) -> Title {
 ```
 
 Look for `minimum` of 4 and the inherited `battle_priority` of 20. The
-patch replaces only the award named `battle`. Other awards on the same
+patch changes only the chain length. Keep the existing `normal_chain` check,
+its manual control requirement and the title’s order. Other awards on the same
 title offer alternative ways to earn it. Update the description before
 sharing the mod.
 

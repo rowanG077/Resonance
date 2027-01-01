@@ -3,28 +3,23 @@ use anyhow::{Context, Result};
 use resonance_content::overworld::document;
 use symphonia_constants::WorldActorId;
 
-pub const OWNERS: [(usize, WorldActorId); 20] = [
-    (0, WorldActorId::EnemySymbol0),
-    (1, WorldActorId::EnemySymbol1),
-    (2, WorldActorId::Rheaird),
-    (3, WorldActorId::Noishe),
-    (4, WorldActorId::Ship),
-    (5, WorldActorId::FieldPoint),
-    (6, WorldActorId::RheairdExhaust),
-    (7, WorldActorId::RheairdRiderLloyd),
-    (8, WorldActorId::RheairdRiderColette),
-    (9, WorldActorId::RheairdRiderGenis),
-    (10, WorldActorId::RheairdRiderRaine),
-    (11, WorldActorId::RheairdRiderSheena),
-    (12, WorldActorId::RheairdRiderZelos),
-    (13, WorldActorId::RheairdRiderPresea),
-    (14, WorldActorId::RheairdRiderRegal),
-    (15, WorldActorId::RheairdRiderKratos),
-    (16, WorldActorId::ShipWake),
-    (17, WorldActorId::ShipTravelEffect),
-    (18, WorldActorId::FlightBarrier),
-    (19, WorldActorId::WorldPortal),
-];
+/// After six individually selected actors the archive follows the native
+/// selector order, including all nine riders, wake, barrier and portal.
+pub fn owners() -> impl Iterator<Item = (usize, WorldActorId)> {
+    use WorldActorId::*;
+    let leading = [
+        EnemySymbol0,
+        EnemySymbol1,
+        Rheaird,
+        Noishe,
+        Ship,
+        FieldPoint,
+    ];
+    let remaining = WorldActorId::ALL
+        .into_iter()
+        .filter(|id| (RheairdExhaust.raw()..=WorldPortal.raw()).contains(&id.raw()));
+    leading.into_iter().chain(remaining).enumerate()
+}
 
 pub fn source_key(original: u16) -> Result<document::ModelKey> {
     let name = WorldActorId::try_from(original)?

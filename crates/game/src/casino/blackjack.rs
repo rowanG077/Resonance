@@ -115,23 +115,20 @@ impl Blackjack {
             PartyCharacterId::Kratos => [1, 1, 1, LLOYD, LLOYD, 10, 10, 4, 3, 2],
         };
         self.deck.clear();
-        self.deck.extend((0..54).map(|id| Card {
+        let card = |id: u8| Card {
             suit: id / 13,
             rank: id % 13 + 1,
-        }));
-        for rank in extras {
-            self.deck.push(if rank >= LLOYD {
-                Card {
-                    suit: 4,
-                    rank: rank - 13,
-                }
+        };
+        self.deck.extend((0..54).map(card));
+        self.deck.extend(extras.map(|rank| {
+            let suit = if rank >= LLOYD {
+                4
             } else {
-                Card {
-                    suit: random.next_u32() as u8 % 4,
-                    rank,
-                }
-            });
-        }
+                random.next_u32() as u8 % 4
+            };
+            let rank = if suit == 4 { rank - 13 } else { rank };
+            Card { suit, rank }
+        }));
         self.enter(Deal);
         Cue::Shuffle
     }
@@ -241,11 +238,7 @@ impl Blackjack {
         }
         if target == 2 && self.premium != 0 {
             if self.dealer[1].rank >= 10 {
-                self.dealer_hidden = false;
-                self.outcome = Outcome::Win;
-                self.payout = (self.bet * 3).min(MAX_CHIPS);
-                self.enter(InsuranceWin);
-                return Some(Cue::Win);
+                return Some(self.payout(InsuranceWin, Outcome::Win, 3));
             }
             self.enter(InsuranceLoss);
             return None;
@@ -256,11 +249,7 @@ impl Blackjack {
                 return Some(Cue::Error);
             }
         } else if self.player_hand().len() == MAX_HAND_CARDS {
-            self.dealer_hidden = false;
-            self.outcome = Outcome::Win;
-            self.payout = (self.bet * 10).min(MAX_CHIPS);
-            self.enter(Result);
-            return Some(Cue::Win);
+            return Some(self.payout(Result, Outcome::Win, 10));
         } else if self.dealer_hidden && !self.stood {
             self.decide(Hit, leader);
             return None;
@@ -268,19 +257,27 @@ impl Blackjack {
         self.finish_hand(random)
     }
 
+    fn payout(&mut self, phase: BlackjackPhase, outcome: Outcome, multiplier: u32) -> Cue {
+        self.dealer_hidden = false;
+        self.outcome = outcome;
+        self.payout = (self.bet * multiplier).min(MAX_CHIPS);
+        self.enter(phase);
+        match outcome {
+            Outcome::Win => Cue::Win,
+            Outcome::Lose => Cue::Lose,
+            Outcome::Push => Cue::Draw,
+        }
+    }
+
     fn settle(&mut self) -> Cue {
         // Split rounds compare the two results as one wager. A win and a
         // loss offset one another, and a draw leaves the other hand decisive.
         let [wins, losses, _] = self.record;
-        let (outcome, payout, cue) = match wins.cmp(&losses) {
-            std::cmp::Ordering::Greater => (Outcome::Win, self.bet * 2, Cue::Win),
-            std::cmp::Ordering::Less => (Outcome::Lose, 0, Cue::Lose),
-            std::cmp::Ordering::Equal => (Outcome::Push, self.bet, Cue::Draw),
-        };
-        self.outcome = outcome;
-        self.payout = payout.min(MAX_CHIPS);
-        self.enter(Result);
-        cue
+        match wins.cmp(&losses) {
+            std::cmp::Ordering::Greater => self.payout(Result, Outcome::Win, 2),
+            std::cmp::Ordering::Less => self.payout(Result, Outcome::Lose, 0),
+            std::cmp::Ordering::Equal => self.payout(Result, Outcome::Push, 1),
+        }
     }
 
     fn cash_out(&mut self, chips: &mut u32) -> Cue {
@@ -308,52 +305,42 @@ impl Blackjack {
         use Order::*;
         self.age = self.age.saturating_add(1);
         self.remaining = self.remaining.saturating_sub(1);
-        let cancel = order == Cancel;
-        let advance = matches!(order, Advance | Cancel | Yes | No);
         let yes = order == Yes;
         match self.phase {
-            Bet if cancel => {
+            Bet if order == Cancel => {
                 *chips += self.bet;
                 *self = Self::default();
             }
-            Bet if order == Play => {
-                if self.bet == 0 {
-                    return Some(Cue::Error);
-                }
-                return Some(self.shuffle(leader, random));
-            }
+            Bet if order == Play && self.bet != 0 => return Some(self.shuffle(leader, random)),
+            Bet if order == Play => return Some(Cue::Error),
             Bet => {
                 let Stake(wager) = order else { return None };
-                if wager == self.bet || wager > self.max_bet(*chips) {
-                    return None;
-                }
-                *chips = *chips + self.bet - wager;
-                self.bet = wager;
+                let limit = self.max_bet(*chips);
+                super::stake(chips, &mut self.bet, wager, limit, 1)?;
                 return Some(Cue::Bet);
             }
-            Deal => {
-                if self.dealt.is_none() && self.age < 45 {
-                    return self.age.is_multiple_of(15).then_some(Cue::Shuffle);
-                }
-                if self.age == DEAL_TICKS && self.joker.is_some() {
-                    return Some(if self.dealt == Some(2) {
-                        Cue::DealerBonus
-                    } else {
-                        Cue::PlayerBonus
-                    });
-                }
-                if self.age < if self.joker.is_some() { 40 } else { DEAL_TICKS } {
-                    return None;
-                }
-                return self.after_deal(*chips, leader, random);
+            Deal if self.dealt.is_none() && self.age < 45 => {
+                return self.age.is_multiple_of(15).then_some(Cue::Shuffle);
             }
-            Insurance if advance => {
+            Deal if self.joker.is_some() && self.age == DEAL_TICKS => {
+                return Some(if self.dealt == Some(2) {
+                    Cue::DealerBonus
+                } else {
+                    Cue::PlayerBonus
+                });
+            }
+            Deal if self.age < DEAL_TICKS || (self.joker.is_some() && self.age < 40) => {
+                return None;
+            }
+            Deal => return self.after_deal(*chips, leader, random),
+            _ if !matches!(order, Advance | Cancel | Yes | No) => return None,
+            Insurance => {
                 if yes {
                     self.premium = (self.bet / 2).max(1);
                 }
                 return Some(self.draw(if self.player.len() == 1 { 0 } else { 2 }, random));
             }
-            InsuranceLoss if advance => {
+            InsuranceLoss => {
                 *chips = chips.saturating_sub(self.premium);
                 self.premium = 0;
                 if self.stood {
@@ -361,8 +348,8 @@ impl Blackjack {
                 }
                 self.decide(Hit, leader);
             }
-            InsuranceVoid if advance => return self.finish_hand(random),
-            Split | NoSplit if advance => {
+            InsuranceVoid | Bust => return self.finish_hand(random),
+            Split | NoSplit => {
                 if self.phase == Split && yes {
                     *chips -= self.bet;
                     self.bet *= 2;
@@ -372,16 +359,14 @@ impl Blackjack {
                 self.dealer_hidden = true;
                 return Some(self.draw(2, random));
             }
-            Hit if advance => {
-                if yes {
-                    return Some(self.draw(self.hand, random));
-                }
-                return self.finish_hand(random).or(Some(Cue::Confirm));
-            }
-            Again if !advance => return None,
-            Bust if advance => return self.finish_hand(random),
-            Showdown if advance => {
-                let score = |hand: &[Card]| if total(hand) > 21 { 0 } else { total(hand) };
+            Hit if yes => return Some(self.draw(self.hand, random)),
+            Hit => return self.finish_hand(random).or(Some(Cue::Confirm)),
+
+            Showdown => {
+                let score = |hand: &[Card]| match total(hand) {
+                    22.. => 0,
+                    n => n,
+                };
                 let index = match score(self.player_hand()).cmp(&score(&self.dealer)) {
                     std::cmp::Ordering::Greater => 0,
                     std::cmp::Ordering::Less => 1,
@@ -397,8 +382,8 @@ impl Blackjack {
                     self.enter(SplitResult);
                 }
             }
-            SplitResult if advance => return Some(self.settle()),
-            Result | InsuranceWin if advance => {
+            SplitResult => return Some(self.settle()),
+            Result | InsuranceWin => {
                 if self.phase == InsuranceWin {
                     // Return the premium now. The tripled wager remains
                     // available for the next hand or cashing out.
@@ -416,16 +401,20 @@ impl Blackjack {
                 self.enter(Again);
             }
             Again if yes && self.bet != 0 => {
-                let bet = self.payout;
-                *self = Self::default();
-                self.bet = bet;
+                *self = Self {
+                    bet: self.payout,
+                    ..Self::default()
+                };
                 return Some(self.shuffle(leader, random));
             }
             Again if self.bet != 0 => return Some(self.cash_out(chips)),
-            Again | Collect if advance => *self = Self::default(),
-            _ => return None,
+            Again | Collect => *self = Self::default(),
         }
-        Some(if cancel { Cue::Cancel } else { Cue::Confirm })
+        Some(if order == Cancel {
+            Cue::Cancel
+        } else {
+            Cue::Confirm
+        })
     }
 }
 
@@ -450,8 +439,7 @@ fn split_reserves_the_second_wager_and_cashes_both_hands_once() {
             Deal => Order::Wait,
             Hit | Again => Order::Cancel,
             Result => {
-                assert_eq!(chips, 800);
-                assert_eq!(table.payout, 400);
+                resonance_content::observe!(chips => 800, table.payout => 400);
                 Order::Advance
             }
             Bet => break,
@@ -459,6 +447,5 @@ fn split_reserves_the_second_wager_and_cashes_both_hands_once() {
         };
         table.step(order, &mut chips, PartyCharacterId::Lloyd, &mut random);
     }
-    assert_eq!(table.phase, Bet);
-    assert_eq!(chips, 1200);
+    resonance_content::observe!(table.phase => Bet, chips => 1200);
 }

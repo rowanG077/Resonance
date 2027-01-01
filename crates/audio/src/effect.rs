@@ -2,141 +2,106 @@
 //! Both kinds use the caller's cue controls, shared voice budget and effects studio.
 use crate::{
     BLOCK_FRAMES, CONTROL_FRAMES, CONTROLS_PER_BLOCK, SOURCE_RATE,
-    package::{Loaded, SampleCache, editable::Program},
+    flac::Format,
+    package::{Loaded, SampleCache},
+    recording::Page,
     sequence::{
         BusFrame, LiveControls,
-        shared::{EffectVoice, Synthesizer},
+        shared::{Reservation, Synthesizer},
     },
 };
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use symphonia_script::asset;
 
-pub mod bake;
 pub mod recipe;
 pub use recipe::Recipe;
 pub const MAX_FLAC_BYTES: usize = 65 * 1024 * 1024;
 const MAX_SAMPLES: usize = 16_000_000;
 
-#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Definition {
+/// One admitted sound. The content library supplies the supported speech source
+/// type so the synthesizer stays independent of media lookup and language policy.
+#[asset(kind, strict, omit_none)]
+pub enum Definition<Speech> {
     Synthesized(Recipe),
-    Wave(Wave),
+    Effect(Wave),
     Silence(Silence),
+    Voice {
+        source: Speech,
+        sample_rate: Option<u32>,
+    },
 }
 
-#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[asset(strict)]
 pub struct Silence {
     pub frames: u32,
     pub sample_rate: u32,
 }
 
 impl Silence {
-    fn prepare(self, environment: Option<[[f32; 5]; 2]>) -> Result<Recording> {
+    fn prepare(self, reverbs: [[f32; 5]; 2]) -> Result<Recording> {
         ensure!(
             (1..=8_000_000).contains(&self.frames) && (8000..=192000).contains(&self.sample_rate),
             "invalid silent effect clock"
         );
-        let reverbs = environment.context("silent effect requires a playback environment")?;
-        for parameters in reverbs {
-            crate::reverb::validate_parameters(parameters)?;
-        }
-        Ok(Recording {
-            audio: Samples {
-                pcm: Vec::new(),
-                frames: self.frames as usize,
-                channels: 2,
-                rate: self.sample_rate,
-            },
-            alternatives: Vec::new(),
-            repeat: None,
-            gain: 1.,
-            start_centered: false,
-            sends: [0.; 2],
-            release_frames: (5 * u64::from(SOURCE_RATE)).div_ceil(1000),
-            reverbs,
-        })
+        let format = Format {
+            sample_rate: self.sample_rate,
+            channels: 2,
+            frames: self.frames,
+        };
+        Wave::new(String::new()).bind(reverbs, |_, _| Ok(Page::resident(format, Vec::new())))
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[asset(strict, Copy, PartialEq, Eq)]
 pub struct Loop {
     pub start_frame: u32,
     pub end_frame: u32,
 }
 
 /// Try these recordings in order before falling back to the wave's own audio.
-#[derive(Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[asset(strict)]
 pub struct Alternative {
     pub chance_percent: u8,
     #[asset_schema(as = "crate::package::RecordingReference")]
     pub audio: String,
 }
 
-#[derive(Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[asset(strict, omit_none, sparse(alternatives, start_centered, sends))]
 pub struct Wave {
+    #[serde(rename = "file")]
     #[asset_schema(as = "crate::package::RecordingReference")]
     pub audio: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alternatives: Vec<Alternative>,
     #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
     pub repeat: Option<Loop>,
-    #[serde(default = "unit")]
+    #[initial(1.)]
     pub gain: f32,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub start_centered: bool,
-    #[serde(default)]
     pub sends: [f32; 2],
-    #[serde(default = "release_ms")]
+    #[initial(5)]
     pub release_ms: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reverbs: Option<[[f32; 5]; 2]>,
+    pub reverbs: Option<crate::reverb::Presets>,
 }
-fn unit() -> f32 {
-    1.
-}
-fn release_ms() -> u32 {
-    5
-}
-
-impl Definition {
-    pub fn read(
-        path: &str,
-        read: &mut impl FnMut(&str, usize) -> Result<Arc<[u8]>>,
-    ) -> Result<Self> {
-        crate::package::recording_path(path)?;
-        if path.ends_with(".flac") || path.contains('#') {
-            Ok(Self::Wave(Wave::new(path.into())))
-        } else {
-            ensure!(
-                path.ends_with(".jsonc"),
-                "effect must be a named recording, FLAC or JSONC recipe"
-            );
-            Ok(serde_json::from_slice(&read(path, 16 * 1024 * 1024)?)?)
+impl<Speech> Definition<Speech> {
+    pub fn is_effect(&self) -> bool {
+        !matches!(self, Self::Voice { .. })
+    }
+    pub fn voice(&self) -> Option<(&Speech, Option<u32>)> {
+        match self {
+            Self::Voice {
+                source,
+                sample_rate,
+            } => Some((source, *sample_rate)),
+            _ => None,
         }
     }
 
     pub fn reverbs(&self) -> Option<[[f32; 5]; 2]> {
         match self {
-            Self::Synthesized(program) => program.reverbs,
-            Self::Wave(wave) => wave.reverbs,
-            Self::Silence(_) => None,
-        }
-    }
-
-    /// Native fidelity fixtures can explicitly require a synthesized definition.
-    pub fn into_program(
-        self,
-        read: &mut impl FnMut(&str, usize) -> Result<Arc<[u8]>>,
-    ) -> Result<Program> {
-        match self {
-            Self::Synthesized(program) => program.expand(read),
-            Self::Wave(_) | Self::Silence(_) => anyhow::bail!("expected a synthesized effect"),
+            Self::Synthesized(program) => program.reverbs.map(Into::into),
+            Self::Effect(wave) => wave.reverbs.map(Into::into),
+            Self::Silence(_) | Self::Voice { .. } => None,
         }
     }
 
@@ -146,12 +111,23 @@ impl Definition {
         read: &mut impl FnMut(&str, usize) -> Result<Arc<[u8]>>,
         cache: &mut SampleCache,
     ) -> Result<Prepared> {
+        ensure!(
+            self.is_effect(),
+            "expected an effect, found a recorded voice"
+        );
+        let inline = self.reverbs();
+        ensure!(
+            inline.is_none() || environment.is_none(),
+            "shared effects inherit their playback environment; remove inline reverbs"
+        );
+        let reverbs = inline
+            .or(environment)
+            .context("effect requires a playback environment")?;
         Ok(match self {
-            Self::Synthesized(program) => {
-                Prepared::from(program.expand(read)?.prepare_in(environment, read, cache)?)
-            }
-            Self::Wave(wave) => Prepared::Wave(Arc::new(wave.prepare(environment, read)?)),
-            Self::Silence(clock) => Prepared::Wave(Arc::new(clock.prepare(environment)?)),
+            Self::Synthesized(program) => program.prepare(reverbs, read, cache)?.into(),
+            Self::Effect(wave) => Prepared::Wave(Arc::new(wave.prepare(reverbs, read)?)),
+            Self::Silence(clock) => Prepared::Wave(Arc::new(clock.prepare(reverbs)?)),
+            Self::Voice { .. } => unreachable!(),
         })
     }
 }
@@ -204,16 +180,10 @@ impl Prepared {
     }
 }
 
-struct Samples {
-    pcm: Vec<f32>,
-    frames: usize,
-    channels: usize,
-    rate: u32,
-}
 pub struct Recording {
-    audio: Samples,
-    alternatives: Vec<(u8, Samples)>,
-    repeat: Option<Loop>,
+    audio: Page,
+    alternatives: Vec<(u8, Page)>,
+    repeat: Option<std::ops::Range<u32>>,
     gain: f32,
     start_centered: bool,
     sends: [f32; 2],
@@ -226,37 +196,55 @@ impl Wave {
             audio,
             alternatives: Vec::new(),
             repeat: None,
-            gain: unit(),
+            gain: 1.,
             start_centered: false,
             sends: [0.; 2],
-            release_ms: release_ms(),
+            release_ms: 5,
             reverbs: None,
         }
     }
 
     fn prepare(
         self,
-        environment: Option<[[f32; 5]; 2]>,
+        reverbs: [[f32; 5]; 2],
         read: &mut impl FnMut(&str, usize) -> Result<Arc<[u8]>>,
     ) -> Result<Recording> {
         ensure!(
-            self.gain.is_finite()
-                && (0.0..=4.0).contains(&self.gain)
-                && self
-                    .sends
-                    .iter()
-                    .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            (0.0..=4.0).contains(&self.gain)
+                && self.sends.into_iter().all(crate::volume::normalized)
                 && self.release_ms <= 5000,
             "invalid recorded effect gain, sends or release"
         );
-        ensure!(
-            self.reverbs.is_none() || environment.is_none(),
-            "shared effects inherit their playback environment; remove inline reverbs"
-        );
-        let reverbs = self
-            .reverbs
-            .or(environment)
-            .context("recorded effect requires a playback environment")?;
+        let repeat = self.repeat;
+        self.bind(reverbs, |path, remaining| {
+            crate::package::recording_path(path)?;
+            let bytes =
+                read(path, MAX_FLAC_BYTES).with_context(|| format!("recorded effect {path}"))?;
+            ensure!(
+                bytes.len() <= MAX_FLAC_BYTES,
+                "recorded effect exceeds read budget"
+            );
+            let reader = crate::flac::Reader::from_bytes(&bytes)
+                .with_context(|| format!("decode effect {path}"))?;
+            let spec = reader.format();
+            let pcm = reader.decode(remaining)?;
+            if let Some(repeat) = repeat {
+                ensure!(
+                    repeat.start_frame < repeat.end_frame && repeat.end_frame <= spec.frames,
+                    "effect loop exceeds the current FLAC frame count"
+                );
+            }
+            Ok(Page::resident(spec, pcm))
+        })
+    }
+
+    /// The same mix parameters and frame clock apply to a silent placeholder
+    /// and a resident recording. Only their sample providers differ.
+    fn bind(
+        self,
+        reverbs: [[f32; 5]; 2],
+        mut read: impl FnMut(&str, usize) -> Result<Page>,
+    ) -> Result<Recording> {
         for parameters in reverbs {
             crate::reverb::validate_parameters(parameters)?;
         }
@@ -271,7 +259,7 @@ impl Wave {
         // The decoded budget belongs to the whole cue, including every possible take.
         let mut remaining = MAX_SAMPLES;
         let mut load = |path: &str| {
-            let audio = Samples::read(path, self.repeat, remaining, read)?;
+            let audio = read(path, remaining)?;
             remaining -= audio.pcm.len();
             Ok::<_, anyhow::Error>(audio)
         };
@@ -284,50 +272,12 @@ impl Wave {
         Ok(Recording {
             audio,
             alternatives,
-            repeat: self.repeat,
+            repeat: self.repeat.map(|r| r.start_frame..r.end_frame),
             gain: self.gain,
             start_centered: self.start_centered,
             sends: self.sends,
             release_frames: (u64::from(self.release_ms) * u64::from(SOURCE_RATE)).div_ceil(1000),
             reverbs,
-        })
-    }
-}
-
-impl Samples {
-    fn read(
-        path: &str,
-        repeat: Option<Loop>,
-        remaining: usize,
-        read: &mut impl FnMut(&str, usize) -> Result<Arc<[u8]>>,
-    ) -> Result<Self> {
-        crate::package::recording_path(path)?;
-        let bytes =
-            read(path, MAX_FLAC_BYTES).with_context(|| format!("recorded effect {path}"))?;
-        ensure!(
-            bytes.len() <= MAX_FLAC_BYTES,
-            "recorded effect exceeds read budget"
-        );
-        let reader = crate::flac::Reader::from_bytes(&bytes)
-            .with_context(|| format!("decode effect {path}"))?;
-        let spec = reader.format();
-        let frames = spec.frames;
-        let pcm = reader
-            .decode(remaining)?
-            .into_iter()
-            .map(|sample| f32::from(sample) / 32768.)
-            .collect();
-        if let Some(repeat) = repeat {
-            ensure!(
-                repeat.start_frame < repeat.end_frame && repeat.end_frame <= frames,
-                "effect loop exceeds the current FLAC frame count"
-            );
-        }
-        Ok(Self {
-            pcm,
-            frames: frames as usize,
-            channels: usize::from(spec.channels),
-            rate: spec.sample_rate,
         })
     }
 }
@@ -345,63 +295,74 @@ impl Stream {
             Prepared::Wave(recording) => Self::Wave(Box::new(WaveStream {
                 recording,
                 synth: synth.clone(),
-                state: Mutex::new(WaveState::default()),
+                position: 0,
+                alternative: None,
+                controls: Default::default(),
+                voice: None,
+                started: false,
+                released: None,
+                frame: None,
+                last: None,
             })),
         })
     }
-    pub fn set_shared_controls(&self, controls: [LiveControls; CONTROLS_PER_BLOCK]) -> Result<()> {
+    pub fn set_shared_controls(
+        &mut self,
+        controls: [LiveControls; CONTROLS_PER_BLOCK],
+    ) -> Result<()> {
+        let stream = match self {
+            Self::Synthesized(stream) => return stream.set_shared_controls(controls),
+            Self::Wave(stream) => stream,
+        };
         crate::sequence::stream::validate_controls(controls)?;
-        match self {
-            Self::Synthesized(stream) => stream.set_shared_controls(controls),
-            Self::Wave(stream) => {
-                let mut state = stream.state.lock().expect("recorded effect lock poisoned");
-                state.controls = controls;
-                if stream.synth.frame().is_multiple_of(BLOCK_FRAMES as u64) && !state.finished {
-                    if !state.started {
-                        state.started = true;
-                        state.voice = stream.synth.effect_voice(controls[0].priority.unwrap_or(0));
-                        state.finished = state.voice.is_none();
-                        if let Some(voice) = &state.voice {
-                            state.alternative = stream
-                                .recording
-                                .alternatives
-                                .iter()
-                                .position(|(chance, _)| voice.chance(*chance));
-                        }
-                    }
-                    if let Some(voice) = &state.voice {
-                        voice.priority(controls[0].priority.unwrap_or(0));
-                    }
+        stream.controls = controls;
+        if stream.synth.frame().is_multiple_of(BLOCK_FRAMES as u64) {
+            let priority = controls[0].priority.unwrap_or(0);
+            if !stream.started {
+                stream.started = true;
+                stream.voice = stream.synth.effect_voice(priority);
+                if let Some(voice) = &stream.voice {
+                    let takes = &stream.recording.alternatives;
+                    stream.alternative = takes.iter().position(|(chance, _)| voice.chance(*chance));
                 }
-                Ok(())
+            } else if let Some(voice) = &stream.voice {
+                voice.priority(priority);
             }
         }
+        Ok(())
     }
-    pub fn shared_frame(&self) -> Option<BusFrame> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn shared_frame(&mut self) -> Option<BusFrame> {
         match self {
             Self::Synthesized(stream) => stream.shared_frame(),
             Self::Wave(stream) => stream.frame(),
         }
     }
+    /// Scores are already in the transport block. Resident recordings react
+    /// to live controls at the exact sample where they change.
+    pub fn mix(&mut self, buses: &mut BusFrame) -> bool {
+        let frame = match self {
+            Self::Synthesized(stream) => return stream.playing(),
+            Self::Wave(stream) => stream.frame(),
+        };
+        let Some(frame) = frame else {
+            return false;
+        };
+        crate::sequence::add_frame(buses, frame);
+        true
+    }
     pub fn started(&self) -> bool {
         match self {
             Self::Synthesized(stream) => stream.started(),
-            Self::Wave(stream) => {
-                stream
-                    .state
-                    .lock()
-                    .expect("recorded effect lock poisoned")
-                    .started
-            }
+            Self::Wave(stream) => stream.started,
         }
     }
     pub fn shared_control_boundary(&self) -> bool {
         match self {
             Self::Synthesized(stream) => stream.shared_control_boundary(),
             Self::Wave(stream) => {
-                let state = stream.state.lock().expect("recorded effect lock poisoned");
-                state.started
-                    && state
+                stream.started
+                    && stream
                         .frame
                         .is_some_and(|frame| frame.is_multiple_of(BLOCK_FRAMES as u64))
             }
@@ -410,12 +371,7 @@ impl Stream {
     pub fn submitted_until(&self) -> u64 {
         match self {
             Self::Synthesized(stream) => stream.submitted_until(),
-            Self::Wave(stream) => stream
-                .state
-                .lock()
-                .expect("recorded effect lock poisoned")
-                .frame
-                .map_or(0, |frame| frame + 1),
+            Self::Wave(stream) => stream.frame.map_or(0, |frame| frame + 1),
         }
     }
 }
@@ -423,165 +379,106 @@ impl Stream {
 pub struct WaveStream {
     recording: Arc<Recording>,
     synth: Synthesizer,
-    state: Mutex<WaveState>,
-}
-struct WaveState {
+    // Only the owning mixer advances this cursor. The synthesizer owns
+    // the shared frame clock and reservations across all cues.
     position: u64,
     alternative: Option<usize>,
     controls: [LiveControls; CONTROLS_PER_BLOCK],
-    voice: Option<EffectVoice>,
+    voice: Option<Reservation>,
     started: bool,
-    initialized: bool,
-    finished: bool,
     released: Option<u64>,
     frame: Option<u64>,
     last: Option<BusFrame>,
 }
-impl Default for WaveState {
-    fn default() -> Self {
-        Self {
-            position: 0,
-            alternative: None,
-            controls: [LiveControls::default(); CONTROLS_PER_BLOCK],
-            voice: None,
-            started: false,
-            initialized: false,
-            finished: false,
-            released: None,
-            frame: None,
-            last: None,
-        }
-    }
-}
 impl WaveStream {
-    fn frame(&self) -> Option<BusFrame> {
-        let mut state = self.state.lock().expect("recorded effect lock poisoned");
+    fn frame(&mut self) -> Option<BusFrame> {
         let clock = self.synth.frame().saturating_sub(1);
-        if state.frame == Some(clock) {
-            return state.last;
+        if self.frame != Some(clock) {
+            self.frame = Some(clock);
+            self.last = self.render(clock);
+            if self.last.is_none() {
+                self.voice = None;
+            }
         }
-        state.frame = Some(clock);
-        if state.finished {
-            state.last = None;
-            return None;
+        self.last
+    }
+
+    fn render(&mut self, clock: u64) -> Option<BusFrame> {
+        let recording = &self.recording;
+        if !self.started {
+            return Some([[0; 2]; 3]);
         }
-        if !state.started {
-            state.last = Some([[0; 2]; 3]);
-            return state.last;
-        }
-        if state.voice.as_ref().is_none_or(|voice| !voice.active()) {
-            if let Some(last) = state.last.take() {
+        // Once admitted, the lease is the only liveness flag. Returning None
+        // drops it after the final sample, release, or voice replacement.
+        let voice = self.voice.as_ref()?;
+        if !voice.active() {
+            if let Some(last) = self.last {
                 self.synth.release(last, 0);
             }
-            state.voice = None;
-            state.finished = true;
             return None;
         }
-        let controls = state.controls[(clock % BLOCK_FRAMES as u64) as usize / CONTROL_FRAMES];
-        if controls.release && state.released.is_none() {
-            state.released = Some(0);
+        let controls = self.controls[(clock % BLOCK_FRAMES as u64) as usize / CONTROL_FRAMES];
+        if controls.release && self.released.is_none() {
+            self.released = Some(0);
         }
-        let fade = if let Some(released) = state.released {
-            if released >= self.recording.release_frames {
-                state.finished = true;
-                state.last = None;
-                state.voice = None;
+        let fade = if let Some(released) = self.released {
+            if released >= recording.release_frames {
                 return None;
             }
-            state.released = Some(released + 1);
-            1. - released as f32 / self.recording.release_frames as f32
+            self.released = Some(released + 1);
+            1. - released as f32 / recording.release_frames as f32
         } else {
             1.
         };
-        let denominator = u64::from(SOURCE_RATE);
-        if let Some(repeat) = self.recording.repeat {
-            let end = u64::from(repeat.end_frame) * denominator;
-            if state.position >= end {
-                let start = u64::from(repeat.start_frame) * denominator;
-                state.position = start + (state.position - end) % (end - start);
-            }
-        }
-        let index = (state.position / denominator) as usize;
-        let audio = state
+        let audio = self
             .alternative
-            .map_or(&self.recording.audio, |i| &self.recording.alternatives[i].1);
-        let frames = audio.frames;
-        if index >= frames {
-            state.finished = true;
-            state.last = None;
-            state.voice = None;
-            return None;
-        }
-        let next = match self.recording.repeat {
-            Some(repeat) if index + 1 == repeat.end_frame as usize => repeat.start_frame as usize,
-            _ => (index + 1).min(frames - 1),
-        };
-        let fraction = (state.position % denominator) as f32 / SOURCE_RATE as f32;
-        let pcm = std::array::from_fn::<_, 2, _>(|channel| {
-            if audio.pcm.is_empty() {
-                return 0.;
-            }
-            let channel = channel.min(audio.channels - 1);
-            let a = audio.pcm[index * audio.channels + channel];
-            let b = audio.pcm[next * audio.channels + channel];
-            a + (b - a) * fraction
-        });
-        state.position += u64::from(audio.rate);
+            .map_or(&recording.audio, |i| &recording.alternatives[i].1);
+        let first = self.position == 0;
+        let mut pcm = audio.frame(
+            &mut self.position,
+            crate::SOURCE_RATE,
+            recording.repeat.clone(),
+        )?;
         let pan = controls.pan.unwrap_or(64);
         let pan = if pan <= 64 {
             f32::from(pan) / 128.
         } else {
             0.5 + f32::from(pan - 64) / 126.
         };
-        let gains = if audio.channels == 1 {
-            [
-                (pan * std::f32::consts::FRAC_PI_2).cos(),
-                (pan * std::f32::consts::FRAC_PI_2).sin(),
-            ]
+        let gains = if audio.format.channels == 2 {
+            [1. - pan, pan].map(|p| {
+                if p >= 0.5 {
+                    1.
+                } else {
+                    (p * std::f32::consts::PI).sin()
+                }
+            })
         } else {
-            [
-                if pan > 0.5 {
-                    ((1. - pan) * std::f32::consts::PI).sin()
-                } else {
-                    1.
-                },
-                if pan < 0.5 {
-                    (pan * std::f32::consts::PI).sin()
-                } else {
-                    1.
-                },
-            ]
+            let angle = pan * std::f32::consts::FRAC_PI_2;
+            [angle.cos(), angle.sin()]
         };
-        let mut pcm = std::array::from_fn::<_, 2, _>(|channel| pcm[channel] * gains[channel]);
+        pcm = std::array::from_fn(|channel| pcm[channel] * gains[channel]);
         if controls.mono {
             pcm = [(pcm[0] + pcm[1]) * 0.5; 2];
         }
-        let gain = self.recording.gain
+        let gain = recording.gain
             * fade
             * controls.source_volume
             * f32::from(controls.sound_velocity.unwrap_or(127))
             / 127.;
-        let buses = [
-            controls.volume,
-            self.recording.sends[0],
-            self.recording.sends[1],
-        ]
-        .map(|bus| pcm.map(|sample| (sample * gain * bus * 32768.).round() as i32));
-        if !state.initialized {
-            if let Some(voice) = &state.voice {
-                voice.rendered();
-            }
-            state.initialized = true;
+        let [a, b] = recording.sends;
+        let buses = [controls.volume, a, b]
+            .map(|bus| pcm.map(|sample| (sample * gain * bus).round() as i32));
+        if first {
+            voice.rendered();
         }
-        state.last = Some(buses);
         Some(buses)
     }
 }
 impl Drop for WaveStream {
     fn drop(&mut self) {
-        let state = self.state.get_mut().expect("recorded effect lock poisoned");
-        if !state.finished
-            && let Some(last) = state.last
+        if (!self.started || self.voice.is_some())
+            && let Some(last) = self.last
         {
             self.synth.release(last, 0);
         }

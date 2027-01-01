@@ -1,34 +1,41 @@
 //! A script-selected resource is prepared while its requesting VM is suspended.
 use super::{
-    field_view::{Art, Failures, Part},
+    field_view::{Art, Failures},
     loading::{Resident, Task},
-    new_game::Session,
+    new_game::{FieldPackage, Session},
 };
-use anyhow::{Context as ContextExt, Result, ensure};
+use anyhow::Result;
 use bevy::prelude::*;
 use resonance_content::{
-    field::{FieldAssets, document::Actors},
-    prepared::Files,
+    Required,
+    field::{ActorAssets, document::ResourceSelection},
 };
-use resonance_events::{ResourceLibrary, ResourceRequest};
-use std::sync::{Arc, atomic::Ordering};
+use resonance_events::ResourceRequest;
+use std::sync::Arc;
 
-pub(super) struct Prepared {
-    assets: FieldAssets,
-    files: Arc<Files>,
-    resources: ResourceLibrary,
-    changed: Vec<u32>,
+type Prepared = (Arc<FieldPackage>, Vec<Arc<ActorAssets>>);
+pub(super) struct Pending {
+    request: ResourceRequest,
+    state: Stage,
 }
-pub(super) enum Pending {
-    Capturing(ResourceRequest, Task<Prepared>),
-    Loading(ResourceRequest, Box<Prepared>),
+enum Stage {
+    Capturing(Task<Prepared>),
+    Loading(Prepared),
 }
-impl Pending {
-    fn request(&self) -> &ResourceRequest {
-        match self {
-            Self::Capturing(request, _) | Self::Loading(request, _) => request,
-        }
-    }
+
+fn capture(session: &Session, request: &ResourceRequest) -> Result<Task<Prepared>> {
+    let mut package = session.field_package().clone();
+    let active = session.events.resources().clone();
+    let selection = request.selection.clone();
+    Task::media(
+        format!("field {} resource {selection:?}", package.assets.key),
+        session.files(),
+        "dynamic resource has no asset library",
+        move |snapshot| {
+            let changed = Arc::make_mut(&mut package).extend(snapshot, &selection, active)?;
+            Ok((package, changed))
+        },
+    )
 }
 
 pub(super) fn update(
@@ -47,124 +54,77 @@ pub(super) fn update(
     if !art.belongs_to(&session) {
         return;
     }
-    if pending
-        .as_ref()
-        .is_some_and(|job| !job.request().operation.is_pending())
-    {
-        *pending = None;
-    }
     let result = (|| -> Result<()> {
-        if pending.is_none() {
-            let Some(request) = session
-                .field()
-                .events
-                .world
-                .resource_requests
-                .first()
-                .cloned()
-            else {
-                return Ok(());
-            };
-            if session.field_mut().events.resume_resource(&request)? {
-                return Ok(());
+        let job = match pending
+            .as_mut()
+            .filter(|job| job.request.operation.is_pending())
+        {
+            Some(job) => job,
+            None => {
+                *pending = None;
+                let requests = &session.field().events.world.resource_requests;
+                let Some(request) = requests.first().cloned() else {
+                    return Ok(());
+                };
+                if session.field_mut().events.resume_resource(&request)? {
+                    return Ok(());
+                }
+                let state = Stage::Capturing(capture(&session, &request)?);
+                pending.insert(Pending { request, state })
             }
-            let mut assets = session.field_assets().clone();
-            let current = session.files();
-            let library = current
-                .library()
-                .context("dynamic resource has no asset library")?
-                .clone();
-            let diagnostics = resident.diagnostics.clone();
-            let selection = request.selection.clone();
-            let task = Task::spawn(
-                format!("dynamic field resource {selection:?}"),
-                move |stop| {
-                    let cancelled = || stop.load(Ordering::Acquire);
-                    let mut snapshot = library.snapshot();
-                    let actors = Actors::capture_resource(
-                        &mut snapshot,
-                        &mut assets,
-                        &selection,
-                        &cancelled,
-                    )
-                    .with_context(|| format!("field {} resource {selection:?}", assets.key))?;
-                    let changed = actors.iter().map(|actor| actor.resource).collect();
-                    for actor in actors {
-                        match assets
-                            .actors
-                            .iter_mut()
-                            .find(|old| old.resource == actor.resource)
-                        {
-                            Some(old) => *old = actor,
-                            None => assets.actors.push(actor),
-                        }
-                    }
-                    let captured = Files::from_snapshot(snapshot, cancelled, diagnostics)?;
-                    let mut files = (*current).clone();
-                    files.extend(&captured)?;
-                    let resources = resonance_game::field::prepare_resource(&assets, &files)?;
-                    ensure!(!cancelled(), "dynamic resource preparation cancelled");
-                    Ok(Prepared {
-                        assets,
-                        files: Arc::new(files),
-                        resources,
-                        changed,
-                    })
-                },
-            )?;
-            *pending = Some(Pending::Capturing(request, task));
-        }
-        if let Some(Pending::Capturing(_, task)) = pending.as_ref() {
-            let Some(prepared) = task.poll()? else {
+        };
+        let Pending { request, state } = job;
+        if let Stage::Capturing(task) = state {
+            let Some(result) = task.result() else {
                 return Ok(());
             };
-            let prepared = prepared?;
-            let Some(Pending::Capturing(request, _)) = pending.take() else {
-                unreachable!()
-            };
+            let (field, changed) = result?;
             // Publish bytes before AssetServer starts its selected GLB/image loads.
-            *resident.files.write().unwrap() = Some(prepared.files.clone());
-            for &resource in &prepared.changed {
-                let actor = prepared
-                    .assets
-                    .actors
-                    .iter()
-                    .find(|actor| actor.resource == resource)
-                    .unwrap();
-                let parts = actor
-                    .parts
-                    .iter()
-                    .cloned()
-                    .map(|part| Part::load(part, &server, &art.loads))
-                    .collect();
-                art.models.insert(resource, parts);
+            resident.files.install(field.menu().files.clone());
+            let loader = art.loader(&server, &resident, field.menu().files.clone());
+            for actor in &changed {
+                let resource = actor.resource;
+                // A bank changes motion bindings only. Keep the resident mesh,
+                // textures and sampler views. Deferred outfits still need art.
+                if matches!(request.selection, ResourceSelection::NativeAnimation(_))
+                    && let Some(parts) = art.models.get_mut(&resource)
+                    && parts.len() == actor.parts.len()
+                {
+                    for (part, selected) in parts.iter_mut().zip(&actor.parts) {
+                        Arc::make_mut(&mut part.spec)
+                            .clips
+                            .clone_from(&selected.clips);
+                    }
+                } else {
+                    art.models.insert(resource, loader.parts(&actor.parts));
+                }
                 art.failed_models.remove(&resource);
             }
             // Camera tracks arrive as CPU data and can resume on this update.
-            if !prepared.changed.is_empty() {
+            if !changed.is_empty() {
                 art.invalidate();
                 art.begin_model_load(&resident);
             }
-            *pending = Some(Pending::Loading(request, Box::new(prepared)));
+
+            *state = Stage::Loading((field, changed));
         }
-        if matches!(pending.as_ref(), Some(Pending::Loading(_, _))) && art.ready {
-            let Some(Pending::Loading(request, prepared)) = pending.take() else {
-                unreachable!()
-            };
-            ensure!(
-                prepared
-                    .changed
-                    .iter()
-                    .all(|id| art.models.contains_key(id)),
+        let Stage::Loading((field, changed)) = state else {
+            return Ok(());
+        };
+        if !art.ready {
+            return Ok(());
+        }
+        let available = changed
+            .iter()
+            .all(|actor| art.models.contains_key(&actor.resource));
+        available.require_with(|| {
+            format!(
                 "script resource {:?} has unavailable model artwork",
                 request.selection
-            );
-            session
-                .field_mut()
-                .events
-                .install_resource(&request, prepared.resources)?;
-            session.install_field_assets(prepared.assets, prepared.files);
-        }
+            )
+        })?;
+        session.install_field_assets(request, field.clone())?;
+        *pending = None;
         Ok(())
     })();
     if let Err(error) = result {

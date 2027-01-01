@@ -1,9 +1,9 @@
-//! Linear ADSR envelopes on the native source-frame clock.
+//! Linear and logarithmic ADSR envelopes on the native source-frame clock.
+use crate::dls::{self, LOG_MAXIMUM};
 use crate::volume::{Ramp, frames_from_millis};
 
-#[derive(
-    Clone, Copy, Debug, serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema,
-)]
+#[cfg_attr(test, derive(PartialEq))]
+#[symphonia_script::asset(Copy)]
 pub struct Parameters {
     pub attack_ms: u16,
     pub decay_ms: u16,
@@ -32,77 +32,158 @@ enum Phase {
     Done,
 }
 
-pub struct Envelope {
-    parameters: Parameters,
+/// Linear envelopes do not borrow a conversion table.
+pub type Envelope = Generator<'static>;
+
+/// The attack is linear for both curves. DLS decay and release traverse the
+/// logarithmic table and scale their durations by the fraction traversed.
+pub struct Generator<'a> {
+    tables: Option<&'a dls::Tables>,
+    parameters: dls::Parameters,
     phase: Phase,
     ramp: Ramp,
+    gain: i32,
 }
 
-fn ramp(initial: i32, target: i32, milliseconds: u16) -> Ramp {
-    Ramp::new(
-        initial,
-        target,
-        frames_from_millis(u64::from(milliseconds)).expect("u16 duration fits the source clock"),
-    )
+fn scaled_duration(frames: u64, distance: i32) -> u64 {
+    (u128::from(frames) * distance as u128).div_ceil(LOG_MAXIMUM as u128) as u64
 }
 
-impl Envelope {
+impl<'a> Generator<'a> {
     pub fn new(parameters: Parameters) -> Self {
-        let mut envelope = Self {
-            parameters: Parameters {
-                sustain: parameters.sustain.min(32767),
-                ..parameters
-            },
-            phase: Phase::Attack,
-            ramp: ramp(0, 32767, parameters.attack_ms),
+        let frames = |ms: u16| {
+            frames_from_millis(u64::from(ms)).expect("u16 duration fits the source clock")
         };
-        envelope.settle();
-        envelope
+        Self::start(
+            dls::Parameters {
+                attack_frames: frames(parameters.attack_ms),
+                decay_frames: frames(parameters.decay_ms),
+                sustain: parameters.sustain.min(32767),
+                release_frames: frames(parameters.release_ms),
+            },
+            None,
+        )
+    }
+
+    pub(crate) fn logarithmic(
+        parameters: dls::Parameters,
+        tables: &'a dls::Tables,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(parameters.sustain <= 193, "invalid DLS logarithmic sustain");
+        Ok(Self::start(parameters, Some(tables)))
+    }
+
+    fn start(parameters: dls::Parameters, tables: Option<&'a dls::Tables>) -> Self {
+        let peak = if tables.is_some() { 32767 << 16 } else { 32767 };
+        let mut env = Self {
+            parameters,
+            tables,
+            phase: Phase::Attack,
+            ramp: Ramp::new(0, peak, parameters.attack_frames),
+            gain: 0,
+        };
+        env.settle();
+        env
+    }
+
+    pub(crate) fn restart(&mut self) {
+        *self = Self::start(self.parameters, self.tables);
+    }
+
+    fn level(&self) -> i32 {
+        let value = self.ramp.value();
+        self.tables.map_or(value, |t| t.level(value))
     }
 
     fn settle(&mut self) {
         while self.ramp.finished() {
             match self.phase {
                 Phase::Attack => {
+                    self.gain = self.ramp.value();
                     self.phase = Phase::Decay;
-                    self.ramp = ramp(
-                        32767,
-                        i32::from(self.parameters.sustain),
-                        self.parameters.decay_ms,
-                    );
-                }
-                Phase::Decay => {
-                    self.phase = if self.parameters.sustain == 0 {
-                        Phase::Done
+                    let target = i32::from(self.parameters.sustain);
+                    let duration = self.parameters.decay_frames;
+                    self.ramp = if self.tables.is_some() {
+                        let target = target << 16;
+                        Ramp::new(
+                            LOG_MAXIMUM,
+                            target,
+                            scaled_duration(duration, LOG_MAXIMUM - target),
+                        )
                     } else {
-                        Phase::Sustain
+                        Ramp::new(32767, target, duration)
                     };
                 }
-                Phase::Release => self.phase = Phase::Done,
-                Phase::Sustain | Phase::Done => break,
+                Phase::Decay if self.parameters.sustain != 0 => {
+                    self.phase = Phase::Sustain;
+                    self.gain = self.level();
+                }
+                Phase::Decay | Phase::Release => {
+                    self.phase = Phase::Done;
+                    self.gain = 0;
+                }
+                Phase::Done | Phase::Sustain => break,
             }
         }
     }
 
-    /// Release from the level at the current source frame, including during attack.
+    /// Start at the current gain, even during attack or between control updates.
     pub fn release(&mut self) {
         if matches!(self.phase, Phase::Release | Phase::Done) {
             return;
         }
         self.phase = Phase::Release;
-        self.ramp = ramp(self.ramp.value(), 0, self.parameters.release_ms);
+        let duration = self.parameters.release_frames;
+        self.ramp = if let Some(tables) = self.tables {
+            let value = tables.logarithmic(self.gain);
+            Ramp::new(value, 0, scaled_duration(duration, value))
+        } else {
+            Ramp::new(self.gain, 0, duration)
+        };
         self.settle();
     }
 
     pub fn next_gain(&mut self) -> u16 {
-        let gain = self.ramp.value() as u16;
+        let output = if self.tables.is_some() {
+            self.gain >> 16
+        } else {
+            self.gain
+        };
         self.ramp.advance(1);
+        self.gain = match self.phase {
+            Phase::Attack => self.ramp.value(),
+            Phase::Decay | Phase::Release => self.level(),
+            Phase::Sustain | Phase::Done => self.gain,
+        };
         self.settle();
-        gain
+        output as u16
     }
 
     pub fn is_done(&self) -> bool {
         self.phase == Phase::Done
+    }
+
+    #[cfg(test)]
+    #[track_caller]
+    pub(crate) fn expect_release(&mut self, elapsed: u64, duration: u64) {
+        for _ in 0..elapsed {
+            self.next_gain();
+        }
+        let current = if self.tables.is_some() {
+            self.gain >> 16
+        } else {
+            self.ramp.value()
+        } as u16;
+        self.release();
+        assert_eq!(self.next_gain(), current, "release at frame {elapsed}");
+        let mut previous = current;
+        for frame in 1..duration {
+            let gain = self.next_gain();
+            assert!(gain <= previous, "gain rose at release frame {frame}");
+            previous = gain;
+        }
+        assert!(self.is_done());
+        assert_eq!(self.next_gain(), 0);
     }
 }
 
@@ -152,21 +233,7 @@ mod tests {
                 release_ms: 2,
                 ..Default::default()
             });
-            for _ in 0..elapsed {
-                env.next_gain();
-            }
-            let current = env.ramp.value() as u16;
-            env.release();
-            let duration = frames_from_millis(2).unwrap();
-            assert_eq!(env.next_gain(), current);
-            let mut previous = current;
-            for _ in 1..duration {
-                let gain = env.next_gain();
-                assert!(gain <= previous);
-                previous = gain;
-            }
-            assert!(env.is_done());
-            assert_eq!(env.next_gain(), 0);
+            env.expect_release(elapsed, frames_from_millis(2).unwrap());
         }
     }
 

@@ -1,81 +1,24 @@
 //! A field battle uses the original encounter service. Its lineup is
 //! selected before the request is published and never edits the field party.
 use super::*;
-use symphonia_script::authored::NativeField;
 
-const OUTCOME: Type = field_enum!(
-    "game::battle::Outcome",
-    BattleOutcome,
-    Escaped,
-    Victory,
-    Defeat
-);
-const DEFEAT: Type = field_enum!(
-    "game::battle::DefeatPolicy",
-    BattleDefeatPolicy,
-    GameOver,
-    ResumeEvent
-);
-const CONTROL: Type = field_enum!(
-    "game::battle::Control",
-    BattleControlMode,
-    Manual,
-    SemiAuto,
-    Auto
-);
-const SLOT: Type = field_enum!(
-    "game::battle::Slot",
-    BattleControlSlot,
-    Slot1,
-    Slot2,
-    Slot3,
-    Slot4
-);
 const FORMATION: Type = Type::Asset("game::battle::Formation");
 const ARENA: Type = Type::Asset("game::battle::Arena");
 const MUSIC: Type = Type::Asset("game::audio::Music");
-const THEME: Type = Type::Enum {
-    name: "game::battle::Theme",
-    variants: &[variant("Default", 0, &[]), variant("Track", 1, &[MUSIC])],
-};
-const FIGHTER: Type = Type::Enum {
-    name: "game::battle::Fighter",
-    variants: &[
-        variant("Empty", 0, &[]),
-        variant("Member", 1, &[CHARACTER, CONTROL]),
-    ],
-};
-const LINEUP: Type = Type::Enum {
-    name: "game::battle::Lineup",
-    variants: &[
-        variant("Party", 0, &[]),
-        variant(
-            "Selected",
-            1,
-            &[Type::Array {
-                element: &FIGHTER,
-                len: 4,
-            }],
-        ),
-    ],
-};
-const OPTIONS: Type = Type::Record {
-    name: "game::battle::Options",
-    fields: &[
-        NativeField {
-            name: "coliseum",
-            ty: Bool,
-        },
-        NativeField {
-            name: "music",
-            ty: THEME,
-        },
-        NativeField {
-            name: "lineup",
-            ty: LINEUP,
-        },
-    ],
-};
+
+field_types! {
+    OUTCOME: battle::Outcome = BattleOutcome { Escaped, Victory, Defeat }
+    DEFEAT: battle::DefeatPolicy = BattleDefeatPolicy { GameOver, ResumeEvent }
+    CONTROL: battle::Control = BattleControlMode { Manual, SemiAuto, Auto }
+    SLOT: battle::Slot = BattleControlSlot { Slot1, Slot2, Slot3, Slot4 }
+    THEME: battle::Theme = enum { Default = 0, Track(MUSIC) = 1 }
+    FIGHTER: battle::Fighter = enum { Empty = 0, Member(CHARACTER, CONTROL) = 1 }
+    LINEUP: battle::Lineup = enum {
+        Party = 0,
+        Selected(Type::Array { element: &FIGHTER, len: 4 }) = 1,
+    }
+    OPTIONS: battle::Options = record { coliseum: Bool, music: THEME, lineup: LINEUP }
+}
 
 field_api! {
     #[suspends]

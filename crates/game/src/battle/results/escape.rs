@@ -20,13 +20,10 @@ impl Candidate {
         }
         let character = self
             .setup
-            .actors
-            .iter()
-            .find_map(|(id, character)| (*id == leader).then_some(character))
+            .character(leader)
             .context("ordinary escape leader is not a prepared party member")?;
-        self.party
-            .battles
-            .record_ordinary_escape(self.native_role(character)? == Some(Character::Sheena));
+        let sheena = self.native_role(character)? == Some(Character::Sheena);
+        self.party.battles.record_ordinary_escape(sheena);
         self.recorded_ordinary_escape = true;
         Ok(())
     }

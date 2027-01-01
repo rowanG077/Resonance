@@ -1,5 +1,5 @@
 //! Presentation-owned damage numbers, recovery notices, and gauge trails.
-use super::{Art, Batch, party, text};
+use super::{Art, Batch, party};
 use anyhow::{Context as ContextExt, Result};
 use resonance_battle::{Affinity, BattleFrame, Cue, GuardResult, RecoveryKind, Side};
 
@@ -225,14 +225,11 @@ fn draw_floating(
             - trailing_digits as f32 * 14.,
         projected[1] - slot * 12. - 32.,
     ];
-    text::italic(
-        batch,
+    batch.caption(
         &art.font,
         &hit.value.to_string(),
         position,
-        size,
-        size[0],
-        10. + pulse,
+        (size, size[0], 10. + pulse),
         colors,
     )
 }
@@ -259,14 +256,11 @@ fn recovery(
     let mut value = number.value.max(0) as u32;
     let mut index = 0;
     loop {
-        text::italic(
-            batch,
+        batch.caption(
             &art.font,
             &(value % 10).to_string(),
             [right + drift - 16. - index as f32 * 13., y],
-            [16., 24.],
-            16.,
-            12.,
+            ([16., 24.], 16., 12.),
             colors,
         )?;
         value /= 10;
@@ -279,56 +273,55 @@ fn recovery(
 }
 
 impl super::Artwork {
-    pub(super) fn render_numbers(
-        &mut self,
-        frame: &BattleFrame,
-        time: super::HudTime,
-        commands: &mut super::Commands,
-    ) -> Result<()> {
-        let mut floating = Batch::default();
-        let mut recovered = Batch::default();
-        let projection = crate::battle::ScreenProjection::new(frame);
-        for (actor, numbers) in frame.actors.iter().zip(&self.numbers.actors) {
-            for hit in &numbers.floating {
-                let camera = projection
-                    .as_ref()
-                    .context("floating number requires battle camera")?;
-                let Some(projected) = camera.point(hit.origin) else {
-                    continue;
-                };
-                draw_floating(
-                    &mut floating,
-                    &self.art,
-                    hit,
-                    actor.side,
-                    projected,
-                    time.hit_feedback(),
-                )?;
-            }
-            if actor.side == Side::Party {
-                for (row, number) in numbers.recovery.iter().enumerate() {
-                    if let Some(number) = number {
-                        recovery(
-                            &mut recovered,
-                            &self.art,
-                            number,
-                            actor.control_slot.index(),
-                            row,
-                            time.feedback,
-                        )?;
+    pub(super) fn render_numbers(&mut self, input: super::HudInput) -> Result<()> {
+        super::layers::paint(&mut self.ui.numbers, |[floating, recovered]| {
+            let super::HudInput {
+                projection,
+                frame,
+                time,
+                ..
+            } = input;
+            for (actor, numbers) in frame.actors.iter().zip(&self.numbers.actors) {
+                for hit in &numbers.floating {
+                    let camera = projection
+                        .as_ref()
+                        .context("floating number requires battle camera")?;
+                    let Some(projected) = camera.point(hit.origin) else {
+                        continue;
+                    };
+                    draw_floating(
+                        floating,
+                        &self.art,
+                        hit,
+                        actor.side,
+                        projected,
+                        time.hit_feedback(),
+                    )?;
+                }
+                if actor.side == Side::Party {
+                    for (row, number) in numbers.recovery.iter().enumerate() {
+                        if let Some(number) = number {
+                            recovery(
+                                recovered,
+                                &self.art,
+                                number,
+                                actor.control_slot.index(),
+                                row,
+                                time.feedback,
+                            )?;
+                        }
                     }
                 }
             }
-        }
-        self.ui.floating.upload(floating, commands)?;
-        self.ui.recovery.upload(recovered, commands)?;
-        Ok(())
+            Ok(())
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use resonance_content::observe;
 
     #[test]
     fn repeated_hits_keep_four_anchors_and_expire_with_their_animation() {
@@ -336,11 +329,10 @@ mod tests {
         for value in 1..=5 {
             numbers.float(value, NumberStyle::Normal, [value as f32, 50., 0.]);
         }
-        assert_eq!(
-            numbers.floating.iter().map(|n| n.value).collect::<Vec<_>>(),
-            [2, 3, 4, 5]
+        observe!(
+            numbers.floating.iter().map(|n| n.value).collect::<Vec<_>>() => [2, 3, 4, 5],
+            numbers.floating.last().unwrap().origin => [5., 50., 0.],
         );
-        assert_eq!(numbers.floating.last().unwrap().origin, [5., 50., 0.]);
         numbers.advance([50, 25], 0, 0);
         assert!(numbers.floating.iter().all(|n| n.age == 0));
         numbers.advance([50, 25], FLOATING_HOLD, FLOATING_HOLD);
@@ -358,16 +350,12 @@ mod tests {
         numbers.recover(RecoveryKind::Hp, 12, [10., 80., 0.], Side::Party, true);
         numbers.recover(RecoveryKind::Hp, 7, [20., 80., 0.], Side::Party, true);
         numbers.advance([100, 80], 0, 0);
-        assert_eq!(numbers.recovery[0].as_ref().unwrap().value, 19);
-        assert_eq!(
-            numbers.floating.iter().map(|n| n.value).collect::<Vec<_>>(),
-            [12, 7]
+        observe!(
+            numbers.recovery[0].as_ref().unwrap().value => 19,
+            numbers.floating.iter().map(|n| n.value).collect::<Vec<_>>() => [12, 7],
+            numbers.floating[1].origin => [20., 80., 0.],
+            matches!( numbers.floating[1].style, NumberStyle::Recovery(RecoveryKind::Hp) ),
         );
-        assert_eq!(numbers.floating[1].origin, [20., 80., 0.]);
-        assert!(matches!(
-            numbers.floating[1].style,
-            NumberStyle::Recovery(RecoveryKind::Hp)
-        ));
         numbers.advance([40, 30], 10, 10);
         assert_eq!(numbers.trails, [90, 70]);
         numbers.advance([40, 30], 100, 100);
@@ -379,19 +367,16 @@ mod tests {
         numbers.recover(RecoveryKind::Tp, 0, [0.; 3], Side::Enemy, true);
         assert!(numbers.recovery[1].is_none());
         let number = numbers.floating.last().unwrap();
-        assert_eq!(number.value, 0);
-        assert!(matches!(
-            number.style,
-            NumberStyle::Recovery(RecoveryKind::Tp)
-        ));
+        observe!(
+            number.value => 0,
+            matches!( number.style, NumberStyle::Recovery(RecoveryKind::Tp) ),
+        );
 
-        let mut actor = super::super::fixtures::actor(Default::default());
-        actor.tp = 100;
-        let mut frame = super::super::fixtures::frame(actor);
+        let mut frame = super::super::fixtures::frame(1, 0);
+        frame.actors[0].tp = 100;
         let mut numbers = Numbers::default();
         numbers.advance(&frame, 1);
-        assert_eq!(numbers.actors[0].vitals, Some([800, 100]));
-        assert_eq!(numbers.actors[0].trails, [0; 2]);
+        observe!(numbers.actors[0].vitals => Some([800, 100]), numbers.actors[0].trails => [0; 2]);
         frame.actors[0].hp = 543;
         frame.actors[0].tp = 66;
         // Menu pause holds feedback lifetimes but permits the counters to settle.

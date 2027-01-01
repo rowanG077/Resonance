@@ -1,10 +1,8 @@
 //! A summon restores the interrupted formation before its released spell begins.
-use crate::{
-    ActorId, Battle, CameraPose, Cue, EffectAppearance, MotionBinding, PreparedSpell, Side, Sound,
-    SpellSlot,
-};
-use anyhow::{Context, Result, ensure};
-use std::sync::Arc;
+use crate::prelude::*;
+use crate::{CameraPose, EffectAppearance, MotionBinding, PreparedSpell, SpellSlot};
+#[cfg(test)]
+use resonance_content::observe;
 
 const RESUME_AGE: u16 = 110;
 const FLASH_AGE: u16 = 120;
@@ -33,11 +31,7 @@ pub struct SummonFrame {
     pub flash_active: bool,
 }
 
-#[derive(Clone, Copy)]
-struct Placement {
-    position: [f32; 3],
-    heading: f32,
-}
+use crate::action_scene::Placement;
 
 #[derive(Clone)]
 struct Entry {
@@ -135,34 +129,24 @@ impl Battle {
         actor: ActorId,
         target: ActorId,
         parent: Option<crate::ActionId>,
-        cues: &mut Vec<Cue>,
     ) -> Result<bool> {
         if self.summon_entry.active() || self.unison.active() {
             return Ok(false);
         }
-        ensure!(
-            spell.transition_ticks == 0,
-            "summon callback has an ordinary prelude"
-        );
+        (spell.transition_ticks == 0).require("summon callback has an ordinary prelude")?;
         let caster = self.actor(actor)?;
-        ensure!(
-            caster.side == Side::Party && caster.available(),
-            "summon caster is unavailable"
-        );
+        (caster.side == Side::Party && caster.available())
+            .require("summon caster is unavailable")?;
         self.actor(target)?;
         let model = self
             .models
-            .as_ref()
-            .and_then(|models| models.definition(actor))
+            .definition(actor)
             .context("summon entry has no caster model")?;
-        ensure!(
-            model.motions.contains_key(&RESUME_CLIP),
-            "summon concluding motion is not prepared"
-        );
-        let resume = MotionBinding {
-            model: model.resource,
-            clip: RESUME_CLIP,
-        };
+        model
+            .motions
+            .contains_key(&RESUME_CLIP)
+            .require("summon concluding motion is not prepared")?;
+        let resume = model.binding(RESUME_CLIP);
         let [x, y, z] = caster.position;
         let vertical: f32 = 875. - 75.;
         let distance: f32 = 2250.;
@@ -173,22 +157,7 @@ impl Battle {
             pitch: vertical.atan2(distance).to_degrees(),
             yaw: 90.,
         };
-        let placements = self
-            .actors
-            .iter()
-            .map(|actor| Placement {
-                position: [
-                    actor.position[0],
-                    if actor.movement.flying {
-                        actor.movement.hover_height
-                    } else {
-                        crate::movement::GROUND_TOLERANCE
-                    },
-                    actor.position[2],
-                ],
-                heading: actor.heading,
-            })
-            .collect();
+        let placements = self.formation(None);
         let generation = self
             .summon_entry
             .generation
@@ -201,12 +170,11 @@ impl Battle {
         if let Some(camera) = &mut self.camera {
             camera.clear_scene();
         }
-        for index in 0..self.actors.len() {
-            let id = ActorId(index as u8);
+        for id in self.actor_ids() {
             if id != actor {
-                self.interrupt_actor(id, cues);
+                self.interrupt_actor(id);
             }
-            let owner = &mut self.actors[index];
+            let owner = &mut self.actors[id];
             owner.input = Default::default();
             owner.hit_stop = 0;
             if owner.overlimit.is_active() {
@@ -215,35 +183,18 @@ impl Battle {
             owner.guard.active = false;
             owner.guard.recovery = 0;
         }
-        for id in std::mem::take(&mut self.volleys).keys() {
-            cues.push(Cue::Interrupted { action: *id });
-        }
-        for projectile in self.projectiles.keys().copied().collect::<Vec<_>>() {
-            self.expire_projectile(projectile, cues);
-        }
-        self.retire_weapon_flights();
-        if let Some(models) = &mut self.models {
-            models.clear_draw_movement();
-        }
-        cues.push(Cue::ClearEffects);
-        let caster = &self.actors[actor.index()];
-        cues.push(Cue::Effect(crate::EffectRequest {
-            owner: actor,
-            target: actor,
-            appearance: definition.effect,
-            origin: caster.position,
-            heading: caster.heading,
-            follow: Some(crate::EffectFollow::Actor(actor)),
-            scale: 1.,
-            tint: Default::default(),
-        }));
+        self.retire_scene_attacks();
+        self.models.clear_draw_movement();
+        self.cues.push(Cue::ClearEffects);
+        let caster = &self.actors[actor];
+        let effect = definition
+            .effect
+            .at(actor, actor, caster.position, caster.heading);
+        self.cues.push(Cue::Effect(
+            effect.tracked(crate::EffectFollow::Actor(actor), 1.),
+        ));
         if let Some(sound) = definition.sound {
-            cues.push(Cue::Sound {
-                actor,
-                sound,
-                position: caster.position,
-                priority: 1,
-            });
+            self.cues.push(Cue::sound(actor, sound, caster.position, 1));
         }
         self.summon_entry = State {
             entry: Some(Entry {
@@ -264,13 +215,13 @@ impl Battle {
     }
 
     /// The restore update initializes the active callback without revisiting ordinary casting.
-    pub(crate) fn advance_summon_entry(&mut self, cues: &mut Vec<Cue>) -> Result<()> {
+    pub(crate) fn advance_summon_entry(&mut self) -> Result<()> {
         let Some(mut entry) = self.summon_entry.entry.take() else {
             return Ok(());
         };
         entry.dissolve = entry.dissolve.saturating_sub(10);
         match entry.age {
-            0 => cues.push(Cue::StageTint(crate::StageTint {
+            0 => self.cues.push(Cue::StageTint(crate::StageTint {
                 color: [12; 3],
                 duration: 150,
             })),
@@ -293,7 +244,7 @@ impl Battle {
         if entry.age == HANDOFF_AGE {
             self.restore_summon_actors(entry.actor, &entry.placements);
             if let Some(action) = entry.parent {
-                cues.push(Cue::Completed { action });
+                self.cues.push(Cue::Completed { action });
             }
             self.release_volley(
                 entry.spell,
@@ -301,10 +252,9 @@ impl Battle {
                 entry.target,
                 SpellSlot::Primary,
                 entry.parent,
-                cues,
             )?
             .context("summon callback slot is occupied")?;
-            self.advance_volleys(cues, crate::state::VolleyPass::All)?;
+            self.advance_volleys(crate::state::VolleyPass::All)?;
         } else {
             entry.age += 1;
             self.summon_entry.entry = Some(entry);
@@ -313,20 +263,9 @@ impl Battle {
     }
 
     fn restore_summon_actors(&mut self, caster: ActorId, placements: &[Placement]) {
-        for (index, saved) in placements.iter().enumerate() {
-            let id = ActorId(index as u8);
-            let actor = &mut self.actors[index];
-            actor.position = saved.position;
-            actor.heading = saved.heading;
-            actor.facing_direction = crate::direction_from_heading(saved.heading);
-            actor.movement.forward = 0.;
-            actor.movement.vertical = 0.;
-            actor.movement.acceleration = 0.;
-            actor.movement.gravity = if actor.movement.flying {
-                0.
-            } else {
-                crate::movement::GRAVITY
-            };
+        for (id, &saved) in self.actor_ids().zip(placements) {
+            let actor = self.restore_placement(id, saved);
+            actor.movement.restore_gravity();
             actor.movement.airborne_action = false;
             actor.input = Default::default();
             actor.reaction.protection = Default::default();
@@ -334,57 +273,43 @@ impl Battle {
                 continue;
             }
             if id == caster || actor.side == Side::Enemy {
-                let model = self
-                    .models
-                    .as_ref()
-                    .and_then(|models| models.definition(id));
-                let idle_pose = model.and_then(|model| {
-                    let clip = model.idle_motions[0]?;
-                    Some((
-                        MotionBinding {
-                            model: model.resource,
-                            clip,
-                        },
-                        crate::Pose {
-                            repeat: true,
-                            blend: RECOVERY_IDLE_BLEND,
-                            ..Default::default()
-                        },
-                    ))
-                });
-                if id != caster
-                    && let Some(model) =
-                        model.filter(|m| m.motions.contains_key(&ENEMY_RESUME_CLIP))
-                {
-                    self.request_pose(
-                        id,
-                        Some(MotionBinding {
-                            model: model.resource,
-                            clip: ENEMY_RESUME_CLIP,
-                        }),
-                        crate::Pose::default(),
-                    );
+                use crate::{Pose, state::ActorTask};
+                let mut idle_pose = None;
+                if let Some(model) = self.models.definition(id) {
+                    idle_pose = model.idle_motions[0].map(|clip| {
+                        (
+                            model.binding(clip),
+                            Pose::new(0., 0.5, true, RECOVERY_IDLE_BLEND),
+                        )
+                    });
+                    if id != caster && model.motions.contains_key(&ENEMY_RESUME_CLIP) {
+                        self.request_pose(
+                            id,
+                            Some(model.binding(ENEMY_RESUME_CLIP)),
+                            Pose::default(),
+                        );
+                    }
                 }
+                // Restoration includes the first recovery visit.
+                let duration = if id == caster {
+                    CASTER_RECOVERY
+                } else {
+                    ENEMY_RECOVERY
+                };
                 self.set_task(
-                    index,
-                    crate::state::ActorTask::Recovering {
-                        // Restoration includes the first recovery visit.
-                        remaining: (if id == caster {
-                            CASTER_RECOVERY
-                        } else {
-                            ENEMY_RECOVERY
-                        }) - 1,
-                        after_hit: false,
+                    id,
+                    ActorTask::Recovering {
+                        remaining: duration - 1,
                         idle_pose,
                     },
                 );
             } else {
                 // Keep an existing idle pose continuous across restoration.
                 actor.movement.locomotion = crate::Locomotion::Idle;
-                self.runtime[index].idle_timer = 0;
-                self.set_task(index, crate::state::ActorTask::None);
+                self.runtime[id].idle_timer = 0;
+                self.set_task(id, crate::state::ActorTask::None);
             }
-            let actor = &mut self.actors[index];
+            let actor = &mut self.actors[id];
             actor.movement.integrate(&mut actor.position);
         }
     }
@@ -393,20 +318,12 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        BattleClock, BattleInput, ModelDefinition, Models, Playback,
-        tests::{actor, prepared},
-    };
-    use resonance_content::animation::{Bone, Motion, Skeleton, Transform};
-    use std::collections::BTreeMap;
+    use crate::tests::prelude::*;
+    use crate::{BattleClock, ModelDefinition, tests::prepared};
 
     #[test]
     fn entry_holds_combat_restores_formation_and_releases_once_across_flash_tail() -> Result<()> {
-        let mut battle = prepared(
-            vec![actor(Side::Party), actor(Side::Enemy), actor(Side::Party)],
-            0,
-        )
-        .finish()?;
+        let mut battle = prepared([Side::Party, Side::Enemy, Side::Party], 0).finish()?;
         battle.actors[0].position = [-100., 90., 20.];
         battle.actors[1].position = [300., 400., -20.];
         battle.actors[1].movement.flying = true;
@@ -420,98 +337,39 @@ mod tests {
             .map(|actor| (actor.hp, actor.tp))
             .collect();
         let model = Arc::new(ModelDefinition {
-            tint: [64, 64, 64, 255],
-            body_spheres: vec![],
-            sole_points: None,
-            reception_spheres: None,
-            defeat_appearance: crate::DefeatAppearance::Retain,
-            resource: crate::ResourceId(7),
-            skeleton: Skeleton {
-                bones: vec![Bone {
-                    name: "root".into(),
-                    parent: None,
-                    parent_transform: None,
-                    shadow_bounds: true,
-                    bind: Transform::default(),
-                }],
-            },
-            motions: [0, 3, 12]
-                .into_iter()
-                .map(|clip| {
-                    (
-                        clip,
-                        Motion {
-                            duration_frames: 500.,
-                            tracks: vec![],
-                        }
-                        .into(),
-                    )
-                })
-                .collect(),
-            secondary_motion: vec![],
-            pose_attractions: Default::default(),
-            initial: Playback {
-                clip: 0,
-                frame: 0.,
-                rate: 0.5,
-                repeat: true,
-            },
-            reactions: Default::default(),
             idle_motions: [Some(0); 2],
-            idle_expression: [0; 4],
-            active_expression: [0; 4],
-            forced_eye_frame: None,
-            blinks: vec![],
-            weapon_motion_slots: Default::default(),
-            weapon_fallbacks: Default::default(),
-            weapons: vec![],
-            shadow: None,
-            suppress_root_translation: [false; 3],
+            ..model_definition(7, [0, 3, 12].map(|clip| (clip, 500.)))
         });
-        battle.set_models(Models::new(
-            &battle.actors,
-            vec![Some(model); 3],
-            BTreeMap::new(),
+        battle.show_models_with(
+            battle.actor_ids().map(move |id| (id, Arc::clone(&model))),
             battle.diagnostics.clone(),
-        )?);
+        )?;
         let mut spell = crate::tests::volley();
         spell.duration = 500;
         spell.projectiles.truncate(1);
         spell.projectiles[0].at = 400;
-        let mut cues = Vec::new();
         assert!(battle.begin_summon_entry(
             SummonEntryDefinition {
-                effect: EffectAppearance {
-                    resource: crate::ResourceId(1),
-                    member: 36
-                },
+                effect: EffectAppearance::fixture(1, 36),
                 sound: None,
             },
             Arc::new(spell),
             ActorId(0),
             ActorId(1),
-            None,
-            &mut cues
+            None
         )?);
-        assert!(matches!(cues.first(), Some(Cue::ClearEffects)));
+        assert!(matches!(battle.cues.first(), Some(Cue::ClearEffects)));
         assert_eq!(battle.actors[0].overlimit.remaining(), 0);
         assert_eq!(battle.actors[2].overlimit.charge(), 400);
         assert!(!battle.command_admission_allowed());
         let birth = battle.snapshot().summon.unwrap();
-        assert_eq!(
-            (birth.age, birth.hide_hud, birth.dissolve),
-            (None, false, 255)
-        );
+        observe!((birth.age, birth.hide_hud, birth.dissolve) => (None, false, 255));
         let mut releases = 0;
         for age in 0..=HANDOFF_AGE {
-            let mut frame = battle.step(BattleInput::default())?;
+            let mut frame = battle.idle()?;
             let clock = frame.clock;
             battle.advance_models(&mut frame, clock, false)?;
-            releases += frame
-                .cues
-                .iter()
-                .filter(|cue| matches!(cue, Cue::Released { .. }))
-                .count();
+            releases += frame.release_count();
             assert_eq!(frame.clock, BattleClock::SummonTransition);
             if age < HANDOFF_AGE {
                 let scene = frame.summon.unwrap();
@@ -522,69 +380,36 @@ mod tests {
                 assert!(battle.volleys.is_empty());
             }
             if age == RESUME_AGE {
-                assert_eq!(
-                    battle
-                        .models()
-                        .unwrap()
-                        .main_motion_observation(ActorId(0))
-                        .unwrap()
-                        .clip,
-                    12
-                );
+                assert_eq!(battle.motion(ActorId(0)).clip, 12);
             }
             if age == FLASH_AGE {
-                let before = frame.summon;
-                let paused = battle.step(BattleInput {
-                    paused: true,
-                    ..Default::default()
-                })?;
-                assert_eq!(paused.summon, before);
+                assert_eq!(battle.play(Pause)?.summon, frame.summon);
             }
         }
-        assert_eq!(releases, 1);
-        assert_eq!(
-            battle
-                .actors
-                .iter()
-                .map(|actor| (actor.hp, actor.tp))
-                .collect::<Vec<_>>(),
-            vitality
+        observe!(
+            releases => 1,
+            battle.actors.iter().map(|actor| (actor.hp, actor.tp)).collect::<Vec<_>>() => vitality,
+            battle.actors[0].position => [-100., 0.1, 20.],
+            battle.actors[1].position => [300., 180., -20.],
+            battle.actors[2].position => [-300., 0.1, 40.],
         );
-        assert_eq!(battle.actors[0].position, [-100., 0.1, 20.]);
-        assert_eq!(battle.actors[1].position, [300., 180., -20.]);
-        assert_eq!(battle.actors[2].position, [-300., 0.1, 40.]);
-        assert!(matches!(
-            battle.runtime[0].task(),
-            crate::state::ActorTask::Recovering {
-                remaining,
-                after_hit: false,
-                ..
-            } if *remaining == CASTER_RECOVERY - 1
-        ));
-        assert!(matches!(
-            battle.runtime[1].task(),
-            crate::state::ActorTask::Recovering {
-                remaining,
-                after_hit: false,
-                ..
-            } if *remaining == ENEMY_RECOVERY - 1
-        ));
+        for (actor, duration) in [(ActorId(0), CASTER_RECOVERY), (ActorId(1), ENEMY_RECOVERY)] {
+            assert!(
+                matches!(
+                    battle.runtime[actor].task(),
+                    crate::state::ActorTask::Recovering { remaining, .. } if *remaining == duration - 1
+                ),
+                "{actor:?} must start recovery on the handoff frame"
+            );
+        }
         assert_eq!(battle.activity(ActorId(2)), crate::Activity::Idle);
         let handed_off = battle.snapshot().summon.unwrap();
-        assert_eq!(
-            (handed_off.owner, handed_off.hide_hud, handed_off.flash),
-            (None, false, 248)
-        );
+        observe!((handed_off.owner, handed_off.hide_hud, handed_off.flash) => (None, false, 248));
         let start = battle.actors[0].position;
         battle.actors[0].movement.vertical = 8.;
         for age in 152..=202 {
-            let mut frame = battle.step(BattleInput::default())?;
-            assert!(
-                !frame
-                    .cues
-                    .iter()
-                    .any(|cue| matches!(cue, Cue::Released { .. }))
-            );
+            let mut frame = battle.idle()?;
+            assert_eq!(frame.release_count(), 0, "flash tail at age {age}");
             if age == 152 {
                 assert_eq!(frame.summon.unwrap().flash, 255);
                 let clock = frame.clock;

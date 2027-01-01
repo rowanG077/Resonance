@@ -2,9 +2,10 @@
 //! only references used by gameplay. History such as use counts, mastery, flags
 //! and discoveries can keep its keys even while their definitions are absent.
 use super::*;
+use crate::party::new_game_plus::carry_fields;
+use crate::prelude::*;
 use resonance_content::{grade::Benefit, input::ArteBinding};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -19,24 +20,11 @@ pub(crate) struct Inactive {
     recipes: BTreeSet<RecipeKey>,
     recipe: Option<RecipeKey>,
     figurines: BTreeSet<resonance_content::figurine::Key>,
-    pub(crate) script_assets: Vec<crate::SavedAssetCell>,
+    pub(crate) script_assets: Vec<crate::AssetCell>,
     pub(crate) script_state: symphonia_script::authored::ScriptState,
 }
 
 impl Inactive {
-    /// An absent owner can still have a command for a caster who forgets an arte.
-    pub(in crate::party) fn retain_bindings(
-        &mut self,
-        keep: impl Fn(&CharacterKey, &ArteBinding) -> bool,
-    ) {
-        for (_, owner) in &mut self.members {
-            owner.arte_bindings.retain(|b| keep(&owner.character, b));
-        }
-        for (owner, saved) in &mut self.loadouts {
-            saved.arte_bindings.retain(|(_, b)| keep(owner, b));
-        }
-    }
-
     pub(in crate::party) fn return_doll(&mut self, key: ItemKey) {
         self.items.insert(key, 1);
     }
@@ -81,13 +69,14 @@ fn merge<T>(active: &mut Vec<T>, inactive: &mut Vec<(usize, T)>) {
 
 fn park<T>(active: &mut Vec<T>, inactive: &mut Vec<(usize, T)>, unavailable: impl Fn(&T) -> bool) {
     debug_assert!(inactive.is_empty());
-    if active.iter().any(&unavailable) {
-        for (index, value) in std::mem::take(active).into_iter().enumerate() {
-            if unavailable(&value) {
-                inactive.push((index, value));
-            } else {
-                active.push(value);
-            }
+    let Some(first) = active.iter().position(&unavailable) else {
+        return;
+    };
+    for (offset, value) in active.split_off(first).into_iter().enumerate() {
+        if offset == 0 || unavailable(&value) {
+            inactive.push((first + offset, value));
+        } else {
+            active.push(value);
         }
     }
 }
@@ -125,62 +114,75 @@ fn required<T: Eq + Clone>(
     }
 }
 
-// A doll can disappear even when its artes remain in the catalogue.
-// Without rules, only park known missing techniques and let validation
-// reject invalid assignments.
-fn binding_available(
-    data: &SessionData,
-    learned: &BTreeSet<ArteKey>,
-    missing: &BTreeSet<ArteKey>,
-    key: &ArteKey,
-) -> bool {
-    match &data.rules {
-        Some(rules) => {
-            rules.techniques.contains_key(key) && techniques::can_bind_arte(data, learned, key)
-        }
-        None => !missing.contains(key),
+impl Training {
+    // A doll can disappear even when its artes remain in the catalogue.
+    fn binding_available(&self, data: &SessionData, key: &ArteKey) -> bool {
+        data.rules.techniques.contains_key(key) && self.can_bind_arte(data, key)
     }
 }
 
-impl Party {
+impl PartyData {
+    /// An absent owner can still have a command for a caster who forgets an arte.
+    pub(in crate::party) fn clear_arte_assignments(&mut self, member: usize, id: &ArteKey) {
+        let caster = self.members[member].character.clone();
+        self.members[member].disabled_techniques.remove(id);
+        let keep = |owner: &CharacterKey, binding: &ArteBinding| {
+            assignments::binding_target(owner, binding) != (&caster, id)
+        };
+        let clear = |owner: &mut Member| {
+            let owner = &mut **owner;
+            owner
+                .training
+                .arte_bindings
+                .retain(|b| keep(&owner.character, b));
+        };
+        self.members.iter_mut().for_each(clear);
+        if !self.inactive.is_empty() {
+            let inactive = &mut *self.inactive;
+            for (_, owner) in &mut inactive.members {
+                clear(owner);
+            }
+            for (owner, saved) in &mut inactive.loadouts {
+                saved.arte_bindings.retain(|(_, b)| keep(owner, b));
+            }
+        }
+    }
+
     pub(super) fn recover_content(&mut self, data: &SessionData) -> anyhow::Result<()> {
         self.recover_roster(data)?;
-        let inactive = Arc::make_mut(&mut self.inactive);
-        if let Some(library) = &data.namespace {
-            let monsters = library.catalogue::<resonance_content::monster::Monster>()?;
-            for (key, knowledge) in &mut self.monsters {
-                if monsters
-                    .get(key)
-                    .is_ok_and(|monster| usize::from(knowledge.variant) >= monster.statistics.len())
-                {
-                    knowledge.variant = 0;
-                }
+        let inactive = &mut *self.inactive;
+        let monsters = data.catalogue::<resonance_content::monster::Monster>()?;
+        for (key, knowledge) in &mut self.monsters {
+            let definition = monsters.get(key).ok();
+            if knowledge.variant >= 16
+                || definition.is_some_and(|m| usize::from(knowledge.variant) >= m.statistics.len())
+            {
+                knowledge.variant = 0;
             }
-            let recipes = library.catalogue::<resonance_content::cooking::Recipe>()?;
-            reconcile(&mut self.cooking.known, &mut inactive.recipes, |key| {
-                recipes.resolve(key).is_ok()
-            });
-            selection(&mut self.cooking.recipe, &mut inactive.recipe, |key| {
-                !inactive.recipes.contains(key)
-            });
-            let figures = library.catalogue::<resonance_content::figurine::Figurine>()?;
-            reconcile(&mut self.figurines, &mut inactive.figurines, |key| {
-                figures.resolve(key).is_ok()
-            });
         }
+        let recipes = data.catalogue::<resonance_content::cooking::Recipe>()?;
+        reconcile(&mut self.cooking.known, &mut inactive.recipes, |key| {
+            recipes.resolve(key).is_ok()
+        });
+        selection(&mut self.cooking.recipe, &mut inactive.recipe, |key| {
+            !inactive.recipes.contains(key)
+        });
+        let figures = data.catalogue::<resonance_content::figurine::Figurine>()?;
+        reconcile(&mut self.figurines, &mut inactive.figurines, |key| {
+            figures.resolve(key).is_ok()
+        });
         inactive.recover_loadouts(&mut self.members, data)?;
-        let mut items = std::mem::take(&mut inactive.items);
         for (key, count) in self
             .items
-            .extract_if(.., |key, _| !data.items.contains_key(key))
+            .extract_if(.., |key, _| !data.rules.items.contains_key(key))
         {
-            add_item(&mut items, key, count);
+            add_item(&mut inactive.items, key, count);
         }
         // A returned piece of equipment may no longer fit in a full inventory.
         // Leave the excess in the save until a later load has room.
-        items.retain(|key, count| {
-            if let Some(item) = data.items.get(key) {
-                let limit = self.item_limit(item);
+        inactive.items.retain(|key, count| {
+            if let Ok(item) = data.rules.items.get(key) {
+                let limit = self.new_game_plus.item_limit(item);
                 let held = self.items.entry(key.clone()).or_default();
                 let added = (*count).min(limit.saturating_sub(*held));
                 *held += added;
@@ -188,12 +190,11 @@ impl Party {
             }
             *count != 0
         });
-        Arc::make_mut(&mut self.inactive).items = items;
         Ok(())
     }
 
     fn recover_roster(&mut self, data: &SessionData) -> anyhow::Result<()> {
-        let inactive = Arc::make_mut(&mut self.inactive);
+        let inactive = &mut *self.inactive;
         for (_, member) in &mut inactive.members {
             if !data.characters.contains_key(&member.character) {
                 continue;
@@ -240,7 +241,7 @@ impl Party {
                     .first()
                     .map_or(&data.initial.leader, |member| &member.character)
                     .clone();
-                self.add_member(data, &key).map_err(anyhow::Error::msg)?;
+                self.add_member(data, &key).runtime()?;
             }
             if !data.characters.contains_key(&self.cooking.chef) {
                 self.cooking.chef = self.formation[0].clone();
@@ -260,12 +261,7 @@ impl Party {
 impl Inactive {
     pub(in crate::party) fn carry_over(&self, selected: &BTreeSet<Benefit>) -> Self {
         let mut next = Self::default();
-        if selected.contains(&Benefit::Recipes) {
-            next.recipes.clone_from(&self.recipes);
-        }
-        if selected.contains(&Benefit::Figurines) {
-            next.figurines.clone_from(&self.figurines);
-        }
+        carry_fields!(selected, self => next, Recipes(recipes), Figurines(figurines));
         for (index, member) in &self.members {
             let mut benefits = selected.clone();
             if let Some(previous) = self.pending_recruits.get(&member.character) {
@@ -277,20 +273,11 @@ impl Inactive {
         }
         for (owner, saved) in &self.loadouts {
             let mut carried = Loadout::default();
-            if selected.contains(&Benefit::Tech) {
-                carried.techniques.clone_from(&saved.techniques);
-            }
-            if selected.contains(&Benefit::Titles) {
-                carried.title.clone_from(&saved.title);
-                carried.titles.clone_from(&saved.titles);
-            }
-            if selected.contains(&Benefit::ExSkills) {
-                carried.ex_gems = saved.ex_gems;
-                carried.ex_skills.clone_from(&saved.ex_skills);
-                carried
-                    .compound_ex_skills
-                    .clone_from(&saved.compound_ex_skills);
-            }
+            carry_fields!(selected, saved => carried,
+                Tech(techniques),
+                Titles(title, titles),
+                ExSkills(ex_gems, ex_skills, compound_ex_skills),
+            );
             if carried != Loadout::default() {
                 next.loadouts.insert(owner.clone(), carried);
             }
@@ -313,31 +300,30 @@ impl Inactive {
             let saved = self.loadouts.get_mut(&member.character).unwrap();
             saved.restore_bindings(member);
             let mut slots = BTreeSet::new();
-            anyhow::ensure!(
-                member.arte_bindings.iter().all(|binding| {
+            member
+                .training
+                .arte_bindings
+                .iter()
+                .all(|binding| {
                     assignments::valid_shape(binding)
                         && binding
                             .chord
                             .shortcut_slot()
                             .is_none_or(|slot| slots.insert(slot))
-                }),
-                "invalid saved arte assignment"
-            );
-            let mut bindings = std::mem::take(&mut member.arte_bindings);
+                })
+                .require("invalid saved arte assignment")?;
+            let mut bindings = std::mem::take(&mut member.training.arte_bindings);
             park(&mut bindings, &mut saved.arte_bindings, |binding| {
                 if let Some(caster) = &binding.caster {
                     return !members.iter().any(|m| {
-                        &m.character == caster && m.can_bind_arte(data, &binding.technique)
+                        &m.character == caster && m.training.can_bind_arte(data, &binding.technique)
                     });
                 }
-                !binding_available(
-                    data,
-                    &members[index].techniques,
-                    &saved.techniques,
-                    &binding.technique,
-                )
+                !members[index]
+                    .training
+                    .binding_available(data, &binding.technique)
             });
-            members[index].arte_bindings = bindings;
+            members[index].training.arte_bindings = bindings;
         }
         self.loadouts
             .retain(|_, saved| *saved != Loadout::default());
@@ -357,19 +343,20 @@ impl Loadout {
             return;
         }
         let mut chords: BTreeSet<_> = member
+            .training
             .arte_bindings
             .iter()
             .filter_map(|b| b.chord.stored_inputs())
             .collect();
         self.arte_bindings.retain(|(_, old)| {
-            let caster = old.caster.as_ref().unwrap_or(&member.character);
-            (old.chord.is_logical() || member.recorded_binding(caster, &old.technique).is_none())
+            let (caster, arte) = assignments::binding_target(&member.character, old);
+            (old.chord.is_logical() || member.recorded_binding(caster, arte).is_none())
                 && old
                     .chord
                     .stored_inputs()
                     .is_none_or(|inputs| chords.insert(inputs))
         });
-        merge(&mut member.arte_bindings, &mut self.arte_bindings);
+        merge(&mut member.training.arte_bindings, &mut self.arte_bindings);
     }
 
     fn reconcile(
@@ -378,57 +365,39 @@ impl Loadout {
         data: &SessionData,
         items: &mut BTreeMap<ItemKey, u8>,
     ) -> anyhow::Result<()> {
+        let member = &mut **member;
         let owner = &member.character;
-        let initial = &data.characters[owner];
-        let title_available = |key: &TitleKey| match &data.rules {
-            Some(rules) => rules
-                .titles
-                .get(key)
-                .is_some_and(|title| &title.character == owner),
-            None => key == &initial.title || initial.titles.contains(key),
-        };
-        reconcile(&mut member.titles, &mut self.titles, title_available);
-        required(
-            &mut member.title,
-            &mut self.title,
-            &initial.title,
-            title_available,
-        );
-        let costumes = data
-            .namespace
-            .as_ref()
-            .map(|library| library.catalogue::<resonance_content::costumes::Entry>())
-            .transpose()?;
-        required(
-            &mut member.costume,
-            &mut self.costume,
-            &initial.costume,
-            |key| {
-                key == &initial.costume
-                    || costumes
-                        .is_some_and(|c| c.get(key).is_ok_and(|entry| &entry.character == owner))
-            },
-        );
-
-        for (index, (slot, old)) in member
-            .equipment
-            .iter_mut()
-            .zip(&mut self.equipment)
-            .enumerate()
-        {
-            if let Some(key) = slot.take_if(|key| {
-                !data
-                    .items
+        let character = &data.characters[owner];
+        let initial = &character.initial;
+        // Pair each live field with its parked counterpart. The policy determines
+        // how to merge a player's replacement with a returning saved choice.
+        macro_rules! restore {
+            ($policy:ident, $field:ident $(in $training:ident)?, $($arg:expr),+) => {
+                $policy(&mut member.$($training.)?$field, &mut self.$field, $($arg),+)
+            };
+        }
+        let title_available = |key: &TitleKey| owns_title(&data.rules, owner, key);
+        restore!(reconcile, titles, title_available);
+        restore!(required, title, &initial.title, title_available);
+        let costumes = data.catalogue::<resonance_content::costumes::Entry>()?;
+        restore!(required, costume, &initial.costume, |key| {
+            key == &initial.costume
+                || costumes
                     .get(key)
-                    .is_some_and(|item| item.fits_slot(owner, index))
-            }) {
+                    .is_ok_and(|entry| &entry.character == owner)
+        });
+
+        for index in 0..member.equipment.len() {
+            let slot = &mut member.equipment[index];
+            let old = &mut self.equipment[index];
+            if let Some(key) = slot.take_if(|key| !fits(data, owner, index, key)) {
                 // A second removed mod can occupy the same slot. Keep both items.
                 if let Some(previous) = old.replace(key) {
                     add_item(items, previous, 1);
                 }
             }
-            if let Some(key) = old.take_if(|key| data.items.contains_key(key)) {
-                if slot.is_none() && data.items[&key].fits_slot(owner, index) {
+            if let Some(key) = old.take_if(|key| data.rules.items.contains_key(key)) {
+                if slot.is_none() && data.rules.items[&key].fits_slot(owner, index) {
                     *slot = Some(key);
                 } else {
                     add_item(items, key, 1);
@@ -436,49 +405,35 @@ impl Loadout {
             }
         }
 
-        reconcile(&mut member.techniques, &mut self.techniques, |key| {
-            initial.allowed_techniques.contains(key)
-        });
-        let available = |key: &ArteKey| !self.techniques.contains(key);
-        reconcile(
-            &mut member.disabled_techniques,
-            &mut self.disabled_techniques,
-            |key| binding_available(data, &member.techniques, &self.techniques, key),
-        );
-        selection(&mut member.unison_arte, &mut self.unison_arte, available);
-        let ex = data
-            .rules
-            .as_ref()
-            .and_then(|rules| rules.ex_skills.characters.get(owner));
-        if ex.is_none() {
-            if member.ex_gems != [0; 4] {
-                self.ex_gems = std::mem::take(&mut member.ex_gems);
-            }
-        } else if self.ex_gems != [0; 4] {
-            member.ex_gems = std::mem::take(&mut self.ex_gems);
+        restore!(reconcile, techniques in training, |key| character
+            .allowed_techniques
+            .contains(key));
+        restore!(reconcile, disabled_techniques, |key| member
+            .training
+            .binding_available(data, key));
+        restore!(selection, unison_arte in training, |key| !self.techniques.contains(key));
+        let ex = data.rules.ex_skills.characters.get(owner);
+        let (from, to) = if ex.is_none() {
+            (&mut member.training.ex_gems, &mut self.ex_gems)
+        } else {
+            (&mut self.ex_gems, &mut member.training.ex_gems)
+        };
+        if *from != [0; 4] {
+            *to = std::mem::take(from);
         }
+        let training = &mut member.training;
         for (index, old) in self.ex_skills.iter_mut().enumerate() {
             // The player may have assigned this skill to another gem.
-            if old.is_some() && member.ex_skills.contains(old) {
+            if old.is_some() && training.ex_skills.contains(old) {
                 *old = None;
             }
-            selection(&mut member.ex_skills[index], old, |key| {
-                ex.is_some_and(|rules| {
-                    ex_skills::skill_allowed(&rules.levels, member.ex_gems[index], key)
-                })
+            selection(&mut training.ex_skills[index], old, |key| {
+                ex.is_some_and(|board| board.choices(training.ex_gems[index]).contains(key))
             });
         }
         let compound = |key: &ExSkillKey| ex.is_some_and(|rules| rules.compounds.contains_key(key));
-        reconcile(
-            &mut member.compound_ex_skills,
-            &mut self.compound_ex_skills,
-            compound,
-        );
-        reconcile(
-            &mut member.recent_compound_ex_skills,
-            &mut self.recent_compound_ex_skills,
-            compound,
-        );
+        restore!(reconcile, compound_ex_skills in training, compound);
+        restore!(reconcile, recent_compound_ex_skills in training, compound);
         Ok(())
     }
 }

@@ -1,22 +1,18 @@
 [
   {
-    "select": {"figurines": ["Efreet"]},
-    "module": "preview::efreet",
-    "function": "apply"
+    "select": [{"figurine": "Efreet"}],
+    "function": "preview::efreet::apply"
   },
   {
-    "select": {"monsters": ["Yggdrasill236", "Yggdrasill237", "Yggdrasill238"]},
-    "module": "preview::hide_attachment",
-    "function": "apply"
+    "select": [{"monster": "Yggdrasill236"}, {"monster": "Yggdrasill237"}, {"monster": "Yggdrasill238"}],
+    "function": "preview::hide_attachment::apply"
   },
   {
-    "select": {"monsters": ["TheFugitive", "TheNeglected", "TheJudged"]},
-    "module": "preview::smaller_wings",
-    "function": "apply"
+    "select": [{"monster": "TheFugitive"}, {"monster": "TheNeglected"}, {"monster": "TheJudged"}],
+    "function": "preview::smaller_wings::apply"
   },
   {
-    "select": {"monsters": ["SwordDancer"]},
-    "module": "preview::sword_dancer",
-    "function": "apply"
+    "select": [{"monster": "SwordDancer"}],
+    "function": "preview::sword_dancer::apply"
   }
 ]

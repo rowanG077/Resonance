@@ -175,11 +175,13 @@ mod tests {
             )
             .unwrap();
             assert!(html.contains(if has_release {
-                "v9.8.7"
+                "/blob/v9.8.7/docs/installation.md"
             } else {
                 "Release details are unavailable"
             }));
             for (platform, ext) in PLATFORMS {
+                let file = format!("resonance-v9.8.7-{platform}.{ext}");
+                assert_eq!(html.contains(&file), has_downloads, "{platform}");
                 let response = app
                     .clone()
                     .oneshot(
@@ -194,7 +196,7 @@ mod tests {
                 assert_eq!(
                     response.headers()[header::LOCATION],
                     if has_downloads {
-                        format!("{REPO}/releases/download/v9.8.7/resonance-v9.8.7-{platform}.{ext}")
+                        format!("{REPO}/releases/download/v9.8.7/{file}")
                     } else {
                         format!("{REPO}/releases/latest")
                     }

@@ -1,9 +1,14 @@
 //! Reusable visual output. Simulation frames remain immutable; only continuous
 //! drawing values are blended, with identities and cuts checked once per endpoint.
 use super::*;
+use crate::battle_view::interpolation::{color, continuous_model, continuous_weapon, pairs};
 use crate::sparse_animation::affine::{Matrices, MatrixEndpoint};
-use resonance_battle::{ParticleFrame, ParticleGeometry, ParticleOriginAttachment};
-use resonance_content::animation::{Matrix, pose::Palette};
+use resonance_battle::{
+    EffectModelParent as Attachment, ParticleFrame, ParticleGeometry, ParticleOriginAttachment,
+};
+use resonance_content::animation::{Matrix, multiply, pose::Palette};
+#[cfg(test)]
+use resonance_content::battle_action::Command as Op;
 
 fn scalar(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
@@ -11,14 +16,11 @@ fn scalar(a: f32, b: f32, t: f32) -> f32 {
 fn vector<const N: usize>(a: [f32; N], b: [f32; N], t: f32) -> [f32; N] {
     std::array::from_fn(|i| scalar(a[i], b[i], t))
 }
-fn color(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
-    std::array::from_fn(|i| scalar(a[i] as f32, b[i] as f32, t).round() as u8)
-}
 fn angle(a: f32, b: f32, t: f32) -> f32 {
     a + ((b - a + 180.).rem_euclid(360.) - 180.) * t
 }
-pub(crate) fn nearby(a: [f32; 3], b: [f32; 3]) -> bool {
-    Vec3::from_array(a).distance_squared(Vec3::from_array(b)) <= 128. * 128.
+pub(crate) fn nearby(a: impl Into<Vec3>, b: impl Into<Vec3>) -> bool {
+    a.into().distance_squared(b.into()) <= 128. * 128.
 }
 pub(crate) fn continuous_camera(
     from: &BattleFrame,
@@ -68,8 +70,7 @@ impl Skeleton {
                 shift: Vec3::ZERO,
                 joints: Vec::new(),
             });
-            let [from, to] = endpoints
-                .map(|(bones, world)| resonance_content::animation::multiply(*world, bones[index]));
+            let [from, to] = endpoints.map(|(bones, world)| multiply(*world, bones[index]));
             chain.joints.push((index, MatrixEndpoint::new(&from, &to)));
         }
         Self {
@@ -132,45 +133,29 @@ struct OriginPair {
     offset: [f32; 3],
 }
 
+/// One prepared pair per prediction branch. Sampling only writes its
+/// output frame, so all subframes reuse the same joints and particle paths.
 #[derive(Default)]
-pub(super) struct Cache {
-    pub active: bool,
-    key: Option<(u32, u64)>,
+pub(super) struct Blend {
     frame: BattleFrame,
-    particles: Vec<ParticleFrame>,
     models: Vec<(ModelPair, MatrixEndpoint)>,
     weapons: Vec<ModelPair>,
     shadows: Vec<(usize, usize)>,
     pairs: Vec<ParticlePair>,
 }
-impl Cache {
-    pub fn frame(&self) -> &BattleFrame {
-        &self.frame
-    }
-    pub fn sample<'a>(
-        &'a mut self,
-        key: (u32, u64),
-        from: &BattleFrame,
-        particles: &[ParticleFrame],
-        to: &prediction::Endpoint,
-        t: f32,
-    ) -> (&'a BattleFrame, &'a [ParticleFrame]) {
-        if self.key != Some(key) {
-            self.prepare(key, from, particles, to);
-        }
-        for (index, out) in self.frame.actors.iter_mut().enumerate() {
-            if let Some(b) = to.frame.actors.get(index) {
-                let a = &from.actors[index];
-                if nearby(a.position, b.position) {
-                    out.position = vector(a.position, b.position, t);
-                    out.heading = angle(a.heading, b.heading, t);
-                }
+impl Blend {
+    pub fn sample(&mut self, from: &BattleFrame, to: &BattleFrame, t: f32) -> &BattleFrame {
+        let actors = from.actors.iter().zip(&to.actors);
+        for (out, (a, b)) in self.frame.actors.iter_mut().zip(actors) {
+            if nearby(a.position, b.position) {
+                out.position = vector(a.position, b.position, t);
+                out.heading = angle(a.heading, b.heading, t);
             }
         }
         // A cut or a rounded midpoint directly above the focus holds both pose and lens.
         self.frame.camera = from.camera;
         self.frame.camera_fov_degrees = from.camera_fov_degrees;
-        if let Some((a, b)) = continuous_camera(from, &to.frame) {
+        if let Some((a, b)) = continuous_camera(from, to) {
             let mut camera = resonance_battle::CameraPose {
                 eye: vector(a.eye, b.eye, t),
                 focus: vector(a.focus, b.focus, t),
@@ -185,14 +170,14 @@ impl Cache {
                 self.frame.camera = Some(camera);
                 self.frame.camera_fov_degrees = Some(scalar(
                     from.vertical_fov_degrees(),
-                    to.frame.vertical_fov_degrees(),
+                    to.vertical_fov_degrees(),
                     t,
                 ));
             }
         }
         for (pair, particle_world) in &mut self.models {
             let a = &from.models[pair.from];
-            let b = &to.frame.models[pair.to];
+            let b = &to.models[pair.to];
             let out = &mut self.frame.models[pair.from];
             out.world = pair.skeleton.world.sample(t);
             pair.skeleton.sample_bones(t, &out.world, &mut out.bones);
@@ -223,7 +208,7 @@ impl Cache {
         }
         for pair in &self.weapons {
             let a = &from.weapons[pair.from];
-            let b = &to.frame.weapons[pair.to];
+            let b = &to.weapons[pair.to];
             let out = &mut self.frame.weapons[pair.from];
             if a.attachment.is_none() {
                 out.world = pair.skeleton.world.sample(t);
@@ -250,22 +235,26 @@ impl Cache {
         for &(i, j) in &self.shadows {
             self.frame.projectile_shadows[i].position = vector(
                 from.projectile_shadows[i].position,
-                to.frame.projectile_shadows[j].position,
+                to.projectile_shadows[j].position,
                 t,
             );
         }
-        for (pair, out) in self.pairs.iter().zip(&mut self.particles) {
-            let a = pair.from.map(|i| &particles[i]);
-            let b = pair.to.map(|i| &to.particles[i]);
-            let opacity = if a.is_none() {
-                t
-            } else if b.is_none() {
-                1. - t
-            } else {
-                1.
+        self.sample_particles(&from.particles, &to.particles, t);
+        &self.frame
+    }
+
+    fn sample_particles(&mut self, from: &[ParticleFrame], to: &[ParticleFrame], t: f32) {
+        let mut particles = std::mem::take(&mut self.frame.particles);
+        // Each child follows an older particle, so its parent's final pose is ready.
+        for (index, pair) in self.pairs.iter_mut().enumerate() {
+            let (parents, current) = particles.split_at_mut(index);
+            let out = &mut current[0];
+            let (a, b, opacity) = match (pair.from, pair.to) {
+                (Some(i), Some(j)) => (&from[i], &to[j], 1.),
+                (Some(i), None) => (&from[i], &from[i], 1. - t),
+                (None, Some(j)) => (&to[j], &to[j], t),
+                (None, None) => unreachable!("particle pair has no endpoints"),
             };
-            let a = a.or(b).unwrap();
-            let b = b.unwrap_or(a);
             let origin = vector(a.origin, b.origin, t);
             out.origin = pair
                 .origin
@@ -298,84 +287,66 @@ impl Cache {
                 &mut out.state.geometry,
                 t,
             );
-            if let Some(model) = out.model.as_mut() {
-                if let Some(skeleton) = &pair.skeleton {
-                    let placement = model
-                        .attachment
-                        .as_mut()
-                        .map_or(&mut model.world, |a| &mut a.local);
-                    *placement = skeleton.world.sample(t);
-                } else {
-                    // Birth/death poses must start fresh on every render sample.
-                    model.world = a.model.as_ref().unwrap().world;
-                }
-                if model.attachment.is_none()
-                    && let Some(origin_pair) = &pair.origin
-                {
-                    for (axis, from) in origin.into_iter().enumerate() {
-                        if axis != 1 || !origin_pair.attachment.model_ground_relative {
-                            model.world[3][axis] += out.origin[axis] - from;
-                        }
+            let Some(model) = out.model.as_mut() else {
+                continue;
+            };
+            if let Some(skeleton) = &pair.skeleton {
+                let placement = model
+                    .attachment
+                    .as_mut()
+                    .map_or(&mut model.world, |a| &mut a.local);
+                *placement = skeleton.world.sample(t);
+            } else {
+                // Birth/death poses must start fresh on every render sample.
+                model.world = a.model.as_ref().unwrap().world;
+            }
+            if model.attachment.is_none()
+                && let Some(origin_pair) = &pair.origin
+            {
+                for (axis, from) in origin.into_iter().enumerate() {
+                    if axis != 1 || !origin_pair.attachment.model_ground_relative {
+                        model.world[3][axis] += out.origin[axis] - from;
                     }
                 }
             }
-        }
-        // Particle IDs preserve birth order; an attached parent is always older.
-        // Compose after all local poses have been sampled, including births/deaths.
-        for (index, pair) in self.pairs.iter_mut().enumerate() {
-            let (parents, current) = self.particles.split_at_mut(index);
-            let Some(model) = current[0].model.as_mut() else {
-                continue;
-            };
-            let parent = pair.parent.and_then(|parent| match parent {
-                Parent::Actor { index, bone } => {
-                    let model = &self.frame.models[index];
-                    model.bones.get(bone).map(|b| (model.world, *b))
-                }
-                Parent::Particle { index, bone } => parents[index]
-                    .model
-                    .as_ref()
-                    .and_then(|m| m.bones.get(bone).map(|b| (m.world, *b))),
+            let parent = pair.parent.and_then(|parent| {
+                let (world, bones, bone) = match parent {
+                    Parent::Actor { index, bone } => {
+                        let m = &self.frame.models[index];
+                        (m.world, &m.bones, bone)
+                    }
+                    Parent::Particle { index, bone } => {
+                        let m = parents[index].model.as_ref()?;
+                        (m.world, &m.bones, bone)
+                    }
+                };
+                Some(multiply(world, *bones.get(bone)?))
             });
-            if let Some((world, bone)) = parent
-                && let Some(attachment) = model.attachment
-            {
-                model.world = resonance_content::animation::multiply(
-                    resonance_content::animation::multiply(world, bone),
-                    attachment.local,
-                );
+            if let (Some(parent), Some(attachment)) = (parent, model.attachment) {
+                model.world = multiply(parent, attachment.local);
             }
             if let Some(skeleton) = &mut pair.skeleton {
                 skeleton.sample_bones(t, &model.world, &mut model.bones);
             }
         }
-        (&self.frame, &self.particles)
+        self.frame.particles = particles;
     }
-    fn prepare(
-        &mut self,
-        key: (u32, u64),
-        from: &BattleFrame,
-        particles: &[ParticleFrame],
-        to: &prediction::Endpoint,
-    ) {
-        self.frame.clone_from(from);
-        self.models.clear();
-        self.weapons.clear();
-        self.shadows.clear();
-        self.pairs.clear();
-        self.particles.clear();
+
+    pub fn new(from: &BattleFrame, to: &BattleFrame) -> Self {
+        let mut blend = Self {
+            frame: from.clone(),
+            ..Default::default()
+        };
+        let particles = &from.particles;
         for (index, a) in from.models.iter().enumerate() {
             let next = to
-                .frame
                 .models
                 .iter()
                 .enumerate()
                 .find(|(_, b)| b.actor == a.actor);
-            if let Some((j, b)) =
-                next.filter(|(_, b)| crate::battle_view::interpolation::continuous_model(a, b))
-            {
-                self.frame.models[index].bones = Arc::new((*a.bones).clone());
-                self.models.push((
+            if let Some((j, b)) = next.filter(|(_, b)| continuous_model(a, b)) {
+                blend.frame.models[index].bones = Arc::new((*a.bones).clone());
+                blend.models.push((
                     ModelPair {
                         from: index,
                         to: j,
@@ -385,19 +356,20 @@ impl Cache {
                 ));
             } else if next.and_then(|(_, b)| b.grounded_host) != a.grounded_host {
                 // Release holds the committed pose. Visibility changes still follow the host.
-                self.frame.models[index].grounded_host = None;
+                blend.frame.models[index].grounded_host = None;
             }
         }
         for (index, a) in from.weapons.iter().enumerate() {
-            if let Some((j, b)) = to.frame.weapons.iter().enumerate().find(|(_, b)| {
-                crate::battle_view::interpolation::continuous_weapon(a, b, || {
-                    self.models
+            if let Some((j, b)) = to.weapons.iter().enumerate().find(|(_, b)| {
+                continuous_weapon(a, b, || {
+                    blend
+                        .models
                         .iter()
                         .any(|(pair, _)| from.models[pair.from].actor == a.owner)
                 })
             }) {
-                self.frame.weapons[index].bones = Arc::new((*a.bones).clone());
-                self.weapons.push(ModelPair {
+                blend.frame.weapons[index].bones = Arc::new((*a.bones).clone());
+                blend.weapons.push(ModelPair {
                     from: index,
                     to: j,
                     skeleton: Skeleton::new((&a.world, &b.world), (&a.bones, &b.bones)),
@@ -405,28 +377,15 @@ impl Cache {
             }
         }
         for (i, a) in from.projectile_shadows.iter().enumerate() {
-            if let Some((j, _)) = to
-                .frame
-                .projectile_shadows
-                .iter()
-                .enumerate()
-                .find(|(_, b)| {
-                    a.projectile == b.projectile
-                        && a.appearance == b.appearance
-                        && nearby(a.position, b.position)
-                })
-            {
-                self.shadows.push((i, j));
+            if let Some((j, _)) = to.projectile_shadows.iter().enumerate().find(|(_, b)| {
+                a.projectile == b.projectile
+                    && a.appearance == b.appearance
+                    && nearby(a.position, b.position)
+            }) {
+                blend.shadows.push((i, j));
             }
         }
-        let mut pairs = BTreeMap::<_, (Option<usize>, Option<usize>)>::new();
-        for (i, p) in particles.iter().enumerate() {
-            pairs.entry(p.id).or_default().0 = Some(i);
-        }
-        for (i, p) in to.particles.iter().enumerate() {
-            pairs.entry(p.id).or_default().1 = Some(i);
-        }
-        for (_, (i, j)) in pairs {
+        for [i, j] in pairs(particles, &to.particles, |particle| particle.id) {
             let a = i.map(|i| &particles[i]);
             let b = j.map(|j| &to.particles[j]);
             let first = a.or(b).unwrap();
@@ -446,9 +405,18 @@ impl Cache {
                     };
                     Some(OriginPair { attachment, offset })
                 });
-            let mut out = a.or(b).unwrap().clone();
-            // Birth-only model particles also need render-owned bones: retaining
-            // an Arc from the predicted frame would pin its arena after invalidation.
+            let index = blend.pairs.len();
+            if i != Some(index) {
+                if index == blend.frame.particles.len() {
+                    blend.frame.particles.push(first.clone());
+                } else {
+                    blend.frame.particles[index].clone_from(first);
+                }
+            }
+            let (parents, current) = blend.frame.particles.split_at_mut(index);
+            let out = &mut current[0];
+            // Birth-only model particles also need independent writable bones.
+            // Neither endpoint may be mutated by sampling a render pose.
             if let Some(model) = out.model.as_mut() {
                 model.bones = Arc::new((*model.bones).clone());
             }
@@ -467,25 +435,19 @@ impl Cache {
                     }
                     skeleton
                 });
-            let parent = out
-                .model
-                .as_ref()
-                .and_then(|model| model.attachment)
-                .and_then(|attachment| match attachment.parent {
-                    resonance_battle::EffectModelParent::Actor { actor, bone } => self
-                        .frame
-                        .models
-                        .iter()
-                        .position(|model| model.actor == actor)
-                        .map(|index| Parent::Actor { index, bone }),
-                    resonance_battle::EffectModelParent::Particle { particle, bone } => self
-                        .particles
-                        .iter()
-                        .position(|parent| parent.id == particle)
-                        .map(|index| Parent::Particle { index, bone }),
-                });
-            self.particles.push(out);
-            self.pairs.push(ParticlePair {
+            let parent = out.model.as_ref().and_then(|model| {
+                Some(match model.attachment?.parent {
+                    Attachment::Actor { actor, bone } => {
+                        let index = blend.frame.models.iter().position(|m| m.actor == actor)?;
+                        Parent::Actor { index, bone }
+                    }
+                    Attachment::Particle { particle, bone } => {
+                        let index = parents.binary_search_by_key(&particle, |p| p.id).ok()?;
+                        Parent::Particle { index, bone }
+                    }
+                })
+            });
+            blend.pairs.push(ParticlePair {
                 from: i,
                 to: j,
                 skeleton,
@@ -493,126 +455,108 @@ impl Cache {
                 parent,
             });
         }
-        self.key = Some(key);
+        blend.frame.particles.truncate(blend.pairs.len());
+        blend
     }
 }
 fn geometry(a: &ParticleGeometry, b: &ParticleGeometry, out: &mut ParticleGeometry, t: f32) {
     use ParticleGeometry::*;
-    match (a, b, out) {
-        (Size { value: a, .. }, Size { value: b, .. }, Size { value: out, .. })
-        | (Spiral { value: a, .. }, Spiral { value: b, .. }, Spiral { value: out, .. }) => {
-            *out = vector(*a, *b, t)
-        }
-        (Quad { vertices: a, .. }, Quad { vertices: b, .. }, Quad { vertices: out, .. }) => {
-            for i in 0..4 {
-                out[i] = vector(a[i], b[i], t);
+    // Missing or changed shape data keeps the committed geometry. Interpolate
+    // only the authored visual fields, never widths or dynamics of a held trail.
+    macro_rules! field {
+        ($shape:ident, $field:ident, $blend:expr) => {
+            if let (
+                $shape { $field: left, .. },
+                $shape { $field: right, .. },
+                $shape { $field: dst, .. },
+            ) = (a, b, &mut *out)
+            {
+                *dst = $blend(*left, *right, t);
             }
+        };
+    }
+    field!(Size, value, vector);
+    field!(Spiral, value, vector);
+    field!(BillboardTrail, size, vector);
+    field!(BillboardTrail, radius, scalar);
+    field!(Quad, vertices, |a: [[f32; 3]; 4], b: [[f32; 3]; 4], t| {
+        std::array::from_fn(|i| vector(a[i], b[i], t))
+    });
+    if let (
+        MotionTrail { points: a, .. },
+        MotionTrail { points: b, .. },
+        MotionTrail { points: out, .. },
+    ) = (a, b, out)
+    {
+        for ((p, &from), &to) in out.iter_mut().zip(a).zip(b) {
+            *p = vector(from, to, t);
         }
-        (
-            MotionTrail { points: a, .. },
-            MotionTrail { points: b, .. },
-            MotionTrail { points: out, .. },
-        ) => {
-            for ((p, &from), &to) in out.iter_mut().zip(a).zip(b) {
-                *p = vector(from, to, t);
-            }
-        }
-        (
-            BillboardTrail {
-                size: a,
-                radius: ar,
-                ..
-            },
-            BillboardTrail {
-                size: b,
-                radius: br,
-                ..
-            },
-            BillboardTrail {
-                size: out,
-                radius: r,
-                ..
-            },
-        ) => {
-            *out = vector(*a, *b, t);
-            *r = scalar(*ar, *br, t);
-        }
-        _ => {}
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_battle::{ActorShadowFrame, GroundedHost, ModelFrame, ModelMaterial, ResourceId};
+    use crate::battle::fixtures::actor_id;
+    use crate::battle_view::fixtures::{bones, particle_model, particles};
+    use resonance_battle::{
+        ActorShadowFrame, GroundedHost, ModelFrame, ResourceId, WeaponAttachment, WeaponFrame,
+    };
+    use resonance_content::observe;
+    use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3};
 
     fn model() -> ModelFrame {
         ModelFrame {
-            actor: ActorId::from_index(0).unwrap(),
-            visible: true,
-            depth_write: true,
-            tint: [64, 64, 64, 255],
-            material: ModelMaterial::Normal,
-            texture_layers: [0; 4],
-            texture_tick: 0,
-            light: None,
             shadow: Some(ActorShadowFrame {
                 position: [0.; 3],
                 scale: 1.,
                 color: [0, 0, 0, 128],
             }),
-            resource: ResourceId(1),
-            clip: 0,
-            frame: 0.,
-            blend_weight: 1.,
-            root_translation: [0.; 3],
-            world: Mat4::IDENTITY.to_cols_array_2d(),
-            particle_world: Mat4::IDENTITY.to_cols_array_2d(),
-            sole_points: None,
-            sole_lift: 0.,
-            grounded_host: None,
-            bones: Arc::new(resonance_content::animation::pose::Palette::independent(
-                vec![Mat4::IDENTITY.to_cols_array_2d(); 64],
-            )),
+            bones: bones([Mat4::IDENTITY; 64]),
+            ..crate::battle::fixtures::model(actor_id(0))
         }
     }
-    fn endpoint(frame: BattleFrame) -> prediction::Endpoint {
-        prediction::Endpoint {
-            frame,
-            ..Default::default()
+
+    fn armed(owner: ModelFrame) -> BattleFrame {
+        BattleFrame {
+            weapons: vec![weapon(&owner)],
+            models: vec![owner],
+            ..default()
         }
+    }
+
+    fn joint(model: &ModelFrame, index: usize) -> Mat4 {
+        Mat4::from_cols_array_2d(&model.world) * Mat4::from_cols_array_2d(&model.bones[index])
+    }
+
+    fn turning_pair() -> (BattleFrame, BattleFrame) {
+        let mut owner = model();
+        owner.bones = bones([Mat4::from_translation(Vec3::X * 50.)]);
+        let from = BattleFrame {
+            models: vec![owner],
+            ..default()
+        };
+        let mut to = from.clone();
+        to.models[0].world = Mat4::from_rotation_y(FRAC_PI_2).to_cols_array_2d();
+        (from, to)
     }
 
     #[test]
     fn turning_actor_keeps_inertial_cloth_shape_and_animated_pin_and_guide() {
-        use resonance_content::animation::{Bone, Skeleton as Rig, Transform as Trs};
+        use resonance_content::animation::Skeleton as Rig;
         let pin = Vec3::X * 5.;
         let free = Vec3::new(5., 0., -15.);
         let world = |t: f32| Mat4::from_rotation_y(3.1 * t);
         let twist = |t: f32| Quat::from_rotation_z((178. * t - 89.).to_radians());
         let authored = |t: f32| Quat::from_rotation_y(1.6 * t);
         let frame = |t| {
-            let rig = Rig {
-                bones: [pin, Vec3::NEG_Z * 10., Vec3::NEG_Z * 10.]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, position)| Bone {
-                        name: i.to_string(),
-                        parent: i.checked_sub(1).map(|parent| parent as u16),
-                        parent_transform: None,
-                        shadow_bounds: true,
-                        bind: Trs {
-                            translation: position.to_array(),
-                            rotation: if i == 0 {
-                                authored(t).to_array()
-                            } else {
-                                Quat::IDENTITY.to_array()
-                            },
-                            ..Trs::default()
-                        },
-                    })
-                    .collect(),
-            };
+            let mut rig = Rig::roots(["0", "1", "2"]);
+            rig.bones_mut()[0].bind.translation = pin.to_array();
+            rig.bones_mut()[0].bind.rotation = authored(t).to_array();
+            for (parent, bone) in rig.bones_mut()[1..].iter_mut().enumerate() {
+                bone.parent = Some(parent as u16);
+                bone.bind.translation = (Vec3::NEG_Z * 10.).to_array();
+            }
             let mut bones = Palette::bind(&rig).unwrap();
             // The held pin lags the animation and the free joint counter-rotates.
             let held_pin = world(t).transform_point3(pin) + Vec3::Y * t;
@@ -635,10 +579,10 @@ mod tests {
             }
         };
         let from = frame(0.);
-        let to = endpoint(frame(1.));
-        let mut cache = Cache::default();
+        let to = frame(1.);
+        let mut cache = Blend::new(&from, &to);
         for t in [0., 0.25, 0.5, 1., 0.25] {
-            let (frame, _) = cache.sample((1, 1), &from, &[], &to, t);
+            let frame = cache.sample(&from, &to, t);
             let body = &frame.models[0];
             let animated_pin = world(t).transform_point3(pin);
             let free =
@@ -652,46 +596,33 @@ mod tests {
                 guide,
             ];
             for (i, expected) in expected.into_iter().enumerate() {
-                let actual = Mat4::from_cols_array_2d(&body.world)
-                    * Mat4::from_cols_array_2d(&body.bones[i]);
+                let actual = joint(body, i);
                 assert!(actual.abs_diff_eq(expected, 0.0001), "joint {i} at {t}");
             }
         }
     }
 
-    fn weapon(owner: &resonance_battle::ModelFrame) -> resonance_battle::WeaponFrame {
-        resonance_battle::WeaponFrame {
-            normal_draw_override: None,
-            owner: owner.actor,
-            slot: Some(resonance_battle::WeaponSlot(0)),
-            attachment: Some(resonance_battle::WeaponAttachment::Bone(0)),
-            visible: true,
+    fn weapon(owner: &ModelFrame) -> WeaponFrame {
+        let attachment = WeaponAttachment::Bone(0);
+        WeaponFrame {
+            attachment: Some(attachment),
             tint: owner.tint,
             material: owner.material,
-            resource: ResourceId(2),
-            clip: None,
-            frame: 0.,
-            world: resonance_battle::WeaponAttachment::Bone(0).world(owner),
-            bones: Arc::new(resonance_content::animation::pose::Palette::independent(
-                vec![Mat4::IDENTITY.to_cols_array_2d()],
-            )),
-            links: vec![],
-            texture: None,
+            world: attachment.world(owner),
+            bones: bones([Mat4::IDENTITY]),
+            ..crate::battle::fixtures::weapon(owner.actor)
         }
     }
 
     #[test]
     fn only_a_child_still_attached_follows_the_host_lift() {
         let host = model().actor;
-        let child = ActorId::from_index(1).unwrap();
-        let other = ActorId::from_index(2).unwrap();
+        let child = actor_id(1);
+        let other = actor_id(2);
         let frame = |lift: f32, binding, visible| {
             let mut owner = model();
             owner.sole_points = Some(Arc::from([(1, [0.; 3])]));
-            owner.bones = Arc::new(Palette::independent(vec![
-                Mat4::IDENTITY.to_cols_array_2d(),
-                Mat4::from_translation(-Vec3::Y * lift).to_cols_array_2d(),
-            ]));
+            owner.bones = bones([Mat4::IDENTITY, Mat4::from_translation(-Vec3::Y * lift)]);
             owner.ground_soles();
             let carried = ModelFrame {
                 actor: child,
@@ -721,10 +652,10 @@ mod tests {
                 Some(binding),
             ] {
                 let follows = next == Some(binding);
-                let to = endpoint(frame(0., next, !follows));
-                let mut cache = Cache::default();
+                let to = frame(0., next, !follows);
+                let mut cache = Blend::new(&from, &to);
                 for t in [0., 0.5, 1.] {
-                    let (drawn, _) = cache.sample((1, 1), &from, &[], &to, t);
+                    let drawn = cache.sample(&from, &to, t);
                     let height = if follows { 10. * (1. - t) } else { 10. };
                     assert_eq!(drawn.models[1].world[3][1], height);
                     assert_eq!(drawn.weapons[0].world, drawn.models[1].world);
@@ -739,14 +670,10 @@ mod tests {
             let mut owner = model();
             owner.world[3][1] = y;
             owner.sole_points = Some(Arc::from([(0, [0.; 3]), (1, [0.; 3])]));
-            owner.bones = Arc::new(Palette::independent(
-                heights
-                    .map(|h| Mat4::from_translation(Vec3::Y * h).to_cols_array_2d())
-                    .into(),
-            ));
+            owner.bones = bones(heights.map(|h| Mat4::from_translation(Vec3::Y * h)));
             owner.ground_soles();
             let mut victim = ModelFrame {
-                actor: ActorId::from_index(1).unwrap(),
+                actor: actor_id(1),
                 grounded_host: Some(GroundedHost::Lift {
                     host: owner.actor,
                     source: owner.actor,
@@ -755,7 +682,7 @@ mod tests {
             };
             victim.world[3][1] = 40.;
             let child = ModelFrame {
-                actor: ActorId::from_index(2).unwrap(),
+                actor: actor_id(2),
                 grounded_host: Some(GroundedHost::Joint(victim.actor, 0)),
                 ..model()
             };
@@ -769,22 +696,21 @@ mod tests {
         };
         // Each endpoint needs a lift of ten. Both feet meet the floor unaided midway.
         let from = frame(2., [-12., 8.]);
-        let to = endpoint(frame(6., [4., -16.]));
-        let mut cache = Cache::default();
+        let to = frame(6., [4., -16.]);
+        let mut cache = Blend::new(&from, &to);
         for (t, y) in [(0.5, 4.), (0., 12.), (0.25, 8.), (1., 16.), (0.75, 10.)] {
-            let (rendered, _) = cache.sample((1, 1), &from, &[], &to, t);
+            let rendered = cache.sample(&from, &to, t);
             let body = &rendered.models[1];
             assert_eq!(body.world[3][1], y);
             assert_eq!(body.sole_lift, y - scalar(2., 6., t));
             assert_eq!(body.particle_world, from.models[1].particle_world);
             let victim = &rendered.models[0];
-            assert_eq!(victim.world[3][1], 40. + body.sole_lift);
-            assert_eq!(rendered.weapons[1].world, victim.world);
-            assert_eq!(rendered.models[2].world, victim.world);
-            assert_eq!(rendered.weapons[2].world, victim.world);
-            assert_eq!(
-                rendered.weapons[0].world,
-                resonance_battle::WeaponAttachment::Bone(0).world(body)
+            observe!(
+                victim.world[3][1] => 40. + body.sole_lift,
+                rendered.weapons[1].world => victim.world,
+                rendered.models[2].world => victim.world,
+                rendered.weapons[2].world => victim.world,
+                rendered.weapons[0].world => WeaponAttachment::Bone(0).world(body),
             );
         }
     }
@@ -798,18 +724,12 @@ mod tests {
             owner.world[3][1] = 1.;
             owner.particle_world = owner.world;
             owner.sole_points = Some(Arc::from([(0, sole.to_array())]));
-            owner.bones = Arc::new(Palette::independent(vec![
-                Mat4::from_rotation_z(angle).to_cols_array_2d(),
-            ]));
-            BattleFrame {
-                weapons: vec![weapon(&owner)],
-                models: vec![owner],
-                ..Default::default()
-            }
+            owner.bones = bones([Mat4::from_rotation_z(angle)]);
+            armed(owner)
         };
-        let from = frame(-std::f32::consts::FRAC_PI_3);
-        let mut to = endpoint(frame(std::f32::consts::FRAC_PI_3));
-        let mut glow = particles()?.remove(0);
+        let mut from = frame(-FRAC_PI_3);
+        let mut to = frame(FRAC_PI_3);
+        let mut glow = particles(1)?.remove(0);
         glow.origin = [0., 1., 0.];
         glow.origin_attachment = Some(ParticleOriginAttachment {
             follow: resonance_battle::EffectFollow::Bone {
@@ -818,70 +738,57 @@ mod tests {
             },
             model_ground_relative: false,
         });
-        to.particles = vec![glow.clone()];
-        let mut cache = Cache::default();
+        from.particles.push(glow.clone());
+        to.particles.push(glow);
+        let mut cache = Blend::new(&from, &to);
         for alpha in [0., 0.25, 0.5, 0.75, 1., 0.5] {
-            let (rendered, output) =
-                cache.sample((1, 1), &from, std::slice::from_ref(&glow), &to, alpha);
+            let rendered = cache.sample(&from, &to, alpha);
             let body = &rendered.models[0];
-            let ankle = resonance_battle::WeaponAttachment::Bone(0).world(body);
+            let ankle = WeaponAttachment::Bone(0).world(body);
             let height = Mat4::from_cols_array_2d(&ankle).transform_point3(sole).y;
             assert!(height.abs() < 0.0001, "sole height {height} at {alpha}");
             assert_eq!(rendered.weapons[0].world, ankle);
-            assert_eq!(output[0].origin[1], ankle[3][1]);
+            assert_eq!(rendered.particles[0].origin[1], ankle[3][1]);
             assert_eq!(body.particle_world, from.models[0].particle_world);
         }
-        assert_eq!(from.models[0].world[3][1], 1.);
-        assert_eq!(to.frame.models[0].world[3][1], 1.);
+        observe!(from.models[0].world[3][1] => 1., to.models[0].world[3][1] => 1.);
         Ok(())
     }
 
     #[test]
     fn weapons_follow_rendered_owner_bones() {
-        let mut owner = model();
-        owner.bones = Arc::new(resonance_content::animation::pose::Palette::independent(
-            vec![Mat4::from_translation(Vec3::X * 50.).to_cols_array_2d()],
-        ));
-        let weapon = weapon(&owner);
-        let from = BattleFrame {
-            models: vec![owner],
-            weapons: vec![weapon],
-            ..Default::default()
-        };
-        let mut to = endpoint(from.clone());
-        to.frame.models[0].world =
-            Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2).to_cols_array_2d();
-        to.frame.weapons[0].world = (Mat4::from_cols_array_2d(&to.frame.models[0].world)
-            * Mat4::from_cols_array_2d(&to.frame.models[0].bones[0]))
-        .to_cols_array_2d();
-        let mut cache = Cache::default();
+        let (mut from, mut to) = turning_pair();
+        from.weapons.push(weapon(&from.models[0]));
+        to.weapons.clone_from(&from.weapons);
+        to.weapons[0].world = joint(&to.models[0], 0).to_cols_array_2d();
+        let mut cache = Blend::new(&from, &to);
         for alpha in [0., 0.25, 0.5, 0.75, 0.999] {
-            let (rendered, _) = cache.sample((1, 1), &from, &[], &to, alpha);
+            let rendered = cache.sample(&from, &to, alpha);
             let owner = &rendered.models[0];
-            let expected = (Mat4::from_cols_array_2d(&owner.world)
-                * Mat4::from_cols_array_2d(&owner.bones[0]))
-            .to_cols_array_2d();
+            let expected = joint(owner, 0).to_cols_array_2d();
             assert_eq!(rendered.weapons[0].world, expected);
         }
         // A pending detach still renders the current binding up to the committed tick.
-        to.frame.weapons[0].attachment = None;
-        let (rendered, _) = cache.sample((1, 2), &from, &[], &to, 0.5);
+        to.weapons[0].attachment = None;
+        let mut cache = Blend::new(&from, &to);
+        let rendered = cache.sample(&from, &to, 0.5);
         assert_eq!(
             rendered.weapons[0].world,
-            resonance_battle::WeaponAttachment::Bone(0).world(&rendered.models[0])
+            WeaponAttachment::Bone(0).world(&rendered.models[0])
         );
         // Once detached, flight placement interpolates independently of the owner.
         let mut detached = from.clone();
         detached.weapons[0].attachment = None;
-        let (rendered, _) = cache.sample((1, 3), &detached, &[], &to, 0.5);
+        let mut cache = Blend::new(&detached, &to);
+        let rendered = cache.sample(&detached, &to, 0.5);
         let position = Vec3::from_slice(&rendered.weapons[0].world[3][..3]);
         assert!(position.distance(Vec3::new(25., 0., -25.)) < 0.001);
         // Owner replacement holds both the body and the attached weapon.
-        to.frame.weapons[0].attachment = from.weapons[0].attachment;
-        to.frame.models[0].resource = ResourceId(99);
-        let (rendered, _) = cache.sample((1, 4), &from, &[], &to, 0.5);
-        assert_eq!(rendered.models, from.models);
-        assert_eq!(rendered.weapons, from.weapons);
+        to.weapons[0].attachment = from.weapons[0].attachment;
+        to.models[0].resource = ResourceId(99);
+        let mut cache = Blend::new(&from, &to);
+        let rendered = cache.sample(&from, &to, 0.5);
+        observe!(rendered.models => from.models, rendered.weapons => from.weapons);
     }
 
     #[test]
@@ -891,32 +798,29 @@ mod tests {
             models: vec![model()],
             ..Default::default()
         };
-        let mut to = endpoint(from.clone());
-        to.frame.update += 1;
-        to.frame.models[0].world = Mat4::from_translation(Vec3::X * 10.).to_cols_array_2d();
-        to.frame.models[0].bones =
-            Arc::new(resonance_content::animation::pose::Palette::independent(
-                vec![Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2).to_cols_array_2d(); 64],
-            ));
-        to.frame.models[0].texture_layers = [1; 4];
-        let mut cache = Cache::default();
-        let (frame, _) = cache.sample((17, 1), &from, &[], &to, 0.5);
+        let mut to = from.clone();
+        to.update += 1;
+        to.models[0].world = Mat4::from_translation(Vec3::X * 10.).to_cols_array_2d();
+        to.models[0].bones = bones([Mat4::from_rotation_z(FRAC_PI_2); 64]);
+        to.models[0].texture_layers = [1; 4];
+        let mut cache = Blend::new(&from, &to);
+        let frame = cache.sample(&from, &to, 0.5);
         let address = frame.models[0].bones.as_ptr();
         assert_eq!(frame.models[0].world[3][0], 5.);
-        assert!((frame.models[0].bones[0][0][0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.0001);
+        assert!((frame.models[0].bones[0][0][0] - FRAC_1_SQRT_2).abs() < 0.0001);
         assert_eq!(frame.models[0].texture_layers, [0; 4]);
-        let calls = resonance_simulation_memory::system_calls();
+        let calls = resonance_game::simulation_memory::system_calls();
         for n in 0..300 {
             let alpha = n as f32 / 300.;
-            let (frame, _) = cache.sample((17, 1), &from, &[], &to, alpha);
+            let frame = cache.sample(&from, &to, alpha);
             assert_eq!(frame.models[0].bones.as_ptr(), address);
             assert_eq!(frame.update, 17);
             assert!((frame.models[0].world[3][0] - 10. * alpha).abs() < 0.00001);
         }
-        assert_eq!(resonance_simulation_memory::system_calls(), calls);
+        assert_eq!(resonance_game::simulation_memory::system_calls(), calls);
         assert_eq!(from.models[0].world, Mat4::IDENTITY.to_cols_array_2d());
         assert_eq!(from.models[0].bones[0], Mat4::IDENTITY.to_cols_array_2d());
-        assert_eq!(to.frame.update, 18);
+        assert_eq!(to.update, 18);
     }
 
     #[test]
@@ -932,17 +836,17 @@ mod tests {
             }),
             ..Default::default()
         };
-        let mut to = endpoint(from.clone());
-        to.frame.models[0].world = Mat4::from_translation(Vec3::X * 10.).to_cols_array_2d();
-        to.frame.models[0].resource = ResourceId(2);
-        to.frame.camera.as_mut().unwrap().eye[0] = 1000.;
-        let mut cache = Cache::default();
-        let (frame, _) = cache.sample((1, 1), &from, &[], &to, 0.9);
-        assert_eq!(frame.models, from.models);
-        assert_eq!(frame.camera, from.camera);
-        to.frame.models[0].resource = ResourceId(1);
-        to.frame.models[0].world[3][0] = 1000.;
-        let (frame, _) = cache.sample((1, 2), &from, &[], &to, 0.9);
+        let mut to = from.clone();
+        to.models[0].world = Mat4::from_translation(Vec3::X * 10.).to_cols_array_2d();
+        to.models[0].resource = ResourceId(2);
+        to.camera.as_mut().unwrap().eye[0] = 1000.;
+        let mut cache = Blend::new(&from, &to);
+        let frame = cache.sample(&from, &to, 0.9);
+        observe!(frame.models => from.models, frame.camera => from.camera);
+        to.models[0].resource = ResourceId(1);
+        to.models[0].world[3][0] = 1000.;
+        let mut cache = Blend::new(&from, &to);
+        let frame = cache.sample(&from, &to, 0.9);
         assert_eq!(frame.models, from.models);
     }
 
@@ -973,15 +877,15 @@ mod tests {
         };
         let mut attack = PreparedAttack::new(5);
         attack.events = vec![
-            (0, AttackEvent::CameraShot(shot.into())),
-            (2, AttackEvent::Turn(15.)),
-            (3, AttackEvent::CameraShot(cut.into())),
+            (0, AttackEvent::Command(Op::CameraShot(shot.into()))),
+            (2, AttackEvent::Command(Op::Turn(15.))),
+            (3, AttackEvent::Command(Op::CameraShot(cut.into()))),
         ];
         let mut owner = crate::test_support::actor(Side::Party, 100, 20);
         owner.position = [-80., 0., 0.];
         owner.heading = 90.;
         owner.body.scale = 1.5;
-        let actor = ActorId::from_index(0)?;
+        let actor = actor_id(0);
         let mut battle = crate::test_support::prepare_attack(owner, attack)?
             .with_camera(CameraDefinition {
                 leader: actor,
@@ -993,35 +897,31 @@ mod tests {
         battle.step(
             ActionRequest {
                 actor,
-                target: ActorId::from_index(1)?,
+                target: actor_id(1),
                 action: ActionKey(0),
             }
             .into(),
         )?;
         let from = battle.step(Default::default())?;
         let a = from.camera.unwrap();
-        assert!(
-            Vec3::from(a.focus).abs_diff_eq(Vec3::new(-50., 90., -3.), 0.001),
-            "{a:?}"
+        observe!(format_args!("shot {a:?}");
+            Vec3::from(a.focus).abs_diff_eq(Vec3::new(-50.,90.,-3.),0.001);
+            Vec3::from(a.eye).abs_diff_eq(Vec3::new(599.519,840.,1122.),0.002);
         );
-        assert!(
-            Vec3::from(a.eye).abs_diff_eq(Vec3::new(599.519, 840., 1122.), 0.002),
-            "{a:?}"
-        );
-        let to = endpoint(battle.step(Default::default())?);
+        let to = battle.step(Default::default())?;
         // Ghost Wolf turns quickly enough to exceed the ordinary camera cut threshold.
-        assert!(Vec3::from(a.eye).distance(to.frame.camera.unwrap().eye.into()) > 300.);
-        let mut cache = Cache::default();
-        let (shown, _) = cache.sample((1, 1), &from, &[], &to, 0.5);
+        assert!(Vec3::from(a.eye).distance(to.camera.unwrap().eye.into()) > 300.);
+        let mut cache = Blend::new(&from, &to);
+        let shown = cache.sample(&from, &to, 0.5);
         let middle = shown.camera.unwrap();
         assert_eq!((middle.yaw, middle.pitch), (52.5, 22.5));
         assert!((Vec3::from(middle.eye).distance(middle.focus.into()) - 1550.).abs() < 0.001);
         // The next shot is close enough to blend, but starts a new cut on the same action.
-        let cut = endpoint(battle.step(Default::default())?);
-        assert_eq!(cut.frame.camera_fov_degrees, Some(70.));
-        let (shown, _) = cache.sample((2, 2), &to.frame, &[], &cut, 0.5);
-        assert_eq!(shown.camera, to.frame.camera);
-        assert_eq!(shown.camera_fov_degrees, Some(40.));
+        let cut = battle.step(Default::default())?;
+        assert_eq!(cut.camera_fov_degrees, Some(70.));
+        let mut cache = Blend::new(&to, &cut);
+        let shown = cache.sample(&to, &cut, 0.5);
+        observe!(shown.camera => to.camera, shown.camera_fov_degrees => Some(40.));
         Ok(())
     }
 
@@ -1038,94 +938,42 @@ mod tests {
             camera_fov_degrees: Some(30.),
             ..Default::default()
         };
-        let mut to = endpoint(from.clone());
-        let end = to.frame.camera.as_mut().unwrap();
+        let mut to = from.clone();
+        let end = to.camera.as_mut().unwrap();
         end.eye = [3981.5112, 298.85843, 3981.5117];
         // Reversals cut even when translation hides the crossing in world coordinates.
         end.yaw = 225.;
-        assert!(continuous_camera(&from, &to.frame).is_none());
-        to.frame.camera.as_mut().unwrap().yaw = 224.9989;
-        to.frame.camera_fov_degrees = Some(50.);
-        let mut cache = Cache::default();
-        let (frame, _) = cache.sample((1, 1), &from, &[], &to, 0.25);
+        assert!(continuous_camera(&from, &to).is_none());
+        to.camera.as_mut().unwrap().yaw = 224.9989;
+        to.camera_fov_degrees = Some(50.);
+        let mut cache = Blend::new(&from, &to);
+        let frame = cache.sample(&from, &to, 0.25);
         assert_ne!(frame.camera, from.camera);
         assert_eq!(frame.camera_fov_degrees, Some(35.));
         // The same cache entry now samples a midpoint rounded onto the focus in X and Z.
-        let (frame, _) = cache.sample((1, 1), &from, &[], &to, 0.5);
-        assert_eq!(frame.camera, from.camera);
-        assert_eq!(frame.camera_fov_degrees, from.camera_fov_degrees);
-    }
-
-    fn particles() -> Result<Vec<ParticleFrame>> {
-        use resonance_battle::{
-            AmbientEffect, EffectAppearance, EffectBank, EffectDefinition, Effects,
-            ParticleDefinition,
-        };
-        use resonance_content::battle_effect::{
-            EffectOperation, ScheduledEvent, declaration::Declaration,
-        };
-        let data: serde_json::Value =
-            serde_json::from_str(include_str!("../battle_view/fixtures/masked-particle.json"))?;
-        let declaration: Declaration = serde_json::from_value(data["declaration"].clone())?;
-        let particle = ParticleDefinition {
-            member: 0,
-            model: None,
-            data: declaration.particle()?,
-        };
-        let definition = EffectDefinition {
-            events: vec![
-                ScheduledEvent {
-                    at: 0,
-                    operation: EffectOperation::Spawn {
-                        particle: 0,
-                        blend: None,
-                        palette: None,
-                        birth: Box::default()
-                    }
-                };
-                3
-            ]
-            .into(),
-            particles: [(0, Arc::new(particle))].into(),
-        };
-        let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
-        let bank = EffectBank::new(
-            ResourceId(1),
-            BTreeMap::new(),
-            [(0, Arc::new(definition))].into(),
-            &mut |_| Ok(None),
-            &diagnostics,
-        )?;
-        let mut effects =
-            Effects::new(vec![bank], None, 1, diagnostics)?.with_ambient(Some(AmbientEffect {
-                appearance: EffectAppearance {
-                    resource: ResourceId(1),
-                    member: 0,
-                },
-                interval: u16::MAX,
-                translation: [0.; 3],
-                yaw_degrees: 0.,
-            }))?;
-        effects.advance(&BattleFrame::default(), false)?;
-        effects.advance(&BattleFrame::default(), false)?;
-        Ok(effects.frames())
+        let frame = cache.sample(&from, &to, 0.5);
+        observe!(frame.camera => from.camera, frame.camera_fov_degrees => from.camera_fov_degrees);
     }
 
     #[test]
     fn particle_identity_survives_births_deaths_and_reordering() -> Result<()> {
-        let particles = particles()?;
+        let particles = particles(3)?;
         assert_eq!(particles.len(), 3);
         let mut current = vec![particles[0].clone(), particles[1].clone()];
         for p in &mut current {
             p.state.colors[0][3] = 200;
             p.state.colors[1][3] = 200;
         }
-        let mut to = endpoint(BattleFrame::default());
+        let mut to = BattleFrame::default();
         to.particles = vec![particles[2].clone(), current[1].clone()];
         to.particles[0].state.colors[0][3] = 200;
         to.particles[1].origin[0] += 8.;
-        let mut cache = Cache::default();
-        let (_, output) = cache.sample((1, 1), &BattleFrame::default(), &current, &to, 0.25);
+        let from = BattleFrame {
+            particles: current.clone(),
+            ..default()
+        };
+        let mut cache = Blend::new(&from, &to);
+        let output = &cache.sample(&from, &to, 0.25).particles;
         assert_eq!(output.len(), 3);
         let find = |id| output.iter().find(|p| p.id == id).unwrap();
         assert_eq!(find(current[0].id).state.colors[0][3], 150);
@@ -1136,63 +984,46 @@ mod tests {
 
     #[test]
     fn a_new_model_particle_does_not_pin_the_prediction_arena() -> Result<()> {
-        let seed = particles()?.remove(0);
+        let seed = particles(1)?.remove(0);
         let mut storage = resonance_game::field::PredictionBuffer::new()?;
         let next = storage.execute(|| {
             let mut born = seed.clone();
-            born.model = Some(resonance_battle::EffectModelFrame {
-                attachment: None,
-                resource: ResourceId(1),
-                clip: None,
-                frame: 0.,
-                world: Mat4::IDENTITY.to_cols_array_2d(),
-                bones: Arc::new(resonance_content::animation::pose::Palette::independent(
-                    vec![Mat4::IDENTITY.to_cols_array_2d()],
-                )),
-            });
-            let mut next = endpoint(BattleFrame::default());
+            born.model = Some(particle_model(1, Vec3::ZERO));
+            let mut next = BattleFrame::default();
             next.particles.push(born);
             next
         })?;
-        let mut cache = Cache::default();
-        cache.sample((1, 1), &BattleFrame::default(), &[], &next, 0.5);
+        let from = BattleFrame::default();
+        let mut cache = Blend::new(&from, &next);
+        cache.sample(&from, &next, 0.5);
         drop(next);
         // Reuse scene storage while the rendered birth remains cached.
         storage.execute(|| ())?;
-        assert_eq!(cache.particles[0].model.as_ref().unwrap().bones.len(), 1);
+        assert_eq!(
+            cache.frame.particles[0].model.as_ref().unwrap().bones.len(),
+            1
+        );
         Ok(())
     }
     #[test]
     fn model_particles_follow_rendered_bones_and_nested_parents() -> Result<()> {
-        use resonance_battle::{EffectModelAttachment, EffectModelFrame, EffectModelParent};
-        let mut owner = model();
-        owner.bones = Arc::new(resonance_content::animation::pose::Palette::independent(
-            vec![Mat4::from_translation(Vec3::X * 50.).to_cols_array_2d()],
-        ));
-        let from = BattleFrame {
-            models: vec![owner],
-            ..Default::default()
-        };
-        let mut current = particles()?;
-        current.truncate(2);
+        use resonance_battle::{EffectModelAttachment, EffectModelFrame};
+        let (mut from, mut to) = turning_pair();
+        let mut current = particles(2)?;
         let parent_id = current[0].id;
-        for (i, particle) in current.iter_mut().enumerate() {
-            let parent = if i == 0 {
-                EffectModelParent::Actor {
-                    actor: from.models[0].actor,
-                    bone: 0,
-                }
-            } else {
-                EffectModelParent::Particle {
-                    particle: parent_id,
-                    bone: 0,
-                }
-            };
+        let parents = [
+            Attachment::Actor {
+                actor: from.models[0].actor,
+                bone: 0,
+            },
+            Attachment::Particle {
+                particle: parent_id,
+                bone: 0,
+            },
+        ];
+        for (i, (particle, parent)) in current.iter_mut().zip(parents).enumerate() {
             let local = Mat4::from_translation(Vec3::Y * 3.);
             particle.model = Some(EffectModelFrame {
-                resource: ResourceId(10),
-                clip: None,
-                frame: 0.,
                 world: (Mat4::from_translation(Vec3::X * (50. + i as f32 * 10.))
                     * Mat4::from_translation(Vec3::Y * 3. * (i + 1) as f32))
                 .to_cols_array_2d(),
@@ -1200,14 +1031,9 @@ mod tests {
                     parent,
                     local: local.to_cols_array_2d(),
                 }),
-                bones: Arc::new(resonance_content::animation::pose::Palette::independent(
-                    vec![Mat4::from_translation(Vec3::X * 10.).to_cols_array_2d()],
-                )),
+                ..particle_model(10, Vec3::X * 10.)
             });
         }
-        let mut to = endpoint(from.clone());
-        to.frame.models[0].world =
-            Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2).to_cols_array_2d();
         to.particles = current.clone();
         for p in &mut to.particles {
             let model = p.model.as_mut().unwrap();
@@ -1215,14 +1041,13 @@ mod tests {
                 model.attachment.as_mut().unwrap().local =
                     Mat4::from_translation(Vec3::Y * 7.).to_cols_array_2d();
             }
-            model.world = (Mat4::from_cols_array_2d(&to.frame.models[0].world)
+            model.world = (Mat4::from_cols_array_2d(&to.models[0].world)
                 * Mat4::from_cols_array_2d(&model.world))
             .to_cols_array_2d();
         }
         // Rendering resolves birth order regardless of endpoint vector order.
         to.particles.reverse();
         let before = current.clone();
-        let mut cache = Cache::default();
         for (revision, births, deaths, cut) in [
             (1, false, false, false),
             (2, true, false, false),
@@ -1230,27 +1055,23 @@ mod tests {
             (4, false, false, true),
             (5, false, false, false),
         ] {
-            let mut target = endpoint(to.frame.clone());
+            let mut target = to.clone();
             if cut {
-                target.frame.models[0].world[3][0] = 1000.;
+                target.models[0].world[3][0] = 1000.;
             }
             if revision == 5 {
-                target.frame.models[0].world = Mat4::from_scale(Vec3::ZERO).to_cols_array_2d();
+                target.models[0].world = Mat4::from_scale(Vec3::ZERO).to_cols_array_2d();
             }
-            if !deaths {
-                target.particles = to.particles.clone();
+            if deaths {
+                target.particles.clear();
             }
+            from.particles = if births { Vec::new() } else { current.clone() };
+            let mut cache = Blend::new(&from, &target);
             for alpha in [0., 0.25, 0.5, 0.75, 1.] {
-                let (rendered, output) = cache.sample(
-                    (1, revision),
-                    &from,
-                    if births { &[] } else { &current },
-                    &target,
-                    alpha,
-                );
+                let rendered = cache.sample(&from, &target, alpha);
+                let output = &rendered.particles;
                 let owner = &rendered.models[0];
-                let mut expected = Mat4::from_cols_array_2d(&owner.world)
-                    * Mat4::from_cols_array_2d(&owner.bones[0]);
+                let mut expected = joint(owner, 0);
                 for particle in output {
                     let model = particle.model.as_ref().unwrap();
                     if particle.id == parent_id {
@@ -1272,17 +1093,17 @@ mod tests {
             }
         }
         assert_eq!(
-            current, before,
+            from.particles, before,
             "rendering mutated committed particle poses"
         );
         // A pending detach retains the current parent through the tick boundary.
         for p in &mut to.particles {
             p.model.as_mut().unwrap().attachment = None;
         }
-        let (rendered, output) = cache.sample((1, 6), &from, &current, &to, 0.5);
-        let expected = Mat4::from_cols_array_2d(&rendered.models[0].world)
-            * Mat4::from_cols_array_2d(&rendered.models[0].bones[0])
-            * Mat4::from_translation(Vec3::Y * 3.);
+        let mut cache = Blend::new(&from, &to);
+        let rendered = cache.sample(&from, &to, 0.5);
+        let output = &rendered.particles;
+        let expected = joint(&rendered.models[0], 0) * Mat4::from_translation(Vec3::Y * 3.);
         assert!(
             Mat4::from_cols_array_2d(&output[0].model.as_ref().unwrap().world)
                 .abs_diff_eq(expected, 0.0001)
@@ -1301,28 +1122,20 @@ mod tests {
             (0., 0., Some(-1000)),
             (0.3, 0.3, Some(0)),
         ] {
-            let owner = model();
-            let weapon = resonance_battle::WeaponFrame {
-                normal_draw_override: None,
-                texture: Some(WeaponTextureFrame {
-                    texture: 0,
-                    offset: [0., start],
-                    scroll_position: travel.map(|_| [0; 2]),
-                }),
-                ..weapon(&owner)
-            };
-            let from = BattleFrame {
-                models: vec![owner],
-                weapons: vec![weapon],
-                ..Default::default()
-            };
-            let mut to = endpoint(from.clone());
-            let target = to.frame.weapons[0].texture.as_mut().unwrap();
+            let mut from = armed(model());
+            from.weapons[0].normal_draw_override = None;
+            from.weapons[0].texture = Some(WeaponTextureFrame {
+                texture: 0,
+                offset: [0., start],
+                scroll_position: travel.map(|_| [0; 2]),
+            });
+            let mut to = from.clone();
+            let target = to.weapons[0].texture.as_mut().unwrap();
             target.offset[1] = end;
             target.scroll_position = travel.map(|dy| [0, dy]);
-            let mut cache = Cache::default();
+            let mut cache = Blend::new(&from, &to);
             for alpha in [0., 0.25, 0.5, 0.75, 1.] {
-                let (rendered, _) = cache.sample((1, 1), &from, &[], &to, alpha);
+                let rendered = cache.sample(&from, &to, alpha);
                 let actual = rendered.weapons[0].texture.unwrap().offset[1];
                 let expected = if alpha == 1. && travel.is_some() {
                     end

@@ -1,53 +1,51 @@
 //! Summon schedules use tick zero for arrival and tick one for the first active update.
 use crate::sound;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
-pub struct SummonSpell {
+/// The same timeline is used before and after encounter binding. Entry audio
+/// may be unavailable even when the remaining schedule has audible cues.
+#[symphonia_script::asset(sparse(voices, sounds), strict, PartialEq)]
+#[serde(bound(
+    deserialize = "E: Deserialize<'de>, P: Deserialize<'de>, S: Deserialize<'de>, EntrySound: Deserialize<'de>"
+))]
+pub struct SummonSpell<E = u16, P = u16, S = sound::Key, EntrySound = sound::Key> {
     pub title: String,
-    pub entry_effect: u16,
-    pub entry_sound: sound::Key,
+    pub entry_effect: E,
+    pub entry_sound: EntrySound,
     pub origin: SummonOrigin,
     pub focus_distance: f32,
     pub focus_ticks: u16,
     pub focus_world: bool,
-    pub effects: Vec<SummonEmission>,
-    pub contacts: Vec<SummonStrike>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub voices: Vec<(u16, sound::Key)>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sounds: Vec<(u16, sound::Key)>,
-    pub blessing: SummonBlessing,
+    pub effects: Vec<SummonEmission<E>>,
+    pub contacts: Vec<SummonStrike<P>>,
+    pub voices: Vec<(u16, S)>,
+    pub sounds: Vec<(u16, S)>,
+    pub blessing: SummonBlessing<E>,
     /// First and last tick on which a party member can enter the blessing.
     pub blessing_ticks: [u16; 2],
     pub blessing_radius: f32,
     pub blessing_flash: [u8; 3],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
-pub struct SummonEmission {
+#[symphonia_script::asset(strict, Copy, PartialEq, symphonia_script::TryMap)]
+pub struct SummonEmission<E = u16> {
     pub tick: u16,
     /// Artwork in the active scene bank.
-    pub member: u16,
+    pub member: E,
     pub point: SummonPoint,
     pub heading: SummonHeading,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
-pub struct SummonStrike {
+#[symphonia_script::asset(omit_none, strict, Copy, PartialEq)]
+pub struct SummonStrike<P = u16> {
     pub tick: u16,
-    pub projectile: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projectile: P,
     pub hit_variant: Option<u8>,
     pub point: SummonPoint,
     pub heading: SummonHeading,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict, Copy, PartialEq)]
 pub enum SummonOrigin {
     World,
     TargetGround {
@@ -61,32 +59,20 @@ pub enum SummonOrigin {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq)]
 pub enum SummonPoint {
     World,
     /// Local offset rotated by the heading captured on arrival.
     Arrival([f32; 3]),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq)]
 pub enum SummonHeading {
     Captured(f32),
     Caster,
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-    symphonia_script::TryMap,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, symphonia_script::TryMap)]
 pub enum SummonBlessing<E = u16> {
     Attack(u8),
     Defense(u8),

@@ -3,12 +3,12 @@ use super::{Art, State};
 use crate::native::MeshMaterial3d;
 use crate::{
     draw_order::{DrawOrder, Layer},
-    loading::LoadTasks,
     materials::TitleSurface,
+    model_asset::Loader,
 };
 use bevy::{
     camera::visibility::{NoFrustumCulling, RenderLayers},
-    image::{ImageAddressMode, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor},
+    image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor},
     prelude::*,
 };
 
@@ -25,19 +25,16 @@ pub(crate) struct Draw {
 }
 
 impl Artwork {
-    pub fn load(path: &str, server: &AssetServer, loads: &LoadTasks) -> Self {
+    pub fn load(path: &str, loader: &Loader) -> Self {
         Self {
-            image: server
-                .load_builder()
-                .with_guard(loads.ticket())
-                .with_settings(|settings: &mut ImageLoaderSettings| {
-                    settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-                        address_mode_u: ImageAddressMode::Repeat,
-                        address_mode_v: ImageAddressMode::Repeat,
-                        ..ImageSamplerDescriptor::linear()
-                    });
-                })
-                .load(path.to_owned()),
+            image: loader.sampled(
+                path,
+                ImageSampler::Descriptor(ImageSamplerDescriptor {
+                    address_mode_u: ImageAddressMode::Repeat,
+                    address_mode_v: ImageAddressMode::Repeat,
+                    ..ImageSamplerDescriptor::linear()
+                }),
+            ),
             draw: None,
         }
     }
@@ -142,7 +139,7 @@ pub(super) fn render(
     let Some(background) = art.panorama.as_mut() else {
         return;
     };
-    let Some(camera) = &state.get().events.world.field_camera else {
+    let Some(camera) = &state.events.world.field_camera else {
         return;
     };
     let Ok((view, projection)) = views.single() else {

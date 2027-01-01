@@ -3,16 +3,11 @@ mod decoder;
 pub use decoder::Mpeg1;
 pub mod output;
 mod stream;
-pub use stream::{MovieStream, VideoStream};
+use stream::Soundtrack;
 
 use anyhow::{Context, Result, ensure};
 pub use plmpeg::FrameRate;
-use resonance_audio::flac;
-use resonance_content::{
-    font::SubtitleCue,
-    library::{Snapshot, StreamReader},
-    movie,
-};
+use resonance_audio::{flac, stream::StreamReader};
 use std::{
     fs::File,
     io::Seek,
@@ -35,21 +30,7 @@ pub struct VideoFrame {
     pub rgba: Vec<u8>,
 }
 
-#[derive(Debug)]
-pub struct AudioChunk {
-    pub start_frame: u64,
-    pub timestamp: Duration,
-    pub samples: Vec<f32>,
-}
-
-#[derive(Debug)]
-pub enum MovieEvent {
-    Video(VideoFrame),
-    Audio(AudioChunk),
-    End,
-}
-
-type DecodeResult<T> = std::result::Result<Option<T>, String>;
+type DecodeResult = std::result::Result<Option<VideoFrame>, String>;
 
 /// Picture timing and soundtrack length from the two stream headers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,45 +62,49 @@ impl Format {
     }
 }
 
-struct Track<T> {
-    receiver: Mutex<Option<Receiver<DecodeResult<T>>>>,
+/// All video runs on a bounded worker. Dropping the receiver releases a blocked
+/// send without waiting for any pending file I/O.
+pub struct VideoStream {
+    receiver: Mutex<Option<Receiver<DecodeResult>>>,
     cancelled: Arc<AtomicBool>,
 }
-impl<T: Send + 'static> Track<T> {
-    fn start(
-        name: &str,
+impl VideoStream {
+    fn spawn(
         capacity: usize,
-        decode: impl FnOnce(&AtomicBool, &SyncSender<DecodeResult<T>>) -> Result<()> + Send + 'static,
+        decode: impl FnOnce(&AtomicBool, &SyncSender<DecodeResult>) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
         let (sender, receiver) = mpsc::sync_channel(capacity);
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = cancelled.clone();
-        thread::Builder::new().name(name.into()).spawn(move || {
-            let result = decode(&stop, &sender);
-            if !stop.load(Ordering::Acquire) {
-                let _ = sender.send(result.map(|()| None).map_err(|error| format!("{error:#}")));
-            }
-        })?;
+        thread::Builder::new()
+            .name("movie-video-decoder".into())
+            .spawn(move || {
+                let result = decode(&stop, &sender);
+                if !stop.load(Ordering::Acquire) {
+                    let _ =
+                        sender.send(result.map(|()| None).map_err(|error| format!("{error:#}")));
+                }
+            })?;
         Ok(Self {
             receiver: Mutex::new(Some(receiver)),
             cancelled,
         })
     }
-    fn complete(&self) -> bool {
+    pub fn video_complete(&self) -> bool {
         self.receiver
             .lock()
             .expect("movie receiver poisoned")
             .is_none()
     }
-    fn try_next(&self) -> Result<Option<T>> {
-        let mut receiver = self.receiver.lock().expect("movie receiver poisoned");
-        let Some(queue) = receiver.as_ref() else {
+    pub fn try_video(&self) -> Result<Option<VideoFrame>> {
+        let mut pending = self.receiver.lock().expect("movie receiver poisoned");
+        let Some(queue) = &*pending else {
             return Ok(None);
         };
         match queue.try_recv() {
             Ok(Ok(Some(frame))) => Ok(Some(frame)),
             Ok(Ok(None)) => {
-                receiver.take();
+                pending.take();
                 Ok(None)
             }
             Ok(Err(error)) => Err(anyhow::Error::msg(error)),
@@ -130,51 +115,38 @@ impl<T: Send + 'static> Track<T> {
         }
     }
 }
-impl<T> Drop for Track<T> {
+impl Drop for VideoStream {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
-        // Closing the receiver releases a worker blocked on its full queue.
-        self.receiver
-            .get_mut()
-            .expect("movie receiver poisoned")
-            .take();
+        // Dropping the receiver releases a worker blocked on its full queue.
     }
 }
 
 /// Independent local-file workers with bounded queues keep video backpressure
 /// from holding up audio. Dropping a track cancels it without waiting for I/O.
-pub struct MovieDecoder {
-    video: VideoStream,
-    audio: Track<AudioChunk>,
-    format: Format,
+pub struct MovieStream {
+    pub video: VideoStream,
+    audio: Arc<Soundtrack>,
+    pub format: Format,
     source: StreamReader,
 }
 
-impl MovieDecoder {
-    pub fn open(video: &Path, audio: &Path) -> Result<Self> {
+impl MovieStream {
+    /// Pass no output rate to inspect native samples, or the mixer rate for playback.
+    pub fn open(video: &Path, audio: &Path, output_rate: Option<u32>) -> Result<Self> {
         let open = |path: &Path| {
             File::open(path)
                 .and_then(StreamReader::new)
                 .with_context(|| format!("open movie stream {}", path.display()))
         };
-        Self::from_source(open(video)?, open(audio)?)
+        Self::from_source(open(video)?, open(audio)?, output_rate)
     }
 
-    pub fn load(snapshot: &mut Snapshot, key: &movie::Key) -> Result<Self> {
-        Ok(Self::load_with_subtitles(snapshot, key)?.0)
-    }
-
-    pub fn load_with_subtitles(
-        snapshot: &mut Snapshot,
-        key: &movie::Key,
-    ) -> Result<(Self, Vec<SubtitleCue>)> {
-        let captured = movie::capture(snapshot, key)?;
-        let decoder = Self::from_source(captured.stream, captured.audio)
-            .with_context(|| format!("movie {key}"))?;
-        Ok((decoder, captured.subtitles))
-    }
-
-    pub fn from_source(source: StreamReader, mut audio: StreamReader) -> Result<Self> {
+    pub fn from_source(
+        source: StreamReader,
+        mut audio: StreamReader,
+        output_rate: Option<u32>,
+    ) -> Result<Self> {
         let reader = Mpeg1::new(source.clone())?;
         let [width, height] = reader.dimensions();
         audio.rewind()?;
@@ -195,9 +167,7 @@ impl MovieDecoder {
             f64::from(soundtrack.frames) / f64::from(soundtrack.sample_rate),
         );
         let video = VideoStream::start(reader, format.video_lookahead(), Some(duration))?;
-        let audio = Track::start("movie-audio-decoder", 16, move |stop, sender| {
-            decoder::audio(audio, stop, sender)
-        })?;
+        let audio = Soundtrack::start(audio, output_rate.unwrap_or(soundtrack.sample_rate))?;
         Ok(Self {
             video,
             audio,
@@ -206,37 +176,9 @@ impl MovieDecoder {
         })
     }
 
-    pub fn format(&self) -> Format {
-        self.format
-    }
-
     /// Offline capture planning only, without decoding any pixels.
     pub fn video_timestamps(&self) -> Result<Vec<Duration>> {
         decoder::timestamps(self.source.clone(), self.format.frame_rate)
-    }
-
-    pub fn try_video(&self) -> Result<Option<VideoFrame>> {
-        self.video.try_video()
-    }
-    pub fn try_audio(&self) -> Result<Option<AudioChunk>> {
-        self.audio.try_next()
-    }
-    pub fn video_complete(&self) -> bool {
-        self.video.video_complete()
-    }
-    pub fn audio_complete(&self) -> bool {
-        self.audio.complete()
-    }
-    /// Drain either track for file-only inspection. Track order is preserved;
-    /// the independent workers do not impose cross-track timestamp ordering.
-    pub fn try_next(&self) -> Result<Option<MovieEvent>> {
-        if let Some(frame) = self.try_video()? {
-            return Ok(Some(MovieEvent::Video(frame)));
-        }
-        if let Some(chunk) = self.try_audio()? {
-            return Ok(Some(MovieEvent::Audio(chunk)));
-        }
-        Ok((self.video_complete() && self.audio_complete()).then_some(MovieEvent::End))
     }
 }
 
@@ -249,13 +191,13 @@ mod tests {
         let (started, started_rx) = mpsc::channel();
         let (release, release_rx) = mpsc::channel();
         let (finished, finished_rx) = mpsc::channel();
-        let track = Track::<()>::start("cancel-test", 1, move |cancelled, queue| {
+        let track = VideoStream::spawn(1, move |cancelled, queue| {
             // Fill the only slot before asking the caller to cancel playback.
-            queue.send(Ok(Some(())))?;
+            queue.send(Ok(None))?;
             started.send(())?;
             release_rx.recv()?;
             let closed = matches!(
-                queue.try_send(Ok(Some(()))),
+                queue.try_send(Ok(None)),
                 Err(mpsc::TrySendError::Disconnected(_))
             );
             finished.send(cancelled.load(Ordering::Acquire) && closed)?;

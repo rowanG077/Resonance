@@ -209,6 +209,7 @@ fn camera_activity(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestApp;
 
     #[test]
     #[ignore = "requires a GPU; checks logical camera activity with native rendering"]
@@ -218,19 +219,10 @@ mod tests {
             active: bool,
             visible: bool,
         }
-        let mut app = App::new();
-        app.add_plugins(crate::test_support::render_plugins());
-        let [scene, reflected] = [64, 32].map(|size| {
-            app.world_mut()
-                .resource_mut::<Assets<Image>>()
-                .add(Image::new_target_texture(
-                    size,
-                    size,
-                    TextureFormat::Bgra8Unorm,
-                    None,
-                ))
-        });
-        crate::test_support::native_scene(&mut app, scene.clone());
+        use crate::test_support::gpu;
+        let mut app = gpu::app(default());
+        let scene = gpu::scene(&mut app, 64, 64);
+        let reflected = gpu::target(&mut app, 32, 32);
         install(&mut app);
         app.insert_resource(Activity {
             active: false,
@@ -248,29 +240,23 @@ mod tests {
             .before(bevy::camera::CameraUpdateSystems)
             .before(bevy::transform::TransformSystems::Propagate),
         );
-        let main = app
-            .world_mut()
-            .spawn((
-                Camera3d::default(),
-                crate::FieldCamera,
-                RenderLayers::layer(0),
-                RenderTarget::Image(scene.into()),
-            ))
-            .id();
-        let reflection = app
-            .world_mut()
-            .spawn((
-                Camera3d::default(),
-                Camera {
-                    is_active: false,
-                    ..default()
-                },
-                ReflectionCamera,
-                crate::native::Offscreen,
-                RenderLayers::layer(REFLECTION_LAYER),
-                RenderTarget::Image(reflected.into()),
-            ))
-            .id();
+        let main = app.spawn_node((
+            Camera3d::default(),
+            crate::FieldCamera,
+            RenderLayers::layer(0),
+            RenderTarget::Image(scene.into()),
+        ));
+        let reflection = app.spawn_node((
+            Camera3d::default(),
+            Camera {
+                is_active: false,
+                ..default()
+            },
+            ReflectionCamera,
+            crate::native::Offscreen,
+            RenderLayers::layer(REFLECTION_LAYER),
+            RenderTarget::Image(reflected.into()),
+        ));
         crate::test_support::finish_app(&mut app).unwrap();
         for (active, visible) in [
             (false, true),
@@ -280,16 +266,15 @@ mod tests {
             (false, true),
             (true, true),
         ] {
-            *app.world_mut().resource_mut::<Activity>() = Activity { active, visible };
+            *app.edit_resource::<Activity>() = Activity { active, visible };
             for _ in 0..2 {
                 app.update();
-                let compiled = app.world().resource::<crate::native::Compiled>();
-                assert_eq!(compiled.views.contains_key(&main), active);
-                assert_eq!(compiled.views.contains_key(&reflection), active && visible);
-                assert_eq!(app.world().get::<Camera>(main).unwrap().is_active, active);
-                assert_eq!(
-                    app.world().get::<Camera>(reflection).unwrap().is_active,
-                    active && visible
+                let compiled = app.read_resource::<crate::native::Compiled>();
+                resonance_content::observe!(
+                    compiled.views.contains_key(&main) => active,
+                    compiled.views.contains_key(&reflection) => active && visible,
+                    app.component::<Camera>(main).is_active => active,
+                    app.component::<Camera>(reflection).is_active => active && visible,
                 );
                 let render = app.sub_app_mut(bevy::render::RenderApp);
                 let mut views = render

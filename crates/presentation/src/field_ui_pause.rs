@@ -18,9 +18,10 @@ pub(crate) struct Target(Handle<Image>);
 
 #[derive(Resource)]
 pub(crate) struct Panel {
-    pub(super) font: std::sync::Arc<BitmapFont>,
-    pub(super) input_atlas: std::sync::Arc<crate::input_icons::Atlas>,
-    layers: [Layer; 3],
+    pub(super) font: Arc<BitmapFont>,
+    pub(super) input_atlas: Arc<Atlas>,
+    pub(super) surfaces: [Surface; 3],
+    canvas: DrawList,
 }
 
 pub(crate) fn setup(
@@ -38,57 +39,32 @@ pub(crate) fn setup(
     let target = images.add(image);
     commands.insert_resource(Target(target.clone()));
     commands.spawn((
-        Camera2d,
-        Camera {
-            order: -2,
-            clear_color: ClearColorConfig::Custom(Color::NONE),
-            is_active: false,
-            ..default()
-        },
-        Msaa::Off,
+        crate::display::layer_camera(
+            RenderTarget::Image(target.into()),
+            LAYER,
+            -2,
+            false,
+            Color::NONE.into(),
+        ),
         PauseCamera,
         crate::native::Offscreen,
         crate::display::UiCamera,
-        RenderLayers::layer(LAYER),
-        RenderTarget::Image(target.into()),
         Projection::Orthographic(OrthographicProjection::default_2d()),
     ));
 }
 
 /// Borrow the font and materials already admitted by shared UI preparation.
 pub(crate) fn prepare(world: &mut World, field: &super::Artwork) {
-    let resident = world.resource::<Resident>().clone();
-    let white = resident.images(&mut world.resource_mut::<Assets<Image>>())[0].clone();
-    let background = world.resource_mut::<Assets<Surface>>().add(Surface {
-        source: white.clone(),
-        sampling: white.clone(),
-        frame_mask: white.clone(),
-        color_mask: white,
-        coverage: Coverage::default(),
-        interpolation: UiInterpolation::Center,
-        opaque: false,
-        additive: false,
-        texture_effect: Default::default(),
-    });
-    let mut index = 0;
-    let layers = [
-        background,
-        field.menu.input_material(),
-        field.surfaces[FONT_ATLAS].clone(),
-    ]
-    .map(|material| {
-        let layer = Layer::new(material, index as f32, &mut world.commands());
-        index += 1;
-        world
-            .commands()
-            .entity(layer.entity)
-            .insert(RenderLayers::layer(LAYER));
-        layer
-    });
+    let canvas = DrawList::new(&mut world.commands(), RenderLayers::layer(LAYER));
     world.insert_resource(Panel {
-        font: field.font.clone(),
-        input_atlas: field.menu.prepared_inputs().atlas,
-        layers,
+        font: field.font().clone(),
+        input_atlas: field.menu.skin().inputs.atlas.clone(),
+        surfaces: [
+            field.fade_surface.clone(),
+            field.menu.input_material().clone(),
+            field.dialogue.font().clone(),
+        ],
+        canvas,
     });
 }
 
@@ -99,8 +75,8 @@ pub(crate) fn update(
     session: Option<Res<crate::new_game::Session>>,
     preferences: Option<Res<crate::config::Preferences>>,
     resident: Res<crate::loading::Resident>,
-    device: Res<crate::input_icons::DeviceTracker>,
-    mut panel: Option<ResMut<Panel>>,
+    device: Res<input_icons::DeviceTracker>,
+    panel: Option<Res<Panel>>,
     mut camera: Single<&mut Camera, With<PauseCamera>>,
     mut commands: Commands,
     mut elapsed: Local<f32>,
@@ -110,30 +86,24 @@ pub(crate) fn update(
         *elapsed = 0.;
         return;
     }
-    let Some(panel) = panel.as_deref_mut() else {
+    let Some(panel) = panel.as_deref() else {
         return;
     };
     *elapsed += time.delta_secs();
-    let settings = crate::input::settings(session.as_deref(), preferences.as_deref());
+    let map = crate::input::game_keymap(session.as_deref(), preferences.as_deref());
     match draw(
         &panel.font,
         &panel.input_atlas,
         resident.menu_labels(),
-        &settings.keymap,
+        &map,
         device.device(),
         *elapsed,
     ) {
-        Ok(batches) => {
-            let sizes = [
-                [1, 1],
-                panel.input_atlas.size,
-                [panel.font.width, panel.font.height],
-            ];
-            for ((layer, batch), size) in panel.layers.iter_mut().zip(batches).zip(sizes) {
-                layer.update(batch, size);
-                layer.show(true, &mut commands);
+        Ok(batches) => panel.canvas.paint(&mut commands, |draw| {
+            for (i, batch) in batches.iter().enumerate() {
+                draw(i as f32, &panel.surfaces[i], batch);
             }
-        }
+        }),
         Err(error) => error!("Pause overlay: {error:#}"),
     }
 }
@@ -182,18 +152,27 @@ pub(crate) fn composite(
 
 fn draw(
     font: &BitmapFont,
-    atlas: &crate::input_icons::Atlas,
+    atlas: &Atlas,
     labels: &BTreeMap<String, String>,
     map: &Keymap,
-    device: crate::input_icons::PromptDevice,
+    device: PromptDevice,
     elapsed: f32,
 ) -> Result<[Batch; 3]> {
     let mut background = Batch::default();
     background.quad([152., 176., 488., 300.], [0.5; 4], [0.03, 0.05, 0.09, 0.92]);
     let mut caption = Batch::default();
     let mut icons = Batch::default();
-    centered(&mut caption, font, &labels["pause"], 194., 32.)?;
-    if let Some(input) = crate::input_icons::action_input(map, StandardAction::Pause, device) {
+    let mut text = |label: &str, position, size, color| {
+        draw_text(font, label, position, size, Spacing::Font, |rect, uv| {
+            caption.quad(rect, uv, color);
+        })
+    };
+    let center = |label: &str, size| -> Result<_> {
+        Ok(320. - text_width(font, label, size, Spacing::Font)? * 0.5)
+    };
+    let title = &labels["pause"];
+    text(title, [center(title, 32.)?, 194.], [32.; 2], [1.; 4])?;
+    if let Some(input) = input_icons::action_input(map, StandardAction::Pause, device) {
         let (before, after) = labels["pause_continue"]
             .split_once("%s")
             .context("pause_continue requires a button placeholder")?;
@@ -203,69 +182,30 @@ fn draw(
         let suffix = measure(after)?;
         let gap = |width: f32| if width > 0. { 8. } else { 0. };
         let x = 320. - (prefix + gap(prefix) + 28. + gap(suffix) + suffix) * 0.5;
-        text(&mut caption, font, before, [x, 254.], [18.; 2], [1.; 4])?;
+        text(before, [x, 254.], [18.; 2], [1.; 4])?;
         let x = x + prefix + gap(prefix);
         // Use the same two-state icon and cadence as the menu's input prompts.
         let pressed = (elapsed * 60.) as u32 % 40 < 20;
-        let [u, v, w, h] = crate::input_icons::rect_state(atlas, input, pressed).map(|v| v as f32);
-        icons.quad([x, 249., x + 28., 277.], [u, v, u + w, v + h], [1.; 4]);
-        if !crate::input_icons::has_specific_icon(atlas, input) {
-            let label = crate::input_icons::short_label(input);
-            let width = (28. / label.len().max(1) as f32).min(12.);
+        let key = input_icons::PromptQuad::key(atlas, input, [x, 249., x + 28., 277.], pressed);
+        icons.quad(key.rect, glyph_uv(key.uv), [1.; 4]);
+        if let Some((label, position, size)) = key.caption(28.) {
             let rgb = if pressed { 0. } else { 1. };
-            text(
-                &mut caption,
-                font,
-                &label,
-                [x + 3., 249. + 28. * 0.3],
-                [width, 28. * 0.4],
-                [rgb, rgb, rgb, 1.],
-            )?;
+            text(label, position, size, [rgb, rgb, rgb, 1.])?;
         }
-        text(
-            &mut caption,
-            font,
-            after,
-            [x + 28. + gap(suffix), 254.],
-            [18.; 2],
-            [1.; 4],
-        )?;
+        text(after, [x + 28. + gap(suffix), 254.], [18.; 2], [1.; 4])?;
     } else {
-        centered(&mut caption, font, &labels["pause_unbound"], 254., 18.)?;
+        let unbound = &labels["pause_unbound"];
+        text(unbound, [center(unbound, 18.)?, 254.], [18.; 2], [1.; 4])?;
     }
     Ok([background, icons, caption])
-}
-
-fn centered(batch: &mut Batch, font: &BitmapFont, label: &str, y: f32, size: f32) -> Result<()> {
-    let width = text_width(font, label, size, Spacing::Font)?;
-    text(
-        batch,
-        font,
-        label,
-        [320. - width * 0.5, y],
-        [size; 2],
-        [1.; 4],
-    )
-}
-
-fn text(
-    batch: &mut Batch,
-    font: &BitmapFont,
-    label: &str,
-    position: [f32; 2],
-    size: [f32; 2],
-    color: [f32; 4],
-) -> Result<()> {
-    draw_text(font, label, position, size, Spacing::Font, |rect, uv| {
-        batch.quad(rect, uv, color)
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::input_icons::PromptDevice;
-    use resonance_content::{font::Glyph, input::PhysicalInput};
+    use crate::test_support::TestApp;
+    use resonance_content::input::PhysicalInput;
 
     #[test]
     fn pause_camera_and_target_resize_together_before_the_first_paused_frame() {
@@ -287,14 +227,7 @@ mod tests {
             .add_systems(PostUpdate, bevy::render::camera::camera_system)
             .add_systems(Last, composite);
         crate::display::install(&mut app);
-        let output = app
-            .world_mut()
-            .resource_mut::<Assets<crate::materials::TitleOutput>>()
-            .add(crate::materials::TitleOutput {
-                source: Handle::default(),
-                overlay: None,
-                brightness: Vec4::X,
-            });
+        let output = fixture::title_output(&mut app);
         app.world_mut().spawn((
             MeshMaterial2d(output.clone()),
             crate::display::OutputQuad,
@@ -306,40 +239,27 @@ mod tests {
             .query_filtered::<Entity, With<PauseCamera>>()
             .single(app.world())
             .unwrap();
-        let target = app.world().resource::<Target>().0.clone();
+        let target = app.read_resource::<Target>().0.clone();
         let assert_size = |app: &App| {
-            let display = app.world().resource::<crate::display::Display>().0;
+            let display = app.read_resource::<crate::display::Display>().0;
             let size = UVec2::new(display.width, display.height);
-            assert_eq!(
-                app.world()
-                    .resource::<Assets<Image>>()
-                    .get(&target)
-                    .unwrap()
-                    .size(),
-                size
-            );
-            assert_eq!(
-                app.world()
-                    .get::<Camera>(camera)
-                    .unwrap()
-                    .physical_target_size(),
-                Some(size)
+            resonance_content::observe!(format_args!("pause viewport {size:?}");
+                app.asset(&target).size() => size;
+                app.component::<Camera>(camera).physical_target_size() => Some(size);
             );
         };
         for [width, height] in [[1920, 1080], [480, 640]] {
-            app.world_mut().get_mut::<Camera>(camera).unwrap().is_active = false;
+            app.edit_component::<Camera>(camera).is_active = false;
             let resolution = crate::Resolution { width, height };
-            app.world_mut().resource_mut::<crate::display::Display>().0 = resolution;
+            app.edit_resource::<crate::display::Display>().0 = resolution;
             app.update();
             assert_size(&app);
             app.update(); // The display change is no longer new when pause begins.
-            assert!(!app.world().get::<Camera>(camera).unwrap().is_active);
-            app.world_mut().get_mut::<Camera>(camera).unwrap().is_active = true;
+            assert!(!app.component::<Camera>(camera).is_active);
+            app.edit_component::<Camera>(camera).is_active = true;
             app.update();
             assert_size(&app);
-            let Projection::Orthographic(projection) =
-                app.world().get::<Projection>(camera).unwrap()
-            else {
+            let Projection::Orthographic(projection) = app.component::<Projection>(camera) else {
                 panic!("pause camera lost its UI projection")
             };
             let size = resolution.ui_size();
@@ -347,18 +267,10 @@ mod tests {
                 matches!(projection.scaling_mode, ScalingMode::Fixed { width, height }
                 if width == size.x && height == size.y)
             );
-            assert_eq!(
-                app.world()
-                    .resource::<Assets<crate::materials::TitleOutput>>()
-                    .get(&output)
-                    .unwrap()
-                    .overlay
-                    .as_ref(),
-                Some(&target)
-            );
+            assert_eq!(app.asset(&output).overlay.as_ref(), Some(&target));
 
             // A resize during pause must also reach the camera in this frame.
-            app.world_mut().resource_mut::<crate::display::Display>().0 = Default::default();
+            app.edit_resource::<crate::display::Display>().0 = Default::default();
             app.update();
             assert_size(&app);
         }
@@ -366,24 +278,11 @@ mod tests {
 
     #[test]
     fn remapped_keyboard_and_controller_icons_flip_while_text_stays_steady() -> Result<()> {
-        let font = BitmapFont {
-            texture: String::new(),
-            width: 24,
-            height: 24,
-            line_height: 24,
-            glyphs: "PausePressto continue"
-                .chars()
-                .map(|c| {
-                    (
-                        c,
-                        Glyph {
-                            rect: [0, 0, 24, 24],
-                            advance: 12,
-                        },
-                    )
-                })
-                .collect(),
-        };
+        let font = fixture::font(
+            24,
+            [0, 0, 24, 24],
+            "PausePressto continue".chars().map(|c| (c, 12)),
+        );
         let mut map = Keymap::default();
         map.assign(StandardAction::Pause, PhysicalInput::Key("F2".into()));
         map.assign(StandardAction::Pause, PhysicalInput::Button("North".into()));
@@ -394,9 +293,10 @@ mod tests {
             let released = draw(&font, atlas, labels, &map, device, 0.5)?;
             assert!(pressed[0] == released[0], "background must stay steady");
             assert!(pressed[2] == released[2], "text must stay steady");
-            assert_eq!(pressed[1].positions, released[1].positions);
+            assert_eq!(pressed[1].positions(), released[1].positions());
             assert_ne!(
-                pressed[1].uv, released[1].uv,
+                pressed[1].uv(),
+                released[1].uv(),
                 "configured icon must flip states"
             );
             let expected = crate::input_icons::action_rect_state(
@@ -406,7 +306,7 @@ mod tests {
                 true,
                 device,
             );
-            assert_eq!(pressed[1].uv[0], [expected[0] as f32, expected[1] as f32]);
+            assert_eq!(pressed[1].uv()[0], [expected[0] as f32, expected[1] as f32]);
         }
         Ok(())
     }

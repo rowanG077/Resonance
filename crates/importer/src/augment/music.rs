@@ -1,20 +1,25 @@
 //! Render the disc arrangements into the Steam recordings' public paths. The
 //! Steam music catalogue, cue bindings and live mixer settings stay in place.
-use crate::{authoring, dol, output, parallel, text};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
+use crate::text;
+use resonance_audio::cook::{bank::Bank, compile, parameters::Sustains, song::Song};
 use resonance_audio::{SOURCE_RATE, music_voice, package::Loaded, sequence::recording};
-use resonance_audio_cook::{bank::Bank, compile, parameters::Sustains, song::Song};
-use std::{collections::BTreeSet, fs, io::BufWriter, path::Path};
+use std::{fs, io::BufWriter};
 use symphonia_constants::MusicId;
 
 const SONGS: usize = 112;
 
-pub(super) fn install(source: &mut super::Disc, assets: &Path, stage: &Path) -> Result<usize> {
+pub(super) fn install(
+    source: &mut super::Disc,
+    assets: output::Inputs<'_>,
+    stage: &Path,
+) -> Result<usize> {
     let exe = source.meta.raw_dol.clone();
     // Keep the whole batch bounded before parsing. On both discs the bank
     // is 1.8 MiB and the largest arrangement is under 34 KiB.
     let instruments = source.read_limited("S/inst.snd", 2 * 1024 * 1024)?;
     let bank = Bank::parse(&instruments)?;
+    let group = bank.music_group(0)?;
     let tables = tables(&exe)?;
     let sustains = Sustains::new(
         dol::slice(&exe, 0x802a_8a24, 1024)?.try_into()?,
@@ -22,17 +27,15 @@ pub(super) fn install(source: &mut super::Disc, assets: &Path, stage: &Path) -> 
     )?;
 
     // The directory is not in ID order. In particular 103 precedes 48.
-    let directory = dol::slice(&exe, 0x801f_982c, (SONGS + 1) * 8)?;
-    ensure!(
-        dol::u16(directory, SONGS * 8)? == u16::MAX,
-        "unterminated music directory"
-    );
+    native!(directory = dol::slice(&exe, 0x801f_982c, (SONGS + 1) * 8)? =>
+        dol::u16(directory, SONGS * 8)? == u16::MAX, "unterminated music directory");
     let presets = dol::slice(&exe, 0x8021_08b0, SONGS)?;
     let mut ids = BTreeSet::new();
     let mut tracks = Vec::new();
     for row in directory[..SONGS * 8].as_chunks::<8>().0 {
         let id = MusicId::try_from(dol::u16(row, 0)?)?;
-        ensure!(ids.insert(id), "duplicate GameCube track {id}");
+        ids.insert(id)
+            .require_with(|| format!("duplicate GameCube track {id}"))?;
         // All nine are the same dummy arrangement. Steam uses some of these
         // slots (99, 102 and 111) for real tracks with no disc equivalent.
         use MusicId::*;
@@ -51,10 +54,9 @@ pub(super) fn install(source: &mut super::Disc, assets: &Path, stage: &Path) -> 
             continue;
         }
         let recording = authoring::music_recording(&authoring::source_key(id)?);
-        ensure!(
-            output::checked(&assets.join(&recording))?.is_file(),
-            "missing Steam recording {recording}"
-        );
+        output::checked(&assets.root.join(&recording))?
+            .is_file()
+            .require_with(|| format!("missing Steam recording {recording}"))?;
 
         let path = text::string(&exe, dol::u32(row, 4)?)?;
         let file = path
@@ -68,24 +70,34 @@ pub(super) fn install(source: &mut super::Disc, assets: &Path, stage: &Path) -> 
 
     // Saving three stereo buses while finding a settled loop costs 24 bytes
     // per frame on disk. Limit concurrent scratch files on many-core machines.
-    parallel::for_each_limited(&tracks, 8, |index, (id, file, bytes, effects)| {
-        eprintln!("  [{}/{}] Music: {id}", index + 1, tracks.len());
-        let mut song = Song::parse(bytes).with_context(|| format!("parse {id}"))?;
-        // Deep Fear ends each part with a stop. Have them all return to
-        // their first region at the end of the full arrangement.
-        if *id == MusicId::DeepFear {
-            let (_, end) = song.playback_interval()?;
-            for track in &mut song.tracks {
-                track.end_tick = end;
-                track.loop_region = Some(0);
+    parallel(
+        tracks.iter().enumerate(),
+        8,
+        |(index, (id, file, bytes, effects))| {
+            eprintln!("  [{}/{}] Music: {id}", index + 1, tracks.len());
+            let mut song = Song::parse(bytes).with_context(|| format!("parse {id}"))?;
+            // Deep Fear ends each part with a stop. Have them all return to
+            // their first region at the end of the full arrangement.
+            if *id == MusicId::DeepFear {
+                let (_, end) = song.playback_interval()?;
+                for track in &mut song.tracks {
+                    track.end_tick = end;
+                    track.loop_region = Some(0);
+                }
             }
-        }
-        let setup = bank.music_setup(0, id.raw())?;
-        let (resources, score) = compile::music(&bank, &song, &setup, &sustains)
+            let loaded = compile::music(
+                &bank,
+                &song,
+                &group,
+                id.raw(),
+                &sustains,
+                tables.clone(),
+                *effects,
+            )
             .with_context(|| format!("compile {id}"))?;
-        let loaded = Loaded::new(resources, score, tables.clone(), *effects)?;
-        render(&stage.join(file), loaded).with_context(|| format!("render {id}"))
-    })?;
+            render(&stage.join(file), loaded).with_context(|| format!("render {id}"))
+        },
+    )?;
     Ok(tracks.len())
 }
 
@@ -94,7 +106,7 @@ fn render(path: &Path, loaded: Loaded) -> Result<()> {
     let directory = path.parent().context("missing music directory")?;
     fs::create_dir_all(directory)?;
     let file = BufWriter::new(fs::File::create_new(&path)?);
-    let mut writer = resonance_asset_writer::flac::Writer::new(file, 2, SOURCE_RATE)?;
+    let mut writer = resonance_formats::flac::Writer::new(file, 2, SOURCE_RATE)?;
     let rendered = recording::render(
         loaded.into(),
         &mut |frame| writer.write(&frame),
@@ -128,7 +140,7 @@ fn reverbs(exe: &[u8], preset: u8) -> Result<[[f32; 5]; 2]> {
             0x8035_c478,
             0x8035_c488,
         ],
-        _ => anyhow::bail!("invalid music reverb preset {preset}"),
+        _ => bail!("invalid music reverb preset {preset}"),
     };
     let auxiliary = [
         0x8035_c490,
@@ -183,7 +195,7 @@ fn tables(exe: &[u8]) -> Result<music_voice::Tables> {
             tremolo: rows(exe, 0x8035_e1d8)?.map(f32::from_be_bytes),
         },
         coefficients: resonance_audio::resample::Coefficients::from_be_bytes(
-            &resonance_audio_cook::interpolation::coefficients(),
+            &resonance_audio::cook::interpolation::coefficients(),
         )?,
     })
 }

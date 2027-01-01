@@ -1,104 +1,61 @@
 //! Combat statistics and grade accounting.
 use crate::conditions::{ConditionSet, PHYSICAL_AILMENTS};
-use crate::{ActorId, Battle, BattlePhase, Difficulty, PreparedBattle, Side};
-use anyhow::{Result, ensure};
+use crate::prelude::*;
+use crate::{BattlePhase, Difficulty};
 
 mod achievements;
 pub use achievements::{ActorAchievements, TitleMilestone};
 
 const FINISHER_GRADE_BONUS: i64 = 50;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Ledger {
-    pub achievements: Vec<ActorAchievements>,
-    pub damage_outside_unison: bool,
-    pub escape_cancellations: u8,
-    pub ordinary_escape: Option<ActorId>,
-    /// Advances through the ending until results stop updates.
-    pub elapsed_ticks: u32,
-    /// Combat time, capped at the 99:59 display limit.
-    pub combat_ticks: u32,
-    pub maximum_combo: u16,
-    pub maximum_combo_damage: u32,
-    /// Percentage increase to base item-drop odds, accumulated from enemy defeats.
-    pub technical_smash_bonus: u8,
-    pub(crate) last_enemy_defeat: Option<u32>,
-    pub last_party_killer: Option<ActorId>,
-    /// Accepted party contact, including guards, avoidance and absorption.
-    pub party_was_hit: bool,
-    /// Whether Magic Lens was actually used.
-    pub enemy_was_scanned: bool,
-    /// Actor slots whose elemental information was discovered by contact.
-    pub discovered_weaknesses: crate::ActorSet,
-    pub discovered_scans: crate::ActorSet,
-    pub discovered_locations: crate::ActorSet,
-    pub discovered_resistances: crate::ActorSet,
-    pub party_item_effect_used: bool,
-    /// Actor slots, not character IDs. The session maps these on persistence.
-    pub kills: Vec<u16>,
-    pub deaths: Vec<u8>,
-    pub items: Vec<u8>,
-    /// Ordered successful learning events, separate from current membership and counts.
-    pub technique_acquisitions: Vec<crate::learning::TechniqueAcquisition>,
-    reward_exclusions: Vec<ActorId>,
-    grade: i16,
-    rank: Difficulty,
-    finalized: bool,
+state_record! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Ledger {
+        pub(crate) fn new(actors: usize, rank: Difficulty) -> Self {}
+
+        pub achievements: Vec<ActorAchievements> = vec![ActorAchievements::default(); actors],
+        pub damage_outside_unison: bool,
+        pub escape_cancellations: u8,
+        pub ordinary_escape: Option<ActorId>,
+        /// Advances through the ending until results stop updates.
+        pub elapsed_ticks: u32,
+        /// Combat time, capped at the 99:59 display limit.
+        pub combat_ticks: u32,
+        pub maximum_combo: u16 = 1,
+        pub maximum_combo_damage: u32,
+        /// Percentage increase to base item-drop odds, accumulated from enemy defeats.
+        pub technical_smash_bonus: u8,
+        pub(crate) last_enemy_defeat: Option<u32>,
+        pub last_party_killer: Option<ActorId>,
+        /// Accepted party contact, including guards, avoidance and absorption.
+        pub party_was_hit: bool,
+        /// Ordered successful learning events, separate from current membership and counts.
+        pub technique_acquisitions: Vec<crate::learning::TechniqueAcquisition>,
+        grade: i16,
+        rank: Difficulty = rank,
+        finalized: bool,
+    }
 }
 
 impl Ledger {
-    pub(crate) fn new(actors: usize, rank: Difficulty) -> Self {
-        Self {
-            achievements: vec![ActorAchievements::default(); actors],
-            damage_outside_unison: false,
-            escape_cancellations: 0,
-            ordinary_escape: None,
-            elapsed_ticks: 0,
-            combat_ticks: 0,
-            maximum_combo: 1,
-            maximum_combo_damage: 0,
-            technical_smash_bonus: 0,
-            last_enemy_defeat: None,
-            last_party_killer: None,
-            party_was_hit: false,
-            enemy_was_scanned: false,
-            discovered_weaknesses: Default::default(),
-            discovered_scans: Default::default(),
-            discovered_locations: Default::default(),
-            discovered_resistances: Default::default(),
-            party_item_effect_used: false,
-            kills: vec![0; actors],
-            deaths: vec![0; actors],
-            items: vec![0; actors],
-            technique_acquisitions: Vec::new(),
-            reward_exclusions: Vec::new(),
-            grade: 0,
-            rank,
-            finalized: false,
-        }
-    }
-
     pub fn grade(&self) -> i16 {
         self.grade
     }
 
     pub fn reward_eligible(&self, actor: ActorId) -> bool {
-        !self.reward_exclusions.contains(&actor)
+        self.achievements
+            .get(actor.index())
+            .is_none_or(|facts| !facts.reward_excluded)
     }
 
     pub(crate) fn exclude_reward(&mut self, actor: ActorId) {
-        if self.reward_eligible(actor) {
-            self.reward_exclusions.push(actor);
-        }
-    }
-
-    pub(crate) fn item_effect(&mut self) {
-        self.party_item_effect_used = true;
-        self.adjust(-5);
+        self.achievements[actor].reward_excluded = true;
     }
 
     pub(crate) fn item_consumed(&mut self, actor: ActorId) {
-        self.items[actor.index()] = self.items[actor.index()].saturating_add(1).min(250);
+        let count = &mut self.achievements[actor].items;
+        *count = count.saturating_add(1).min(250);
+        self.adjust(-5);
     }
 
     pub(crate) fn adjust(&mut self, amount: i64) {
@@ -116,7 +73,8 @@ impl Ledger {
     }
 
     pub(crate) fn death(&mut self, actor: ActorId, first_party_slot: bool) {
-        self.deaths[actor.index()] = self.deaths[actor.index()].saturating_add(1).min(250);
+        let count = &mut self.achievements[actor].deaths;
+        *count = count.saturating_add(1).min(250);
         self.adjust(if first_party_slot { -100 } else { -50 });
     }
 
@@ -146,14 +104,8 @@ impl Ledger {
     /// Kill credit is separate from contact and finisher grade.
     pub(crate) fn kill(&mut self, owner: ActorId) {
         self.last_party_killer = Some(owner);
-        self.kills[owner.index()] = self.kills[owner.index()].saturating_add(1).min(5_000);
-    }
-}
-
-impl PreparedBattle {
-    pub fn with_grade_rank(mut self, rank: Difficulty) -> Self {
-        self.resources.grade_rank = rank;
-        self
+        let count = &mut self.achievements[owner].kills;
+        *count = count.saturating_add(1).min(5_000);
     }
 }
 
@@ -175,23 +127,19 @@ impl Battle {
             .iter()
             .filter(|a| a.side == Side::Party)
             .collect();
-        ensure!(
-            self.phase() == BattlePhase::Results
-                && self.terminal.result == Some(crate::BattleResult::Victory)
-                && !self.ledger.finalized
-                && (-8..=8).contains(&level_difference)
-                && party_conditions.len() == party.len(),
-            "invalid or repeated result grade construction"
-        );
+        (self.phase() == BattlePhase::Results
+            && self.terminal.result == Some(crate::BattleResult::Victory)
+            && !self.ledger.finalized
+            && (-8..=8).contains(&level_difference)
+            && party_conditions.len() == party.len())
+        .require("invalid or repeated result grade construction")?;
         party.sort_by_key(|actor| actor.control_slot.index());
         let ledger = &mut self.ledger;
-        ledger.adjust(0);
-        match ledger.elapsed_ticks {
-            0..=300 => ledger.adjust(100),
-            301..=900 => ledger.adjust(50),
-            2400.. => ledger.adjust(0),
-            _ => {}
-        }
+        ledger.adjust(match ledger.elapsed_ticks {
+            0..=300 => 100,
+            301..=900 => 50,
+            _ => 0,
+        });
         for (slot, (actor, &conditions)) in party.into_iter().zip(party_conditions).enumerate() {
             if actor.hp >= actor.equipment.max_hp {
                 ledger.adjust(25);
@@ -233,17 +181,7 @@ mod tests {
         let mut enemy = crate::tests::actor(Side::Enemy);
         enemy.hp = 0;
         party.push(enemy);
-        let mut battle = PreparedBattle::new(
-            (party)
-                .into_iter()
-                .map(|actor| (actor, Default::default()))
-                .collect(),
-            Default::default(),
-            1,
-        )
-        .unwrap()
-        .finish()
-        .unwrap();
+        let mut battle = crate::tests::prepare_actors(party, 1).finish().unwrap();
         assert_eq!(
             battle.recognize_result(),
             Some(crate::BattleResult::Victory)
@@ -284,8 +222,8 @@ mod tests {
         for _ in 0..5_001 {
             ledger.kill(ActorId(1));
         }
-        assert_eq!(ledger.deaths, [250, 0]);
-        assert_eq!(ledger.kills, [0, 5_000]);
+        assert_eq!(ledger.deaths(), [250, 0]);
+        assert_eq!(ledger.kills(), [0, 5_000]);
         assert_eq!(ledger.last_party_killer, Some(ActorId(1)));
         assert_eq!(ledger.grade(), -1_500);
         ledger.elapsed_ticks = u32::MAX;
@@ -305,18 +243,11 @@ mod tests {
         let mut battle = victory(vec![actor]);
         battle.ledger.grade = 490;
         battle.ledger.elapsed_ticks = 300;
-        assert_eq!(
-            battle
-                .finalize_grade(&[ConditionSet::EMPTY], &[-100], 0)
-                .unwrap(),
-            800
+        resonance_content::observe!(
+            battle.finalize_grade(&[ConditionSet::EMPTY], &[-100], 0).unwrap() => 800,
+            battle.finalize_grade(&[ConditionSet::EMPTY], &[-100], 0).is_err(),
+            battle.ledger.grade() => 800,
         );
-        assert!(
-            battle
-                .finalize_grade(&[ConditionSet::EMPTY], &[-100], 0)
-                .is_err()
-        );
-        assert_eq!(battle.ledger.grade(), 800);
     }
 
     #[test]

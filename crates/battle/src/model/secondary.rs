@@ -1,9 +1,8 @@
-use crate::Actor;
-use anyhow::{Result, ensure};
+use crate::prelude::*;
 use glam::{Mat4, Quat, Vec3};
 use resonance_content::{
     animation::{Matrix, pose::Palette},
-    secondary_motion::{Chain, Environment, SegmentRotation, Simulation, UpAxis},
+    secondary_motion::{Chain, Environment, Forces, Simulation, UpAxis},
 };
 
 /// Fighter and equipment channels turn on each joint's local axes. Animated
@@ -23,6 +22,14 @@ pub(super) struct Placement {
 }
 
 impl Placement {
+    pub fn attachment(world: Matrix, rotation: Rotation) -> Self {
+        Self {
+            world,
+            rotation,
+            acceleration: Vec3::ZERO,
+        }
+    }
+
     pub fn actor(actor: &Actor) -> Self {
         Self {
             world: super::world(actor),
@@ -49,7 +56,9 @@ pub(super) fn apply(
         return Ok(());
     }
     let world = Mat4::from_cols_array_2d(&placement.world);
-    ensure!(world.is_finite(), "invalid secondary model placement");
+    world
+        .is_finite()
+        .require("invalid secondary model placement")?;
     let Some(inverse) = (world.determinant() != 0.)
         .then(|| world.inverse())
         .filter(|inverse| inverse.is_finite())
@@ -63,12 +72,15 @@ pub(super) fn apply(
         .iter()
         .map(|matrix| world * Mat4::from_cols_array_2d(matrix))
         .collect();
+    let mut targets = Vec::new();
     for (index, (chain, simulation)) in chains.iter().zip(simulations).enumerate() {
-        let targets: Vec<_> = chain
-            .joints
-            .iter()
-            .map(|joint| authored[usize::from(joint.node)].w_axis.truncate())
-            .collect();
+        targets.clear();
+        targets.extend(
+            chain
+                .joints
+                .iter()
+                .map(|joint| authored[usize::from(joint.node)].w_axis.truncate()),
+        );
         let plane = chain.collision_plane.as_ref().map(|plane| {
             let matrix = authored[usize::from(plane.anchor)];
             let normal = Vec3::from_array(plane.normal);
@@ -84,23 +96,25 @@ pub(super) fn apply(
             &targets,
             plane,
             body_attraction.map_or(chain.attraction, |gain| gain(index, chain)),
-            u32::from(advance),
-            Environment {
-                // Tassels fall along world Z. The battle floor stays on Y.
-                up: if matches!(placement.rotation, Rotation::Equipment) {
-                    UpAxis::Z
-                } else {
-                    UpAxis::Y
+            Forces::Battle(
+                u32::from(advance),
+                Environment {
+                    // Tassels fall along world Z. The battle floor stays on Y.
+                    up: if matches!(placement.rotation, Rotation::Equipment) {
+                        UpAxis::Z
+                    } else {
+                        UpAxis::Y
+                    },
+                    acceleration: placement.acceleration,
+                    floor: Some((UpAxis::Y, 5.)),
+                    relaxed_constraints: !matches!(placement.rotation, Rotation::Transported(_)),
                 },
-                acceleration: placement.acceleration,
-                floor: Some((UpAxis::Y, 5.)),
-                relaxed_constraints: !matches!(placement.rotation, Rotation::Transported(_)),
-            },
+            ),
         );
         deform(
             chain,
             &authored,
-            simulation.deformation(),
+            (&simulation.positions, &mut simulation.rotations),
             pose,
             placement,
             inverse,
@@ -112,7 +126,7 @@ pub(super) fn apply(
 fn deform(
     chain: &resonance_content::secondary_motion::Chain,
     authored: &[Mat4],
-    (positions, rotations): (&[Vec3], &mut [SegmentRotation]),
+    (positions, rotations): (&[Vec3], &mut [Quat]),
     pose: &mut Palette,
     placement: Placement,
     inverse: Mat4,
@@ -120,10 +134,9 @@ fn deform(
     for (index, joint) in chain.joints.iter().enumerate().take(chain.joints.len() - 1) {
         let bone = usize::from(joint.node);
         let matrix = authored[bone];
-        ensure!(
-            matrix.is_finite(),
-            "secondary bone {bone} has an invalid transform"
-        );
+        matrix
+            .is_finite()
+            .require_with(|| format!("secondary bone {bone} has an invalid transform"))?;
         let mut driven = matrix;
         if !chain.preserve_rotation {
             let target = authored[usize::from(chain.joints[index + 1].node)]
@@ -138,7 +151,8 @@ fn deform(
             let from_world = frame.inverse();
             let (from, to) = (from_world * target, from_world * simulated);
             if matches!(placement.rotation, Rotation::Transported(_)) {
-                let correction = rotations[index].update(chain, from, to);
+                let correction = chain.rotation(rotations[index], from, to);
+                rotations[index] = correction;
                 driven = Mat4::from_quat(frame * correction * from_world) * driven;
             } else {
                 driven *= Mat4::from_quat(joint_rotation(chain.rotation_locks, from, to));
@@ -176,6 +190,7 @@ fn joint_rotation(locks: [bool; 2], from: Vec3, to: Vec3) -> Quat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::tests::secondary_chain;
 
     #[test]
     fn fighter_chain_rotation_follows_each_unlocked_direction_channel() {
@@ -195,20 +210,7 @@ mod tests {
 
     #[test]
     fn equipped_spring_uses_world_z_gravity_and_rotates_on_the_authored_joint_axes() -> Result<()> {
-        use resonance_content::secondary_motion::Joint;
-        let chain = Chain {
-            joints: [0, 1]
-                .map(|node| Joint {
-                    node,
-                    gravity: 1.,
-                    damping: 0.,
-                })
-                .to_vec(),
-            attraction: 0.03,
-            preserve_rotation: false,
-            rotation_locks: [false; 2],
-            collision_plane: None,
-        };
+        let chain = secondary_chain(0..2, 1., 0.);
         let root = Vec3::new(0., 60., -30.);
         let authored = Mat4::from_rotation_translation(Quat::from_rotation_x(0.7), root);
         let guide = Mat4::from_translation(root + Vec3::X * 10.);
@@ -227,7 +229,7 @@ mod tests {
             true,
             None,
         )?;
-        let positions = simulation[0].positions();
+        let positions = &simulation[0].positions;
         let delta = positions[1] - positions[0];
         assert!(delta.z < -0.9 && delta.y.abs() < 1e-5);
         let yaw = delta.x.atan2(delta.z) - std::f32::consts::FRAC_PI_2;
@@ -240,19 +242,9 @@ mod tests {
 
     #[test]
     fn secondary_targets_keep_the_composed_pose_and_authored_attraction() -> Result<()> {
-        use resonance_content::secondary_motion::Joint;
         let chain = Chain {
-            joints: (0..3)
-                .map(|node| Joint {
-                    node,
-                    gravity: 0.,
-                    damping: 0.,
-                })
-                .collect(),
-            attraction: 0.03,
             preserve_rotation: true,
-            rotation_locks: [false; 2],
-            collision_plane: None,
+            ..secondary_chain(0..3, 0., 0.)
         };
         let placement = Placement {
             world: Mat4::IDENTITY.to_cols_array_2d(),
@@ -277,13 +269,15 @@ mod tests {
                 &targets,
                 None,
                 gain,
-                1,
-                Environment {
-                    up: UpAxis::Y,
-                    acceleration: Vec3::ZERO,
-                    floor: Some((UpAxis::Y, 5.)),
-                    relaxed_constraints: true,
-                },
+                Forces::Battle(
+                    1,
+                    Environment {
+                        up: UpAxis::Y,
+                        acceleration: Vec3::ZERO,
+                        floor: Some((UpAxis::Y, 5.)),
+                        relaxed_constraints: true,
+                    },
+                ),
             );
             apply(
                 std::slice::from_ref(&chain),
@@ -293,8 +287,8 @@ mod tests {
                 true,
                 Some(&|_, _| gain),
             )?;
-            assert_eq!(simulations[0].positions(), expected.positions());
-            assert_eq!(bones[0][3][..3], expected.positions()[0].to_array());
+            assert_eq!(simulations[0].positions, expected.positions);
+            assert_eq!(bones[0][3][..3], expected.positions[0].to_array());
             assert_eq!(bones[2], guide);
             assert!(bones.iter().flatten().flatten().all(|v| v.is_finite()));
         }
@@ -303,9 +297,7 @@ mod tests {
 
     #[test]
     fn deformed_joints_follow_simulation_without_moving_guides_or_unrelated_bones() -> Result<()> {
-        use resonance_content::secondary_motion::Joint;
-        let mut actor = crate::tests::actor(crate::Side::Party);
-        actor.position = [12., 5., -3.];
+        let mut actor = crate::tests::actor(crate::Side::Party).at([12., 5., -3.]);
         actor.heading = 30.;
         actor.body.scale = 2.;
         let placement = Placement::actor(&actor);
@@ -327,24 +319,16 @@ mod tests {
             ];
             for preserve_rotation in [false, true] {
                 let chain = Chain {
-                    joints: (0..3)
-                        .map(|node| Joint {
-                            node,
-                            gravity: 0.,
-                            damping: 0.,
-                        })
-                        .collect(),
                     attraction: 0.,
                     preserve_rotation,
-                    rotation_locks: [false; 2],
-                    collision_plane: None,
+                    ..secondary_chain(0..3, 0., 0.)
                 };
                 let mut bones =
                     Palette::independent(local.iter().map(Mat4::to_cols_array_2d).collect());
                 deform(
                     &chain,
                     &authored,
-                    (&positions, &mut [SegmentRotation::default(); 3]),
+                    (&positions, &mut [Quat::IDENTITY; 3]),
                     &mut bones,
                     Placement {
                         rotation: Rotation::Transported(Quat::from_rotation_y(0.5)),

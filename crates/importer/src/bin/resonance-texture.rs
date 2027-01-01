@@ -1,0 +1,164 @@
+//! Optional texture conversion and document inspection.
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use resonance_content::Required;
+use resonance_formats::{
+    gpu, ktx2,
+    texture::{self, Pixels},
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+#[derive(Parser)]
+#[command(
+    name = "resonance-texture",
+    version,
+    about = "Convert textures and inspect asset documents"
+)]
+struct Args {
+    #[command(subcommand)]
+    command: Command,
+}
+#[derive(Subcommand)]
+enum Command {
+    /// Print selected model or material documents as a JSON array in argument order.
+    Documents {
+        #[arg(long)]
+        library: PathBuf,
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// Decode one existing mip to PNG.
+    Decode {
+        input: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        mip: usize,
+    },
+    /// Preserve supplied pixel levels; never resize or generate mips.
+    Convert {
+        input: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, value_enum, default_value_t = Format::default())]
+        format: Format,
+        #[arg(long, value_enum)]
+        transfer: Transfer,
+        #[arg(long)]
+        base_only: bool,
+    },
+}
+#[derive(Clone, Copy, Default, ValueEnum)]
+enum Format {
+    Rgba8,
+    #[default]
+    Bc7,
+}
+#[derive(Clone, Copy, ValueEnum)]
+enum Transfer {
+    Linear,
+    Srgb,
+}
+
+fn read(path: &Path) -> Result<Vec<u8>> {
+    resonance_content::library::reject_links(path)?;
+    let metadata = fs::metadata(path)?;
+    (metadata.is_file() && metadata.len() <= texture::MAX_BYTES as u64)
+        .require_with(|| format!("expected bounded image: {}", path.display()))?;
+    fs::read(path).with_context(|| format!("read {}", path.display()))
+}
+fn load(path: &Path) -> Result<Vec<Pixels>> {
+    let bytes = read(path)?;
+    match path
+        .extension()
+        .and_then(|x| x.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("png") => Ok(vec![texture::png(&bytes)?]),
+        Some("dds") => texture::dds::decode(&bytes),
+        Some("ktx2") => texture::ktx2(&bytes),
+        _ => anyhow::bail!("expected PNG, DDS or KTX2: {}", path.display()),
+    }
+    .with_context(|| format!("decode {}", path.display()))
+}
+fn encode(levels: &[Pixels], format: Format, transfer: Transfer) -> Result<Vec<u8>> {
+    let bytes = match format {
+        Format::Rgba8 => texture::lossless(levels)?,
+        Format::Bc7 => gpu::encode(levels)?,
+    };
+    let bytes = ktx2::with_transfer(bytes, matches!(transfer, Transfer::Srgb))?;
+    let decoded = texture::ktx2(&bytes)?;
+    if matches!(format, Format::Rgba8) {
+        (decoded == levels).require("lossless encoding changed pixels or mips")?;
+    }
+    levels
+        .iter()
+        .zip(&decoded)
+        .all(|(a, b)| {
+            a.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(b.rgba.as_chunks::<4>().0)
+                .all(|(a, b)| a[3] != 0 || b[3] == 0)
+        })
+        .require("encoding changed zero alpha")?;
+    Ok(bytes)
+}
+fn output(input: &Path, path: &Path, extension: &str, bytes: &[u8]) -> Result<()> {
+    resonance_content::library::reject_links(path)?;
+    path.extension()
+        .is_some_and(|x| x == extension)
+        .require_with(|| format!("output must end in .{extension}"))?;
+    (!path.try_exists()? || !same_file::is_same_file(input, path)?)
+        .require("output cannot overwrite input")?;
+    resonance_importer::output::write(path, bytes)
+}
+fn main() -> Result<()> {
+    match Args::parse().command {
+        Command::Documents { library, paths } => {
+            let mut snapshot = resonance_content::library::Library::open(&library, &[])?.snapshot();
+            let mut documents = Vec::new();
+            for path in paths {
+                path.ends_with(".jsonc")
+                    .require_with(|| format!("expected a JSONC document: {path}"))?;
+                documents.push(snapshot.json::<serde_json::Value>(
+                    &path,
+                    resonance_content::preparation::JSON_LIMIT,
+                )?);
+            }
+            println!("{}", serde_json::to_string(&documents)?);
+        }
+        Command::Decode {
+            input,
+            output: path,
+            mip,
+        } => {
+            let levels = load(&input)?;
+            output(
+                &input,
+                &path,
+                "png",
+                &levels.get(mip).context("requested mip is absent")?.png()?,
+            )?;
+        }
+        Command::Convert {
+            input,
+            output: path,
+            format,
+            transfer,
+            base_only,
+        } => {
+            let mut levels = load(&input)?;
+            if base_only {
+                levels.truncate(1);
+            }
+            output(&input, &path, "ktx2", &encode(&levels, format, transfer)?)?;
+        }
+    }
+    Ok(())
+}

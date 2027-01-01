@@ -1,16 +1,13 @@
 //! Compare stock CPU batches against the frozen, pre-migration native renderer.
 //! Capture includes the entire input sequence, slide transitions and cursor trails.
 //! Keep the archive independent of the current script and renderer implementations.
-use super::test_support::Fixture;
+use super::test_support::{Fixture, inputs};
 use super::*;
+use crate::menu_fixture;
 use resonance_content::menu_data::ItemView;
 use resonance_events::input::Button;
-use resonance_game::{
-    field::FieldInput,
-    menu::{Command, Mode, SlotDirectory},
-};
+use resonance_game::menu::{Command, Mode};
 use sha2::{Digest, Sha256};
-use std::fmt::Write;
 
 // Encode lengths and values explicitly to avoid host word size or byte order
 // differences. The monster and figurine previews bypass the CPU quad batches.
@@ -39,22 +36,32 @@ fn signature(menu: &Menu, batches: &DrawBatches) -> Result<String> {
                 });
             }
         };
-        floats(batch.positions.as_flattened());
-        floats(batch.uv.as_flattened());
-        floats(batch.pattern_uv.as_flattened());
-        floats(batch.colors.as_flattened());
-        hash.update((batch.clipped_bounds.len() as u64).to_le_bytes());
-        for (index, rect) in &batch.clipped_bounds {
-            hash.update((*index as u64).to_le_bytes());
-            for &value in rect {
+        floats(batch.positions().as_flattened());
+        floats(batch.uv().as_flattened());
+        let pattern: Vec<_> = batch.iter().filter_map(|q| q.pattern).flatten().collect();
+        floats(pattern.as_flattened());
+        floats(batch.colors().as_flattened());
+        let clipped = batch
+            .iter()
+            .enumerate()
+            .filter_map(|(i, q)| Some((i * 4, q.source?)));
+        hash.update((clipped.clone().count() as u64).to_le_bytes());
+        for (index, rect) in clipped {
+            hash.update((index as u64).to_le_bytes());
+            for value in rect {
                 hash.update(value.to_le_bytes());
             }
         }
-        hash.update((batch.indices.len() as u64).to_le_bytes());
-        for &index in &batch.indices {
-            hash.update(index.to_le_bytes());
+        // Preserve the recorded stream from before quads became implicit.
+        let quads = batch.len();
+        hash.update(((quads * Batch::TRIANGLES.len()) as u64).to_le_bytes());
+        for quad in 0..quads {
+            for corner in Batch::TRIANGLES {
+                hash.update(((quad * 4 + corner) as u32).to_le_bytes());
+            }
         }
     }
+    use std::fmt::Write;
     let mut digest = String::new();
     for byte in hash.finalize() {
         write!(digest, "{byte:02x}")?;
@@ -62,152 +69,29 @@ fn signature(menu: &Menu, batches: &DrawBatches) -> Result<String> {
     Ok(digest)
 }
 
-fn compare(
-    reference: &mut std::str::Lines<'_>,
-    mismatches: &mut Vec<String>,
-    fixture: &Fixture,
-    art: &MenuArtwork,
-    mut menu: Menu,
-    presses: &[Button],
-    destination: Page,
-    screen: &str,
-) -> Result<()> {
-    let mut frame = MenuFrame::default();
-    let mut animation = MenuAnimation::default();
-    let mut first_mismatch = None;
-    let mut mismatched_ticks = 0;
-    let selected_command = menu.ui.get("menu::main_state::selected", 0);
-    // Allow time for both the System slide and the incoming page to finish.
-    // Move the cursor after arrival so its retained trail is sampled too.
-    let settled = presses.len() + 34;
-    let actions: &[Button] = match destination {
-        Page::Slots(_) => &[Button::Accept, Button::Down],
-        Page::Synopsis => &[Button::Accept],
-        _ => &[Button::Down],
-    };
-    for tick in 0..settled + 16 {
-        let input = FieldInput {
-            pressed_buttons: presses
-                .get(tick)
-                .or_else(|| actions.get(tick.checked_sub(settled + 1)?))
-                .copied()
-                .into_iter()
-                .collect(),
-            ..Default::default()
-        };
-        menu.step(input);
-        if let Some(error) = menu.take_failure() {
-            return Err(error).with_context(|| format!("{screen} at tick {tick}"));
-        }
-        let key = menu.script_key().context("missing active screen")?;
-        assert_eq!(
-            key.as_str(),
-            menu.page().screen(),
-            "{screen} at tick {tick}"
-        );
-        frame.tick = menu.tick;
-        let (page, observed, trail) = art.sample(
-            Source::Title(Some(&menu)),
-            &fixture.font,
-            &fixture.dialogue,
-            frame,
-            &animation,
-        )?;
-        frame.previous_page = page;
-        animation.trail = trail;
-        let digest = signature(&menu, &observed)?;
-        let line = reference.next().context("missing native draw reference")?;
-        let expected = line
-            .strip_prefix(&format!("{screen} {tick} "))
-            .with_context(|| format!("expected {screen} {tick} in draw archive, got {line}"))?;
-        // The archive predates the numbered file browser. Still compare
-        // the System slide into it and every frame on the other pages.
-        if !matches!(menu.page(), Page::Slots(_)) && expected != digest {
-            mismatched_ticks += 1;
-            first_mismatch.get_or_insert_with(|| format!(
-                "{destination:?} first differs at tick {tick} ({key}), expected {expected}, got {digest}"
-            ));
-        }
-        if tick == settled {
-            assert_eq!(menu.page(), destination, "{screen}, {:?}", menu.notice);
-            if destination == Page::Character {
-                assert_eq!(
-                    menu.ui.get("menu::main_state::selected", 0),
-                    selected_command
-                );
-            }
-            assert_eq!(key.as_str(), format!("menus/{screen}"));
-            assert!(observed.keys().any(|(_, _, material)| *material == FONT));
-        }
-        if let Some(command) = menu.take_command() {
-            assert_eq!(command, Command::ReadSlots, "{screen} at tick {tick}");
-            let mut directory = SlotDirectory::default();
-            directory.insert(0, fixture.saved_slot(100_000));
-            menu.slots = Some(directory.into());
-            menu.finish(None);
-        }
-    }
-    if let Some(first) = first_mismatch {
-        mismatches.push(format!("{first} ({mismatched_ticks} differing ticks)"));
-    }
-    if matches!(destination, Page::Slots(_)) {
-        assert_eq!(menu.ui.get("menu::popup_state::row", -1), 0);
-        assert_eq!(menu.ui.get("menu::slots_state::answer", -1), 0);
-    }
-    Ok(())
-}
-
 #[test]
 #[ignore = "requires cooked game assets, CPU only"]
 fn stock_menu_scripts_match_native_draw_batches() -> Result<()> {
     use Button::{Accept, Down};
     use Page::*;
-    let fixture = Fixture::load()?;
-    let art = fixture.artwork(&mut World::new())?;
+    let mut fixture = Fixture::load()?;
+    fixture.visit_locations();
+    let art = fixture.stage()?.art;
     let mut base = fixture.menu(Page::Main);
     base.at_save_point = true;
+    fixture.discover(&mut base, true)?;
     let progress = base.checkpoint.as_mut().unwrap().progress_mut();
-    let story =
-        symphonia_script::scenario::known_global_address(symphonia_constants::GlobalId::Story);
-    progress.script_globals[usize::from(story / 4)] = resonance_game::menu::unison::UNLOCK_STORY;
-    progress.event_records.insert(
-        0,
-        resonance_events::EventRecord {
-            value: 1,
-            extra: 0,
-            tick: 17,
-            level: None,
-            recorded_at: None,
-        },
-    );
-    let manual = fixture
-        .files
-        .document::<resonance_content::menu_data::TrainingManual>(
-            resonance_content::menu_data::MANUAL_PATH,
-        )?;
-    for chapter in &manual.chapters {
-        progress
-            .event_flags
-            .extend(chapter.topics.iter().map(|t| t.learned_flag));
-    }
+    menu_fixture::set_story(progress, resonance_game::menu::unison::UNLOCK_STORY);
+    progress.event_records.insert(0, fixture::record(17));
+    menu_fixture::learn_manual(progress, &fixture.resources.files)?;
     let party = &mut progress.party;
     party
         .items
-        .insert(fixture.data.ex_skills.gem_items[0].clone(), 1);
+        .insert(fixture.rules().ex_skills.gem_items[0].clone(), 1);
     party.grade_hundredths = 100_000;
-    party.travel.visited_locations = fixture.data.world_map.locations.keys().cloned().collect();
-    party.monsters.insert(
-        fixture
-            .library()
-            .native_key::<resonance_content::monster::Monster>(187)?,
-        resonance_events::party::MonsterKnowledge {
-            seen: true,
-            scanned: true,
-            ..Default::default()
-        },
-    );
     party.figurines.insert(
         fixture
+            .resources
             .files
             .catalogue::<resonance_content::figurine::Figurine>()?
             .key(0)?
@@ -216,17 +100,85 @@ fn stock_menu_scripts_match_native_draw_batches() -> Result<()> {
 
     let mut reference = include_str!("fixtures/menu-native-draw.sha256").lines();
     let mut mismatches = Vec::new();
-    let mut visit = |menu, presses: &[Button], page, screen: &str| {
-        compare(
-            &mut reference,
-            &mut mismatches,
-            &fixture,
-            &art,
-            menu,
-            presses,
-            page,
-            screen,
-        )
+    let mut visit = |mut menu: Menu,
+                     presses: &[Button],
+                     destination: Page,
+                     screen: &str|
+     -> Result<()> {
+        let mut frame = MenuFrame::default();
+        let mut animation = MenuAnimation::default();
+        let mut first_mismatch = None;
+        let mut mismatched_ticks = 0;
+        let selected_command = menu.ui.get("menu::main_state::selected", 0);
+        // Allow time for both the System slide and the incoming page to finish.
+        // Move the cursor after arrival so its retained trail is sampled too.
+        let settled = presses.len() + 34;
+        let actions: &[Button] = match destination {
+            Page::Slots(_) => &[Button::Accept, Button::Down],
+            Page::Synopsis => &[Button::Accept],
+            _ => &[Button::Down],
+        };
+        let trace = inputs(presses, 35).chain(inputs(actions, 15 - actions.len()));
+        for (tick, input) in trace.enumerate() {
+            menu.step(input);
+            if let Some(error) = menu.take_failure() {
+                return Err(error).with_context(|| format!("{screen} at tick {tick}"));
+            }
+            let key = menu.script_key().context("missing active screen")?;
+            assert_eq!(
+                key.as_str(),
+                menu.page().screen(),
+                "{screen} at tick {tick}"
+            );
+            frame.tick = menu.tick;
+            let (page, observed, trail) =
+                art.sample(Source::Title(Some(&menu)), frame, &animation)?;
+            frame.previous_page = page;
+            animation.trail = trail;
+            let digest = signature(&menu, &observed)?;
+            let line = reference.next().context("missing native draw reference")?;
+            let expected = line
+                .strip_prefix(&format!("{screen} {tick} "))
+                .with_context(|| format!("expected {screen} {tick} in draw archive, got {line}"))?;
+            // The archive predates the numbered file browser. Still compare
+            // the System slide into it and every frame on the other pages.
+            if !matches!(menu.page(), Page::Slots(_)) && expected != digest {
+                mismatched_ticks += 1;
+                first_mismatch.get_or_insert_with(|| format!(
+                "{destination:?} first differs at tick {tick} ({key}), expected {expected}, got {digest}"
+            ));
+            }
+            if tick == settled {
+                assert_eq!(menu.page(), destination, "{screen}, {:?}", menu.notice);
+                if destination == Page::Character {
+                    assert_eq!(
+                        menu.ui.get("menu::main_state::selected", 0),
+                        selected_command
+                    );
+                }
+                assert_eq!(key.as_str(), format!("menus/{screen}"));
+                assert!(test_support::uses(&observed, FONT));
+            }
+            if let Some(command) = menu.take_command() {
+                assert_eq!(command, Command::ReadSlots, "{screen} at tick {tick}");
+                menu_fixture::finish_slots(
+                    &mut menu,
+                    crate::menu_fixture::saved_slot(
+                        &fixture.party,
+                        100_000,
+                        ["Iselia", "The Chosen"],
+                    ),
+                );
+            }
+        }
+        if let Some(first) = first_mismatch {
+            mismatches.push(format!("{first} ({mismatched_ticks} differing ticks)"));
+        }
+        if matches!(destination, Page::Slots(_)) {
+            assert_eq!(menu.ui.get("menu::popup_state::row", -1), 0);
+            assert_eq!(menu.ui.get("menu::slots_state::answer", -1), 0);
+        }
+        Ok(())
     };
     visit(base.clone(), &[], Main, "main")?;
     let mut party = base.clone();

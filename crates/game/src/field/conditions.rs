@@ -6,11 +6,7 @@ const PUFF_HEIGHT: f32 = 150.;
 
 pub(super) fn step(world: &mut GameWorld, effect_tick: u32) -> Result<()> {
     world.paralysis = None;
-    if !world.input_enabled
-        || world.field_transition.is_some()
-        || world.world_transition.is_some()
-        || world.blocked_by_movie()
-    {
+    if !world.input_enabled || !super::scene_active(world) {
         return Ok(());
     }
     let (mut poisoned, mut severe, mut paralyzed) = (false, false, false);
@@ -37,7 +33,7 @@ pub(super) fn step(world: &mut GameWorld, effect_tick: u32) -> Result<()> {
     if !poisoned || !effect_tick.is_multiple_of(period) {
         return Ok(());
     }
-    let Some(actor) = world.actors.get(&world.controlled_actor) else {
+    let Some(actor) = super::player(world) else {
         return Ok(());
     };
     let mut position = actor.position;
@@ -48,6 +44,9 @@ pub(super) fn step(world: &mut GameWorld, effect_tick: u32) -> Result<()> {
     let size = (world.random() & 15) as f32 + if severe { 16. } else { 8. };
     let speed = (world.random() & 31) as f32 / 16. + 2.;
     let puff = BillboardEffect::poison(position, size, speed, world.tick);
-    world.emit_billboard(puff).map_err(anyhow::Error::msg)?;
+    world
+        .effects
+        .emit_billboard(puff)
+        .map_err(anyhow::Error::msg)?;
     Ok(())
 }

@@ -106,7 +106,7 @@ def cargo_packages(root, target):
                                        cwd=root, encoding="utf-8")
 
     # metadata supplies real manifest paths, including patched Git dependencies.
-    # tree selects the joint feature set without build, dev or proc-macro edges.
+    # Union the two separate release builds without build, dev or proc-macro edges.
     metadata = json.loads(cargo("metadata", "--format-version", "1", "--filter-platform", target))
     packages = {}
     for package in metadata["packages"]:
@@ -114,10 +114,11 @@ def cargo_packages(root, target):
         if key in packages:
             raise ValueError(f"ambiguous dependency: {key}")
         packages[key] = package
-    tree = cargo("tree", "--target", target, "-p", "resonance", "-p", "resonance-import-cli",
-                 "-p", "resonance-media-tools",
-                 "--edges", "normal,no-proc-macro", "--prefix", "none", "--color", "never")
-    keys = {tuple(line.split()[:2]) for line in tree.splitlines() if line}
+    keys = set()
+    for name in ("resonance", "resonance-importer"):
+        tree = cargo("tree", "--target", target, "-p", name, "--edges", "normal,no-proc-macro",
+                     "--prefix", "none", "--color", "never")
+        keys.update(tuple(line.split()[:2]) for line in tree.splitlines() if line)
     return [packages[key] for key in sorted(keys) if packages[key]["source"]]
 
 
@@ -203,7 +204,7 @@ def third_party_notices(root, platform):
 
     notices[read(root / "crates/presentation/src/anti_aliasing/LICENSE-SMAA")].append(
         "Bevy 0.19.1 SMAA shader and lookup tables")
-    notices[read(directories["bevy_core_pipeline"] / "LICENSE-MIT")].append(
+    notices[read(directories["bevy"] / "LICENSE-MIT")].append(
         "Bevy 0.20.1 fullscreen triangle shader [MIT]")
     notices[read(root / "resources/input-prompts/License.txt")].append("Kenney Input Prompts")
     notices[read(root / "crates/media/plmpeg/NOTICE.md")].append(

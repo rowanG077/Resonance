@@ -1,77 +1,46 @@
 use super::*;
+use crate::Required;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(sparse, strict)]
 pub struct Initial {
+    #[required]
     pub costume: crate::costumes::Key,
+    #[required]
     pub title: crate::titles::Key,
     #[serde(default)]
     pub titles: std::collections::BTreeSet<crate::titles::Key>,
+    #[required]
     pub stats: BTreeMap<Statistic, f64>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub equipment: BTreeMap<Slot, crate::items::Key>,
-    #[serde(default = "one", skip_serializing_if = "is_one")]
+    #[initial(1)]
     pub level: u8,
-    #[serde(default = "luck", skip_serializing_if = "default_luck")]
+    #[initial(50)]
     pub luck: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub experience: u32,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub affinity: i32,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub overlimit: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub technique_balance: i8,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub techniques: Vec<crate::arte::document::Key>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shortcuts: BTreeMap<Direction, crate::arte::document::Key>,
     /// Named recipes from game/cooking.json; only nonzero mastery is stored.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cooking: BTreeMap<crate::cooking::Key, u8>,
     /// Physical gem slots 1 through 4.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ex_gems: BTreeMap<u8, Gem>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compound_ex_skills: Vec<crate::ex_skills::Key>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_compound_ex_skills: Vec<crate::ex_skills::Key>,
 }
-fn one() -> u8 {
-    1
-}
-fn is_one(v: &u8) -> bool {
-    *v == 1
-}
-fn luck() -> u8 {
-    50
-}
-fn default_luck(v: &u8) -> bool {
-    *v == 50
-}
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum Direction {
-    Neutral,
-    Up,
-    Down,
-    Side,
+asset_choices! {
+    #[derive(PartialOrd, Ord)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Direction {
+        Neutral,
+        Up,
+        Down,
+        Side,
+    }
 }
 impl Direction {
-    pub const ALL: [Self; 4] = [Self::Neutral, Self::Up, Self::Down, Self::Side];
-
     pub fn from_index(index: usize) -> Result<Self> {
         Self::ALL
             .get(index)
@@ -96,11 +65,9 @@ impl Direction {
         }
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Gem {
     pub level: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill: Option<crate::ex_skills::Key>,
 }
 
@@ -114,51 +81,29 @@ impl Initial {
                 32767,
             )?;
         }
-        let mut equipment = std::array::from_fn(|_| None);
-        for (slot, key) in &self.equipment {
-            equipment[*slot as usize] = Some(key.clone());
-        }
-        let mut shortcuts = std::array::from_fn(|_| None);
-        for (direction, key) in &self.shortcuts {
-            shortcuts[*direction as usize] = Some(key.clone());
-        }
-        let (mut ex_gems, mut ex_skills) = ([0; 4], std::array::from_fn(|_| None));
-        for (slot, gem) in &self.ex_gems {
-            ensure!(
-                (1..=4).contains(slot),
-                "EX gem slots are numbered 1 through 4"
-            );
-            ex_gems[usize::from(*slot - 1)] = gem.level;
-            ex_skills[usize::from(*slot - 1)] = gem.skill.clone();
-        }
-        let mut titles = self.titles.clone();
-        titles.insert(self.title.clone());
+        self.ex_gems
+            .keys()
+            .all(|slot| (1..=4).contains(slot))
+            .require("EX gem slots are numbered 1 through 4")?;
+        let mut initial = self.clone();
+        initial.titles.insert(self.title.clone());
         Ok(CharacterDefinition {
-            costume: self.costume.clone(),
-            title: self.title.clone(),
-            titles,
+            initial,
             base_stats: stats,
-            equipment,
-            shortcuts,
-            cooking: self.cooking.clone(),
-            ex_gems,
-            ex_skills,
-            level: self.level,
-            luck: self.luck,
-            experience: self.experience,
-            affinity: self.affinity,
-            overlimit: self.overlimit,
-            technique_balance: self.technique_balance,
-            techniques: self.techniques.iter().cloned().collect(),
-            compound_ex_skills: self.compound_ex_skills.iter().cloned().collect(),
-            recent_compound_ex_skills: self.recent_compound_ex_skills.iter().cloned().collect(),
-            allowed_techniques: vec![],
-            level_techniques: BTreeMap::new(),
-            growth: std::array::from_fn(|_| StatGrowth {
-                base: 0,
-                random: 0,
-                title_bonus: 0,
-            }),
+            growth: Default::default(),
+            allowed_techniques: Default::default(),
         })
+    }
+
+    pub fn equipment(&self) -> [Option<crate::items::Key>; 6] {
+        Slot::ALL.map(|slot| self.equipment.get(&slot).cloned())
+    }
+
+    pub fn shortcuts(&self) -> [Option<crate::arte::document::Key>; 4] {
+        Direction::ALL.map(|slot| self.shortcuts.get(&slot).cloned())
+    }
+
+    pub fn gem_slots(&self) -> [Option<&Gem>; 4] {
+        [1, 2, 3, 4].map(|slot| self.ex_gems.get(&slot))
     }
 }

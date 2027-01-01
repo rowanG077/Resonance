@@ -1,5 +1,5 @@
 //! KTX2 files carry their dimensions, color space and mip levels together.
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use bevy::{
     asset::{
         AssetLoader, ErasedAssetLoader, LoadContext,
@@ -8,6 +8,7 @@ use bevy::{
     image::{CompressedImageFormatSupport, CompressedImageFormats, ImageLoaderSettings, ImageType},
     prelude::*,
 };
+use resonance_content::Required;
 use std::{path::Path, sync::LazyLock};
 #[cfg(test)]
 mod tests;
@@ -113,8 +114,8 @@ pub(super) fn decode(
     formats: CompressedImageFormats,
     bytes: Vec<u8>,
 ) -> Result<Image> {
-    use resonance_asset_writer::{gpu, ktx2::Format};
-    ensure!(is_texture(path), "textures must use KTX2: {path}");
+    use resonance_formats::{gpu, ktx2::Format};
+    is_texture(path).require_with(|| format!("textures must use KTX2: {path}"))?;
     let format = gpu::upload_format(&bytes, formats.contains(CompressedImageFormats::BC))?;
     let srgb = matches!(format, Format::BC7_SRGB_BLOCK | Format::R8G8B8A8_SRGB);
     let bytes = if matches!(format, Format::R8G8B8A8_UNORM | Format::R8G8B8A8_SRGB)

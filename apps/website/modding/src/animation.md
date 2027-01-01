@@ -32,38 +32,41 @@ under your mod root. To publish several clips in one GLB, use a
 
 | What triggers the motion | Where to look |
 | --- | --- |
-| A field actor walking or idling | Follow `actors.jsonc` to the model's `model.jsonc`. Look in the part's `clips` or `shared.clips`. |
-| An imported cutscene | Check `local_animations` in the field's `actors.jsonc`, then `bindings/animations.jsonc` and `bindings/animation-targets.jsonc` for shared banks. |
-| A battle stance | In `battle/party/<character>/<costume>/party.jsonc`, find the `animations` group containing the part. Each part belongs to at most one group. |
+| A field actor walking or idling | Follow `actors.jsonc` to the model's `model.jsonc`. Look in the part's `clips`. |
+| An imported cutscene | Check `local_animations` in the field's `actors.jsonc`, then the shared banks in `bindings/animations.jsonc`. |
+| A battle stance | In `battle/party/<character>/<costume>/party.jsonc`, look in each part’s `clips`. Update the body and outline together when they share a motion. |
 | An authored attack | Look up the event's `pose.clip` in the action's `motions` map. Check for a [reference pose](#reference-relative-attacks) before editing. |
 
-A clip row assigns a `motion` to `slots` and optionally to specific `banks`.
+A clip row assigns one `motion` to a `resource_slot`. Include
+`animation_resource` for a specific bank. To reuse a motion, add rows for
+the other slots or banks with the same motion path.
 Keep the first choice for automatic playback and avoid duplicate requests
 on the same part. Slot numbers are local. Nobleman Lloyd's field idle is
 slot 12 while his default battle idle is slot 0.
 
 ## Follow a shared field animation
 
-In `bindings/animations.jsonc`, each bank has a `name` that fields can
-select in `actors.jsonc`. Give the bank a `motion` (a GLB path or a named
-clip) or a `resource` (another bank's numeric ID). A name alone never
-selects a file.
+In `bindings/animations.jsonc`, give each bank a unique `name` that
+fields can select in `actors.jsonc`. The bank's `source` points to a
+`motion` (a GLB path or a named clip) or a `resource` (another bank's
+numeric ID).
 
 ```json
 {
-  "77": {"name": "orchard/greeting", "motion": "orchard/motions#wave"},
-  "78": {"name": "orchard/farewell", "resource": 77}
+  "banks": {
+    "77": {"name": "orchard/greeting", "source": {"motion": "orchard/motions#wave"}},
+    "78": {"name": "orchard/farewell", "source": {"resource": 77}}
+  }
 }
 ```
 
-Bank `78` uses bank `77`'s motion and tracks. An alias chain must end
-at a bank with a motion. Look up the requested ID (`78` here) in
-`bindings/animation-targets.jsonc` for actor and part overrides.
+Bank `78` uses bank `77`'s source motion and tracks. An alias chain must
+end at a bank with a motion. The `bindings` array on the requested bank
+(`78` here) selects actor and part overrides.
 
 **Check the receiving actor.** In `fields/iselia-0340/scenario.sym`,
 Colette plays `LloydMotionA009`. Look for `characters/lloyd/motion-a009`
-in the animation bindings, then find bank `196656` in the Steam target
-table. Colette's row selects a different motion from Lloyd's.
+under `banks` and inspect the `bindings` array for ID `196656`. Colette's row selects a different motion from Lloyd's.
 
 ```json
 {
@@ -142,8 +145,9 @@ directly regardless of node order. Supply exceptions in the binding's
 {"joints":{"hips":"mo6-hips","cape":null}}
 ```
 
-Here `hips` reads `mo6-hips` and `cape` stays unanimated. Shared bank
-targets can name a reusable `joint_map` in the target table. Unmatched
+Here `hips` reads `mo6-hips` and `cape` stays unanimated. A field
+binding can also set `joints` to a string naming an entry in the
+`joint_maps` object of `bindings/animations.jsonc`. Unmatched
 joints and missing channels keep the model's rest values in a standalone
 clip. Changing the editing rig's rest pose alone leaves the model unchanged.
 
@@ -153,8 +157,10 @@ clip. Changing the editing rig's rest pose alone leaves the model unchanged.
   The game controls playback speed, pauses, loops and events.
 - Importers sample curved motion into linear and stepped keys. Check
   custom cubic curves after reimporting because Blender can replace
-  tangents with automatic handles. If editing a GLB directly, check for
-  shared samplers and output accessors before changing a single joint.
+  tangents with automatic handles. Joints in a clip can share a sampler,
+  and clips in a file can share time and value accessors. Export a single
+  clip to edit it in isolation. When editing a GLB directly, check which
+  joints use an array before changing it.
 - Some transforms use two helper nodes whose combined motion preserves
   shear, reflections or zero scales. Keep both. Their transforms use
   [standard glTF animation](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#animations).
@@ -195,11 +201,11 @@ with idle (slot 0). Guard selects hair, cape and shoulder cloth through
 (default 0). Field actors, model previews and battle bodies honor this
 selection. Battle equipment uses ordinary attraction.
 
-Find the chain by name in the part's `secondary_motion` or the model's
-shared list. Its `joints` run from the root to a terminal guide.
-`gravity` and `damping` each take one value or one per joint, including
-the guide. Negative damping reverses velocity feedback. Check
-`preserve_rotation`, `lock_rotation_x`, `lock_rotation_y` and any
+Find the chain by name in the part's `secondary_motion`. Its `joints` run
+from the root to a terminal guide. Each joint has a `node` matching a GLB
+joint name, plus `gravity` and `damping`, including on the guide.
+Negative damping reverses velocity feedback. Check `preserve_rotation`,
+`rotation_locks` (a pair of booleans in X, Y order) and any
 `collision_plane` with its anchor, normal, offset and strength. Set
 `"enabled":false` to compare the motion without simulating a chain.
 If you rename it, update each `pose_chains` selection too.

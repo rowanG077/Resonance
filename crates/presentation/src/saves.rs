@@ -1,38 +1,40 @@
 //! Player save menus, shared checkpoint diagnostics, and scene restoration.
-mod fixture;
-mod harness;
-mod menu;
+pub(super) mod fixture;
+pub(crate) mod menu;
 mod menu_probe;
 mod overworld_test;
 mod replay;
 pub(crate) mod thumbnail;
 pub use fixture::prepare_checkpoint_fixture;
 pub use overworld_test::{prepare_overworld_test_fixture, run_overworld_field_probe};
-#[cfg(test)]
-pub(crate) use replay::assert_checkpoint;
-pub use replay::{
-    CheckpointRecordingOptions, CheckpointReplay, record_battle, record_checkpoint,
-    record_checkpoint_window, record_new_game,
-};
+pub use replay::{CheckpointRecordingOptions, CheckpointReplay};
 pub(crate) use replay::{
-    Event as ScenarioEvent, ScenarioInput, Step as ScenarioStep, capture_image,
-    install_benchmark_replay, record_app, recording_scene, scenario_consumed,
+    Destination, Event as ScenarioEvent, Recording, ScenarioInput, Step as ScenarioStep, encounter,
+    install_benchmark_replay, scenario_consumed,
 };
+#[cfg(test)]
+pub(crate) use replay::{assert_checkpoint, screenshot_held};
 pub(super) mod title;
-mod title_probe;
 use super::{field_view, loading, new_game};
-use anyhow::{Context as ContextExt, Result, ensure};
+use crate::prelude::*;
+use anyhow::{Context as ContextExt, Result};
 use bevy::prelude::*;
-pub use menu_probe::run_menu_probe;
+pub use menu_probe::{run_menu_probe, run_title_load_probe};
+use resonance_formats::save::{Header, SlotId, Store};
 use resonance_game::field::FieldCheckpoint;
-use resonance_persistence::{Header, SlotId, Store};
-use std::{
-    path::PathBuf,
-    time::{Instant, SystemTime, UNIX_EPOCH},
-};
-pub use title_probe::run_title_load_probe;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) use resonance_game::Checkpoint as SceneCheckpoint;
+
+/// Replays use the same fixed UTC date as the script oracle. Live scripts
+/// consult wall time only when writing a new synopsis record.
+pub(super) fn calendar_time(world: &World) -> Option<i64> {
+    (world.contains_resource::<ScenarioInput>()
+        || world
+            .get_resource::<crate::RunOptions>()
+            .is_some_and(|options| options.replay.is_some()))
+    .then_some(946_684_800)
+}
 
 #[derive(Default, Clone)]
 pub struct SaveOptions {
@@ -49,15 +51,15 @@ pub(super) fn install(app: &mut App, options: &SaveOptions, user_config: bool) -
     let directory = options
         .directory
         .clone()
-        .map_or_else(resonance_persistence::default_directory, Ok)?;
+        .map_or_else(resonance_formats::save::default_directory, Ok)?;
     info!(
         "Save directory: {}; initial save: {:?}",
         directory.display(),
         options.load
     );
     if let Some(path) = &options.load {
-        app.insert_resource(new_game::Request(Some(
-            resonance_persistence::read_bounded(path)
+        app.insert_resource(new_game::Request::Start(Some(
+            resonance_formats::save::read_bounded(path)
                 .with_context(|| format!("reading startup save {}", path.display()))?,
         )));
     }
@@ -93,32 +95,20 @@ pub(super) fn checkpoint(world: &mut World) -> Result<FieldCheckpoint> {
 }
 
 fn scene_checkpoint(world: &mut World) -> Result<SceneCheckpoint> {
-    ensure!(
-        !world.resource::<Time<Virtual>>().is_paused(),
-        "checkpoint unavailable while the game is paused"
-    );
-    ensure!(
-        scene_prepared(world),
-        "checkpoint unavailable while preparing the scene"
-    );
-    ensure!(
-        !world.resource::<super::movie::Playback>().active,
-        "checkpoint unavailable during a movie"
-    );
+    (!world.resource::<Time<Virtual>>().is_paused())
+        .require("checkpoint unavailable while the game is paused")?;
+    scene_prepared(world).require("checkpoint unavailable while preparing the scene")?;
+    (!world.resource::<super::movie::Playback>().active)
+        .require("checkpoint unavailable during a movie")?;
     let session = world
         .get_resource::<new_game::Session>()
         .context("checkpoint requires an active scene")?;
-    ensure!(
-        !session.media_preparing()
-            && !world.contains_resource::<crate::overworld::warm::Candidate>(),
-        "checkpoint unavailable during media preparation"
-    );
+    (!session.media_preparing()).require("checkpoint unavailable during media preparation")?;
     match &session.scene {
         new_game::Scene::Field(field) => {
-            ensure!(
-                session.ready_for_field,
-                "checkpoint unavailable during a scene presentation"
-            );
+            session
+                .ready_for_field
+                .require("checkpoint unavailable during a scene presentation")?;
             field.session.checkpoint().map(SceneCheckpoint::Field)
         }
         new_game::Scene::World(scene, _) => scene.session.checkpoint().map(SceneCheckpoint::World),
@@ -126,10 +116,8 @@ fn scene_checkpoint(world: &mut World) -> Result<SceneCheckpoint> {
 }
 
 pub(crate) fn scene_prepared(world: &mut World) -> bool {
-    !world.contains_resource::<loading::Pending>()
+    !world.contains_resource::<new_game::Request>()
         && !world.contains_resource::<crate::language::Pending>()
-        && !world.contains_resource::<loading::FieldPending>()
-        && !world.contains_resource::<loading::WorldPending>()
         && world
             .resource::<loading::Resident>()
             .active
@@ -141,7 +129,7 @@ pub(super) fn reset_scene(world: &mut World) {
     crate::config::restore(world);
     world.remove_resource::<new_game::TransitionFailure>();
     let files = world.resource::<new_game::Session>().files();
-    *world.resource::<loading::Resident>().files.write().unwrap() = Some(files);
+    world.resource::<loading::Resident>().files.install(files);
     // Resetting actors creates fresh material bindings even on the same map.
     // Retain prepared assets, but require a new opening-frame GPU submission.
     world
@@ -154,24 +142,6 @@ pub(super) fn reset_scene(world: &mut World) {
 
 /// Every save loader commits through the same scene installation.
 pub(crate) fn install_loaded(world: &mut World, candidate: new_game::Session) {
-    if candidate.overworld().is_some() {
-        if let Err(error) = crate::overworld::warm::Candidate::begin(
-            world,
-            candidate,
-            crate::overworld::warm::Commit::Loaded,
-        ) {
-            load_failed(world, error);
-        }
-        return;
-    }
-    install_loaded_ready(world, candidate);
-}
-
-pub(crate) fn load_failed(world: &mut World, error: anyhow::Error) {
-    menu::failed(world, error);
-}
-
-pub(crate) fn install_loaded_ready(world: &mut World, candidate: new_game::Session) {
     crate::game_over::loaded(world);
     if let Some(mut session) = world.get_resource_mut::<new_game::Session>() {
         session.replace_loaded(candidate);

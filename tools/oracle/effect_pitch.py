@@ -780,7 +780,7 @@ def retained_lifetime_contracts(trace, banks, excluded=()):
         template, slot = declaration["template"], declaration["binding"]["slot"]
         state = template["state"]
         geometry = state["geometry"].get("Size")
-        if geometry is None or str(slot) not in bank["metadata"]["art"]["models"]:
+        if geometry is None or str(slot) not in (bank["metadata"]["art"] or {}).get("models", {}):
             continue
         starts = [e for e in trace["events"] if e["kind"] == "program_started"
                   and e["owner"] == owner and e["bank"] == signature]
@@ -817,6 +817,8 @@ def retained_lifetime_contracts(trace, banks, excluded=()):
                                  or (birth["velocity_spread"].get("angles") == [90., 0., 0.]
                                      and birth["velocity_spread"].get("angle_jitter") == 360))
                             and birth.get("velocity", [None]*3)[::2] == [None, None]
+                            and not any(isinstance(field, list) for channel in ("size", "offset", "velocity")
+                                        for field in birth.get(channel, ()))
                             for birth in births)):
                 kind = "ballistic_particles"
             if kind is not None:

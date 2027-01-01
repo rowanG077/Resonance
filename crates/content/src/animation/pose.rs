@@ -1,6 +1,6 @@
 //! Sparse channels and affine keys keep their native mode through a cross-fade.
-use super::{Matrix, Motion, Skeleton, Track, Transform};
-use anyhow::Result;
+use super::{Matrix, Motion, Skeleton, Track, Transform, TransformChannels};
+use crate::prelude::*;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LocalPose {
@@ -11,7 +11,7 @@ pub enum LocalPose {
 impl LocalPose {
     /// Bitwise equality, under which a pose computed from equal values gives
     /// equal results: unlike `==`, 0.0 and -0.0 differ and NaN equals itself.
-    pub fn same_bits(&self, other: &Self) -> bool {
+    fn same_bits(&self, other: &Self) -> bool {
         fn bits<const N: usize>(a: &[f32; N], b: &[f32; N]) -> bool {
             a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
         }
@@ -56,24 +56,47 @@ impl std::ops::Deref for Palette {
 
 impl Palette {
     pub fn new(skeleton: &Skeleton, local: Vec<LocalPose>) -> Result<Self> {
-        let matrices: Vec<_> = local.iter().map(|p| p.matrix()).collect();
-        let global = skeleton.global_matrices(&matrices)?;
+        (local.len() == skeleton.bones.len()).require("pose bone count differs from skeleton")?;
+        let joints: Vec<_> = skeleton
+            .bones
+            .iter()
+            .zip(local)
+            .map(|(bone, local)| JointPose {
+                parent: bone.parent.map(usize::from),
+                secondary: None,
+                local: bone.in_parent(local),
+            })
+            .collect();
+        let mut global = vec![Matrix::default(); joints.len()];
+        skeleton.walk(
+            |_| Ok(()),
+            |i, parent| {
+                let local = joints[i].local.matrix();
+                global[i] = parent.map_or(local, |p| super::multiply(global[p], local));
+            },
+        )?;
         Ok(Self {
             hidden: Vec::new(),
-            joints: skeleton
-                .bones
-                .iter()
-                .zip(local)
-                .map(|(bone, local)| JointPose {
-                    parent: bone.parent.map(usize::from),
-                    secondary: None,
-                    local: bone.parent_transform.map_or(local, |parent| {
-                        LocalPose::Affine(super::multiply(parent, local.matrix()))
-                    }),
-                })
-                .collect(),
+            joints,
             global,
         })
+    }
+
+    /// Compare a fresh authored pose with an unmodified palette, including
+    /// static editor groups between a joint and its parent.
+    pub fn matches(&self, skeleton: &Skeleton, local: &[LocalPose], hidden: &[usize]) -> bool {
+        self.hidden == hidden
+            && self.joints.len() == local.len()
+            && self.joints.len() == skeleton.bones.len()
+            && self
+                .joints
+                .iter()
+                .zip(skeleton.bones.iter())
+                .zip(local)
+                .all(|((joint, bone), &value)| {
+                    joint.parent == bone.parent.map(usize::from)
+                        && joint.local.same_bits(&bone.in_parent(value))
+                })
     }
 
     pub fn with_hidden(mut self, hidden: Vec<usize>) -> Self {
@@ -93,6 +116,19 @@ impl Palette {
             cursor = self.joints.get(index).and_then(|joint| joint.parent);
         }
         false
+    }
+
+    /// Resolve a motion directly to its drawable palette, retaining hidden joints.
+    pub fn sample(skeleton: &Skeleton, motion: &Motion, frame: f32) -> Result<Self> {
+        Self::from_bones(skeleton, sample(skeleton, motion, frame)?)
+    }
+
+    pub fn from_bones(
+        skeleton: &Skeleton,
+        bones: impl IntoIterator<Item = BonePose>,
+    ) -> Result<Self> {
+        let (values, hidden) = targets(bones);
+        Ok(Self::new(skeleton, values)?.with_hidden(hidden))
     }
 
     pub fn bind(skeleton: &Skeleton) -> Result<Self> {
@@ -139,14 +175,7 @@ impl Palette {
 pub struct BonePose {
     hidden: bool,
     value: LocalPose,
-    authored: Option<Channels>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Channels {
-    scale: bool,
-    rotation: bool,
-    translation: bool,
+    authored: Option<TransformChannels>,
 }
 
 pub fn sample(skeleton: &Skeleton, motion: &Motion, frame: f32) -> Result<Vec<BonePose>> {
@@ -167,20 +196,23 @@ pub fn sample(skeleton: &Skeleton, motion: &Motion, frame: f32) -> Result<Vec<Bo
     Ok(poses)
 }
 
+impl Track {
+    /// Resolve the transform independently of the discrete visibility track.
+    pub fn sample_pose(&self, frame: f32, bind: Transform) -> Result<LocalPose> {
+        if self.is_affine() {
+            Ok(LocalPose::Affine(self.sample_matrix(frame, bind)?))
+        } else {
+            Ok(LocalPose::Trs(self.sample(frame, bind)?))
+        }
+    }
+}
+
 /// Sample only authored channels. Callers may retain the unwritten channels
 /// from their last displayed pose before starting a new cross-fade.
 pub fn sample_bone(bind: Transform, track: Option<&Track>, frame: f32) -> Result<BonePose> {
-    let authored = track.map(|track| {
-        let channels = track.channels().0;
-        Channels {
-            scale: channels & 1 != 0,
-            rotation: channels & 4 != 0,
-            translation: channels & 8 != 0,
-        }
-    });
+    let authored = track.map(Track::channels);
     let value = match track {
-        Some(track) if track.is_affine() => LocalPose::Affine(track.sample_matrix(frame, bind)?),
-        Some(track) => LocalPose::Trs(track.sample(frame, bind)?),
+        Some(track) => track.sample_pose(frame, bind)?,
         None => LocalPose::Trs(bind),
     };
     Ok(BonePose {
@@ -217,6 +249,21 @@ impl LocalPose {
         }
     }
 
+    /// Return the original translation before suppressing axes used for placement.
+    pub fn suppress_translation(&mut self, axes: [bool; 3]) -> [f32; 3] {
+        let translation: &mut [f32; 3] = match self {
+            Self::Trs(transform) => &mut transform.translation,
+            Self::Affine(matrix) => (&mut matrix[3][..3]).try_into().unwrap(),
+        };
+        let original = *translation;
+        for (value, suppress) in translation.iter_mut().zip(axes) {
+            if suppress {
+                *value = 0.;
+            }
+        }
+        original
+    }
+
     /// Set axis lengths, retaining affine axis directions (including shear).
     /// A collapsed axis has no direction until a new authored pose supplies one.
     pub fn with_scale(self, scale: [f32; 3]) -> Self {
@@ -251,12 +298,20 @@ impl LocalPose {
     }
 }
 
-pub fn hidden_joints(local: &[BonePose]) -> Vec<usize> {
-    local
-        .iter()
+/// Extract display channels and their visibility in one joint-order pass.
+pub fn targets(local: impl IntoIterator<Item = BonePose>) -> (Vec<LocalPose>, Vec<usize>) {
+    let mut hidden = Vec::new();
+    let values = local
+        .into_iter()
         .enumerate()
-        .filter_map(|(i, pose)| pose.hidden.then_some(i))
-        .collect()
+        .map(|(index, bone)| {
+            if bone.hidden {
+                hidden.push(index);
+            }
+            bone.value
+        })
+        .collect();
+    (values, hidden)
 }
 
 impl BonePose {
@@ -271,11 +326,7 @@ impl BonePose {
         Self {
             value,
             hidden: false,
-            authored: Some(Channels {
-                scale: true,
-                rotation: true,
-                translation: true,
-            }),
+            authored: Some(TransformChannels(1 | 4 | 8)),
         }
     }
 
@@ -298,23 +349,23 @@ impl BonePose {
         };
         match (&mut self.value, previous.value) {
             (LocalPose::Trs(value), LocalPose::Trs(from)) => {
-                if !authored.scale {
+                if !authored.scale() {
                     value.scale = from.scale;
                 }
-                if !authored.translation {
+                if !authored.translation() {
                     value.translation = from.translation;
                 }
-                if !authored.rotation {
+                if !authored.rotation() {
                     value.rotation = from.rotation;
                 }
             }
             (LocalPose::Trs(value), LocalPose::Affine(mut from)) => {
-                if !authored.scale && !authored.rotation {
-                    if authored.translation {
+                if !authored.scale() && !authored.rotation() {
+                    if authored.translation() {
                         from[3][..3].copy_from_slice(&value.translation);
                     }
                     self.value = LocalPose::Affine(from);
-                } else if !authored.translation {
+                } else if !authored.translation() {
                     // Explicit basis channels select TRS without decomposing shear;
                     // translation is independent and can still be retained exactly.
                     value.translation.copy_from_slice(&from[3][..3]);
@@ -340,45 +391,27 @@ impl BonePose {
             LocalPose::Affine(matrix) => matrix[3][..3].try_into().unwrap(),
         }
     }
-    pub fn suppress_translation(&mut self, axes: [bool; 3]) {
-        let translation = match &mut self.value {
-            LocalPose::Trs(transform) => transform.translation.as_mut_slice(),
-            LocalPose::Affine(matrix) => &mut matrix[3][..3],
-        };
-        for (value, suppress) in translation.iter_mut().zip(axes) {
-            if suppress {
-                *value = 0.;
-            }
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::animation::{Bone, Channel, Interpolation, Track, transform_point};
-
-    fn rest() -> Bone {
-        Bone {
-            name: "root".into(),
-            parent: None,
-            parent_transform: None,
-            shadow_bounds: true,
-            bind: Transform::default(),
-        }
+    use crate::animation::{
+        Interpolation::{Linear, Step},
+        NodeTrack,
+        fixture::{clip, keys},
+        transform_point,
+    };
+    fn hierarchy() -> Skeleton {
+        let mut skeleton = Skeleton::roots(["root", "child"]);
+        skeleton.bones_mut()[1].parent = Some(0);
+        skeleton
     }
 
     #[test]
     fn appending_palettes_rebases_parents_and_cloth_pins() -> Result<()> {
-        let skeleton = Skeleton {
-            bones: vec![
-                rest(),
-                Bone {
-                    parent: Some(0),
-                    ..rest()
-                },
-            ],
-        };
+        let mut skeleton = hierarchy();
+        skeleton.bones_mut()[1].name = "root".into();
         let mut palette = Palette::bind(&skeleton)?;
         palette.joints[1].secondary = Some(0);
         palette.global[1][3][0] = 4.;
@@ -390,71 +423,36 @@ mod tests {
     }
 
     fn rotation_pose(step: bool, degrees: f32) -> BonePose {
-        let mut node = crate::animation::NodeTrack::new(Transform::default());
-        node.rotation = Some(Channel {
-            interpolation: if step {
-                Interpolation::Step
-            } else {
-                Interpolation::Linear
-            },
-            times: vec![0., 1. / 30.],
-            values: vec![glam::Quat::from_rotation_z(degrees.to_radians()).to_array(); 2],
-        });
-        sample(
-            &Skeleton {
-                bones: vec![rest()],
-            },
-            &Motion {
-                duration_frames: 1.,
-                tracks: vec![Track {
-                    bone: 0,
-                    nodes: vec![node.into()],
-                }],
-            },
-            0.,
-        )
-        .unwrap()[0]
+        let mode = if step { Step } else { Linear };
+        let turn = glam::Quat::from_rotation_z(degrees.to_radians()).to_array();
+        let mut node = NodeTrack::default();
+        node.rotation = Some(keys(mode, [0., 1. / 30.], [turn; 2]));
+        sample(&Skeleton::single("root"), &clip(1., [node]), 0.).unwrap()[0]
     }
 
     #[test]
     fn fractional_pose_blends_before_composing_scaled_parents() -> Result<()> {
-        let skeleton = Skeleton {
-            bones: vec![
-                Bone {
-                    bind: Transform {
-                        scale: [2.; 3],
-                        ..Default::default()
-                    },
-                    ..rest()
-                },
-                Bone {
-                    name: "child".into(),
-                    parent: Some(0),
-                    bind: Transform {
-                        translation: [3., 0., 0.],
-                        ..Default::default()
-                    },
-                    ..rest()
-                },
-            ],
-        };
-        let mut node = crate::animation::NodeTrack::new(Transform::default());
-        node.translation = Some(Channel {
-            interpolation: Interpolation::Linear,
-            times: vec![0., 2. / 30.],
-            values: vec![[0.; 3], [8., 0., 0.]],
-        });
-        let motion = Motion {
-            duration_frames: 2.,
-            tracks: vec![Track {
-                bone: 0,
-                nodes: vec![node.into()],
+        let mut skeleton = hierarchy();
+        skeleton.bones_mut()[0].bind.scale = [2.; 3];
+        skeleton.bones_mut()[1].bind.translation = [3., 0., 0.];
+        let movement = keys(Linear, [0., 2. / 30.], [[0.; 3], [8., 0., 0.]]);
+        let motion = clip(
+            2.,
+            [NodeTrack {
+                translation: Some(movement),
+                ..Default::default()
             }],
-        };
-        let pose = skeleton.sample(&motion, 0.25)?;
-        assert_eq!(pose.point(1, [1., 0., 0.])?, [9., 0., 0.]);
-        let blend = skeleton.blend(&skeleton.bind_pose()?, &pose, 0.5)?;
-        assert_eq!(blend.point(1, [1., 0., 0.])?, [8.5, 0., 0.]);
+        );
+        let pose = Palette::sample(&skeleton, &motion, 0.25)?;
+        let point = |pose: &Palette| transform_point(pose[1], [1., 0., 0.]);
+        assert_eq!(point(&pose), [9., 0., 0.]);
+        let local = skeleton
+            .bones
+            .iter()
+            .zip(pose.joints)
+            .map(|(bone, joint)| LocalPose::Trs(bone.bind).mix(joint.local, 0.5))
+            .collect();
+        assert_eq!(point(&Palette::new(&skeleton, local)?), [8.5, 0., 0.]);
         Ok(())
     }
 
@@ -491,16 +489,14 @@ mod tests {
         let mut affine = BonePose {
             hidden: false,
             value: LocalPose::Affine(matrix),
-            authored: Some(Channels {
-                scale: false,
-                rotation: false,
-                translation: false,
-            }),
+            authored: Some(TransformChannels::default()),
         };
-        assert_eq!(affine.translation(), [10., 20., 30.]);
-        affine.suppress_translation([false, true, false]);
-        assert_eq!(affine.translation(), [10., 0., 30.]);
-        assert_eq!(&affine.matrix()[..3], &matrix[..3]);
+        crate::observe!(
+            affine.translation() => [10., 20., 30.],
+            affine.value.suppress_translation([false, true, false]) => [10., 20., 30.],
+            affine.translation() => [10., 0., 30.],
+            &affine.matrix()[..3] => &matrix[..3],
+        );
         let from = rotation_pose(false, 0.);
         assert_eq!(from.mix(affine, 0.).matrix(), from.matrix());
         let mixed = from.mix(affine, 0.5);
@@ -527,11 +523,7 @@ mod tests {
                 [0., 0., 1., 0.],
                 [0., 0., 0., 1.],
             ]),
-            authored: Some(Channels {
-                scale: false,
-                rotation: false,
-                translation: false,
-            }),
+            authored: Some(TransformChannels::default()),
         };
         for weight in [0., 0.25, 0.5, 0.75, 1.] {
             let matrix = from.mix(to, weight).matrix();

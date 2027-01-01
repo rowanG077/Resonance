@@ -26,19 +26,10 @@ Run `./resonance mod init workshop/smith`, then create
 Each number in `ingredients` is a positive quantity. The number in a
 vendor's `recipes` map has a different purpose. It sets where the offer
 appears. Save this patch as
-`workshop/smith/crafting/vendors/altessa-s-shop/vendor.patch.sym`.
+`workshop/smith/crafting/vendors/altessa-s-shop/vendor.patch.jsonc`.
 
-```text
-script assets;
-use assets::CraftingVendor;
-use std;
-
-pub fn patch(original: CraftingVendor) -> CraftingVendor {
-    let mut vendor = original;
-    vendor.recipes = std::map::insert(
-        vendor.recipes, "crafting/recipes/smith/brass-ring", 5000);
-    return vendor;
-}
+```json
+{ "recipes": { "crafting/recipes/smith/brass-ring": 5000 } }
 ```
 
 ```sh
@@ -69,13 +60,19 @@ object. Keep the surrounding comma if another cook follows.
 
 ```json
 {
-  "extras": [
-    "items/cheese",
-    { "item": "items/pear", "from_mastery": 3 },
-    { "any": "cooking/groups/greens", "from_mastery": 6 }
-  ],
-  "recovery": [6, 8, 10],
-  "stars": 4
+  "stars": 4,
+  "grades": [
+    { "recovery": 6, "extras": [{ "item": "items/cheese" }] },
+    { "recovery": 8, "extras": [{ "item": "items/cheese" }, { "item": "items/pear" }] },
+    {
+      "recovery": 10,
+      "extras": [
+        { "item": "items/cheese" },
+        { "item": "items/pear" },
+        { "any": "cooking/groups/greens" }
+      ]
+    }
+  ]
 }
 ```
 
@@ -90,12 +87,12 @@ ingredients. Preserve the order, including repeated entries.
 | 3–5 | 8 | Cheese and pear |
 | 6–8 | 10 | Cheese, pear and a choice of greens |
 
-Extras cover whole mastery grades. Use 0, 3 or 6 for `from_mastery` and
-2, 5 or 8 for `through_mastery`. Both endpoints count. Stars and recovery
-are separate settings. Other characters keep their own tables.
-Omitted endpoints default to 0 and 8. To swap cheese for pear at mastery
-3, replace `"items/cheese"` in the example with
-`{ "item": "items/cheese", "through_mastery": 2 }`.
+List all three grades in order. Each grade supplies its own recovery
+value and an ordered list of extras. Omit `extras` for an empty list.
+Use `{"item":"items/cheese"}` for a specific item or
+`{"any":"cooking/groups/greens"}` for a choice. Both forms also work
+in `required`. To swap cheese for pear at mastery 3, remove cheese from
+the second and third lists. Other characters keep their own tables.
 
 ```sh
 ./resonance --no-default-mods --mod workshop/lunch --check-mods cooking/recipes/sandwich/recipe.jsonc

@@ -1,5 +1,5 @@
 // Bevy's fullscreen triangle (bevy_core_pipeline 0.20.1, MIT OR Apache-2.0),
-// registered under its original path for the effects that import it.
+// shared by the native frame, scene effects and spatial anti-aliasing.
 struct FullscreenVertexOutput {
     @builtin(position)
     position: vec4<f32>,

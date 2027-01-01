@@ -163,7 +163,7 @@ pub fn select(context: &Context<'_>, mut next: impl FnMut() -> u16) -> Selection
                     .any(|member| &member.character == character)
             })
         {
-            return Selection::Group(group.id);
+            return Selection::Group(VictoryGroupId(group.id));
         }
     }
     // Half of ordinary results proceed directly to a solo celebration.
@@ -189,7 +189,7 @@ pub fn select(context: &Context<'_>, mut next: impl FnMut() -> u16) -> Selection
                 continue;
             }
             if gate.accepts(next()) && can_speak {
-                return Selection::Group(group.id);
+                return Selection::Group(VictoryGroupId(group.id));
             }
         }
     }

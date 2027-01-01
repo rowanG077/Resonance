@@ -1,5 +1,10 @@
 //! Direct operations on fourteen-bit musical controls.
 
+/// Seven-bit notes and velocities share saturating signed offsets.
+pub(crate) fn transpose(value: u8, delta: i8) -> u8 {
+    value.saturating_add_signed(delta).min(127)
+}
+
 /// Combine independent unsigned volume and expression gains.
 pub fn volume(volume: u16, expression: u16) -> u16 {
     ((u32::from(volume) * u32::from(expression)) >> 14).min(16383) as u16

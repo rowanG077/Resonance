@@ -1,114 +1,78 @@
 //! Summons retain their arrival point after the cinematic restores the fighters.
-use crate::{
-    ActionId, ActorId, Battle, Cue, EffectAppearance, EffectRequest, ProjectileDefinition, Sound,
-    SummonEntryDefinition,
-};
-use anyhow::{Result, ensure};
-use std::sync::Arc;
+use crate::action::{due, finite, nonnegative, positive};
+use crate::prelude::*;
+use crate::release::Volley;
+use crate::{EffectAppearance, EffectRequest, ProjectileDefinition};
+use resonance_content::battle_scene::{SummonEmission, SummonSpell, SummonStrike};
 
 pub use resonance_content::battle_scene::{SummonHeading, SummonOrigin, SummonPoint};
 pub type SummonBlessing = resonance_content::battle_scene::SummonBlessing<EffectAppearance>;
 
-#[derive(Debug, Clone)]
-pub struct SummonEffect {
-    pub at: u16,
-    pub appearance: EffectAppearance,
-    pub point: SummonPoint,
-    pub heading: SummonHeading,
-}
-
-#[derive(Debug, Clone)]
-pub struct SummonContact {
-    pub at: u16,
-    pub projectile: Arc<ProjectileDefinition>,
-    pub point: SummonPoint,
-    pub heading: SummonHeading,
-}
+pub type SummonEffect = SummonEmission<EffectAppearance>;
+pub type SummonContact = SummonStrike<Arc<ProjectileDefinition>>;
+type Timeline = SummonSpell<EffectAppearance, Arc<ProjectileDefinition>, Sound, Option<Sound>>;
 
 #[derive(Debug, Clone)]
 pub struct PreparedSummon {
-    pub entry: SummonEntryDefinition,
-    pub origin: SummonOrigin,
     /// All schedule times include the initialization update at zero.
-    pub effects: Vec<SummonEffect>,
-    pub contacts: Vec<SummonContact>,
-    pub voices: Vec<(u16, Sound)>,
-    pub sounds: Vec<(u16, Sound)>,
+    pub timeline: Timeline,
     pub scale: f32,
-    pub title: String,
-    pub focus_distance: f32,
-    pub focus_ticks: u16,
-    pub focus_world: bool,
-    pub blessing: SummonBlessing,
-    pub blessing_ticks: [u16; 2],
-    pub blessing_radius: f32,
-    pub blessing_flash: [u8; 3],
 }
 
 impl PreparedSummon {
     pub(crate) fn validate(&self, duration: u16) -> Result<()> {
-        ensure!(
-            self.blessing_ticks[0] <= self.blessing_ticks[1]
-                && self.blessing_ticks[1] < duration
-                && !self.contacts.is_empty(),
-            "empty summon schedule"
-        );
-        ensure!(
-            self.scale.is_finite()
-                && self.scale > 0.
-                && self.blessing_radius.is_finite()
-                && self.blessing_radius > 0.
-                && self.focus_distance.is_finite()
-                && self.focus_distance > 0.
-                && self.focus_ticks > 0
-                && self.focus_ticks < duration,
-            "invalid summon presentation"
-        );
-        ensure!(
-            match self.origin {
-                SummonOrigin::World => true,
-                SummonOrigin::TargetGround {
-                    height,
-                    nudge,
-                    direction_threshold,
-                } =>
-                    height.is_finite()
-                        && nudge.is_finite()
-                        && nudge >= 0.
-                        && direction_threshold.is_finite()
-                        && direction_threshold > 0.,
-                SummonOrigin::TargetDirection { height, distance } =>
-                    height.is_finite() && distance.is_finite(),
-            },
-            "invalid summon arrival"
-        );
-        for (at, point, heading) in self
+        let Self { timeline, scale } = self;
+        (timeline.blessing_ticks[0] <= timeline.blessing_ticks[1]
+            && timeline.blessing_ticks[1] < duration
+            && !timeline.contacts.is_empty())
+        .require("empty summon schedule")?;
+        (positive(*scale)
+            && positive(timeline.blessing_radius)
+            && positive(timeline.focus_distance)
+            && timeline.focus_ticks > 0
+            && timeline.focus_ticks < duration)
+            .require("invalid summon presentation")?;
+        (match timeline.origin {
+            SummonOrigin::World => true,
+            SummonOrigin::TargetGround {
+                height,
+                nudge,
+                direction_threshold,
+            } => height.is_finite() && nonnegative(nudge) && positive(direction_threshold),
+            SummonOrigin::TargetDirection { height, distance } => {
+                height.is_finite() && distance.is_finite()
+            }
+        })
+        .require("invalid summon arrival")?;
+        for (at, point, heading) in timeline
             .effects
             .iter()
-            .map(|e| (e.at, e.point, e.heading))
-            .chain(self.contacts.iter().map(|e| (e.at, e.point, e.heading)))
+            .map(|e| (e.tick, e.point, e.heading))
+            .chain(
+                timeline
+                    .contacts
+                    .iter()
+                    .map(|e| (e.tick, e.point, e.heading)),
+            )
         {
-            ensure!(
-                at < duration
-                    && match point {
-                        SummonPoint::World => true,
-                        SummonPoint::Arrival(offset) => offset.into_iter().all(f32::is_finite),
-                    }
-                    && match heading {
-                        SummonHeading::Caster => true,
-                        SummonHeading::Captured(offset) => offset.is_finite(),
-                    },
-                "invalid summon emission"
-            );
+            (at < duration
+                && (match point {
+                    SummonPoint::World => true,
+                    SummonPoint::Arrival(offset) => finite(offset),
+                })
+                && (match heading {
+                    SummonHeading::Caster => true,
+                    SummonHeading::Captured(offset) => offset.is_finite(),
+                }))
+            .require("invalid summon emission")?;
         }
-        ensure!(
-            self.voices
-                .iter()
-                .chain(&self.sounds)
-                .all(|(at, _)| *at < duration),
-            "invalid summon sound schedule"
-        );
-        for contact in &self.contacts {
+        timeline
+            .voices
+            .iter()
+            .chain(&timeline.sounds)
+            .all(|(at, _)| *at < duration)
+            .require("invalid summon sound schedule")?;
+        for contact in &timeline.contacts {
             contact.projectile.validate_independent_launch()?;
         }
         Ok(())
@@ -123,23 +87,23 @@ pub(crate) struct ActiveSummon {
 }
 
 impl ActiveSummon {
-    pub(crate) fn begin(
-        definition: &PreparedSummon,
+    fn begin(
+        definition: &Timeline,
         battle: &mut Battle,
         owner: ActorId,
         target: &mut ActorId,
     ) -> Self {
-        let recipient = &battle.actors[target.index()];
+        let recipient = &battle.actors[*target];
         if !recipient.available()
-            && let Some(index) = battle
-                .actors
-                .iter()
-                .position(|a| a.side == recipient.side && a.available())
+            && let Some(id) = battle.actor_ids().find(|&id| {
+                let actor = &battle.actors[id];
+                actor.side == recipient.side && actor.available()
+            })
         {
-            *target = ActorId(index as u8);
+            *target = id;
         }
-        let actor = &battle.actors[owner.index()];
-        let recipient = &battle.actors[target.index()];
+        let actor = &battle.actors[owner];
+        let recipient = &battle.actors[*target];
         let mut arrival = recipient.position;
         match definition.origin {
             SummonOrigin::World => arrival = [0.; 3],
@@ -149,8 +113,7 @@ impl ActiveSummon {
                 direction_threshold,
             } => {
                 arrival[1] = height;
-                let dx = actor.position[0] - arrival[0];
-                let dz = actor.position[2] - arrival[2];
+                let [dx, _, dz] = crate::distance::planar_delta(actor.position, arrival);
                 let distance = dx.hypot(dz);
                 if distance >= direction_threshold {
                     arrival[0] += dx / distance * nudge;
@@ -203,95 +166,109 @@ impl ActiveSummon {
             SummonHeading::Caster => caster,
         }
     }
+}
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Summon scheduling uses the current action and actor identities without a separate context"
-    )]
-    pub(crate) fn step(
+impl Volley {
+    /// Summons replace the ordinary projectile and recovery tracks but still
+    /// share the independent release clock, portrait and final visit.
+    pub(super) fn step_summon(
         &mut self,
-        definition: &PreparedSummon,
         battle: &mut Battle,
         id: ActionId,
-        owner: ActorId,
-        target: ActorId,
-        age: u32,
-        cues: &mut Vec<Cue>,
+        complete: bool,
     ) -> Result<()> {
-        let caster_heading = battle.actors[owner.index()].heading;
-        for effect in definition.effects.iter().filter(|e| u32::from(e.at) == age) {
-            cues.push(Cue::DeferredEffect(EffectRequest {
+        let summon = self.definition.summon.as_ref().unwrap();
+        let definition = &summon.timeline;
+        let owner = self.actor;
+        let age = self.age;
+        let active = self.summon.get_or_insert_with(|| {
+            let summon = ActiveSummon::begin(definition, battle, owner, &mut self.target);
+            battle.cues.push(Cue::effect_notice(
                 owner,
-                target,
-                appearance: effect.appearance,
-                origin: self.point(effect.point),
-                heading: self.heading(effect.heading, caster_heading),
-                follow: None,
-                scale: definition.scale,
-                tint: Default::default(),
+                &definition.title,
+                self.definition.duration,
+            ));
+            self.definition.begin_scene(battle);
+            summon
+        });
+        let target = self.target;
+        let caster_heading = battle.actors[owner].heading;
+        for effect in definition
+            .effects
+            .iter()
+            .filter(|e| u32::from(e.tick) == age)
+        {
+            let position = active.point(effect.point);
+            let heading = active.heading(effect.heading, caster_heading);
+            battle.cues.push(Cue::DeferredEffect(EffectRequest {
+                scale: summon.scale,
+                ..effect.member.at(owner, target, position, heading)
             }));
         }
         for contact in definition
             .contacts
             .iter()
-            .filter(|e| u32::from(e.at) == age)
+            .filter(|e| u32::from(e.tick) == age)
         {
             battle.emit_at(
                 Arc::clone(&contact.projectile),
                 id,
                 owner,
                 target,
-                self.point(contact.point),
-                self.heading(contact.heading, caster_heading),
+                active.point(contact.point),
+                active.heading(contact.heading, caster_heading),
             )?;
         }
-        for &(_, sound) in definition
-            .voices
-            .iter()
-            .filter(|(at, _)| u32::from(*at) == age)
-        {
-            battle.stop_voice(owner, crate::VoicePriority::Announcement, cues);
-            cues.push(Cue::Voice {
-                action: None,
-                actor: owner,
+        let priority = crate::VoicePriority::Announcement;
+        for &sound in due(&definition.voices, age) {
+            battle.stop_voice(owner, priority);
+            battle.cues.push(battle.actors[owner].voice(
+                owner,
                 sound,
-                priority: crate::VoicePriority::Announcement,
-                position: battle.actors[owner.index()].audio_position(),
-                centered: true,
-                timing: Default::default(),
-            });
+                priority,
+                None,
+                true,
+                Default::default(),
+            ));
         }
-        for &(_, sound) in definition
-            .sounds
-            .iter()
-            .filter(|(at, _)| u32::from(*at) == age)
-        {
-            cues.push(Cue::Sound {
-                actor: owner,
-                sound,
-                position: battle.actors[owner.index()].position,
-                priority: 2,
-            });
+        for &sound in due(&definition.sounds, age) {
+            battle
+                .cues
+                .push(Cue::sound(owner, sound, battle.actors[owner].position, 2));
         }
         let [first, last] = definition.blessing_ticks.map(u32::from);
         if (first..=last).contains(&age) {
-            self.bless(definition, battle, owner, cues)?;
+            active.bless(definition, battle, owner)?;
+        }
+        if complete {
+            let resources: std::collections::BTreeSet<_> = definition
+                .effects
+                .iter()
+                .map(|effect| effect.member.resource)
+                .collect();
+            battle
+                .cues
+                .extend(resources.into_iter().map(|resource| Cue::ClearEffectBank {
+                    actor: owner,
+                    resource,
+                }));
+            battle.discard_projectiles(|shot| shot.action == id);
         }
         Ok(())
     }
+}
 
-    fn bless(
-        &mut self,
-        definition: &PreparedSummon,
-        battle: &mut Battle,
-        owner: ActorId,
-        cues: &mut Vec<Cue>,
-    ) -> Result<()> {
-        use crate::conditions::{Buff, Condition, ConditionLabel, Cure};
-        let side = battle.actors[owner.index()].side;
-        for index in 0..battle.actors.len() {
-            let actor = &battle.actors[index];
-            let target = ActorId(index as u8);
+impl ActiveSummon {
+    fn bless(&mut self, definition: &Timeline, battle: &mut Battle, owner: ActorId) -> Result<()> {
+        use crate::conditions::{
+            Buff,
+            Condition::{AccuracyUp, AttackUp, DefenseUp, MagicAttackUp},
+            ConditionLabel, Cure,
+        };
+        use resonance_content::battle_scene::SummonBlessing::*;
+        let side = battle.actors[owner].side;
+        for target in battle.actor_ids() {
+            let actor = &battle.actors[target];
             if actor.side != side
                 || !actor.available()
                 || actor.hp <= 0
@@ -301,84 +278,59 @@ impl ActiveSummon {
                 continue;
             }
             self.blessed.insert(target);
-            if let SummonBlessing::Heal { percent, effect } = definition.blessing {
-                cues.push(Cue::DeferredEffect(EffectRequest {
-                    owner: target,
-                    target,
-                    appearance: effect,
-                    origin: actor.effect_origin(),
-                    heading: actor.heading,
-                    follow: Some(crate::EffectFollow::Center(target)),
-                    scale: actor.effect_scale,
-                    tint: Default::default(),
-                }));
-                battle.recover(target, i16::from(percent), true, cues)?;
-                cues.push(Cue::DeferredFlash {
-                    actor: target,
-                    color: definition.blessing_flash,
-                    fade_first: false,
-                });
-                continue;
-            }
-            match definition.blessing {
-                SummonBlessing::PhysicalProtection => {
-                    battle.apply_cure(target, Cure::Physical, cues)
-                }
-                SummonBlessing::MagicalProtection => {
-                    battle.apply_cure(target, Cure::AntiMagic, cues)
-                }
-                _ => {}
-            }
-            let actor = &mut battle.actors[index];
+            let ex = actor.equipment.ex;
+            let mut stat = |kind, amount, label| {
+                battle.actors[target]
+                    .conditions
+                    .bless_stat(kind, amount, ex);
+                label
+            };
             let label = match definition.blessing {
-                SummonBlessing::Attack(amount) => {
-                    actor.conditions.bless_stat(Condition::AttackUp, amount);
-                    ConditionLabel::StatUp(Condition::AttackUp)
-                }
-                SummonBlessing::Defense(amount) => {
-                    actor.conditions.bless_stat(Condition::DefenseUp, amount);
-                    ConditionLabel::StatUp(Condition::DefenseUp)
-                }
-                SummonBlessing::Accuracy(amount) => {
-                    actor.conditions.bless_stat(Condition::AccuracyUp, amount);
-                    ConditionLabel::SummonAccuracyUp
-                }
-                SummonBlessing::Magic(amount) => {
-                    actor
-                        .conditions
-                        .bless_stat(Condition::MagicAttackUp, amount);
-                    ConditionLabel::SummonMagicUp
-                }
-                SummonBlessing::AttackDefense { attack, defense } => {
-                    actor.conditions.bless_stat(Condition::AttackUp, attack);
-                    actor.conditions.bless_stat(Condition::DefenseUp, defense);
+                Attack(amount) => stat(AttackUp, amount, ConditionLabel::StatUp(AttackUp)),
+                Defense(amount) => stat(DefenseUp, amount, ConditionLabel::StatUp(DefenseUp)),
+                Accuracy(amount) => stat(AccuracyUp, amount, ConditionLabel::SummonAccuracyUp),
+                Magic(amount) => stat(MagicAttackUp, amount, ConditionLabel::SummonMagicUp),
+                AttackDefense { attack, defense } => {
+                    let conditions = &mut battle.actors[target].conditions;
+                    conditions.bless_stat(AttackUp, attack, ex);
+                    conditions.bless_stat(DefenseUp, defense, ex);
                     ConditionLabel::StatusUp
                 }
-                SummonBlessing::Speed => {
-                    actor.conditions.bless_speed();
+                Speed => {
+                    battle.actors[target].conditions.bless_speed();
                     ConditionLabel::SpeedUp
                 }
-                SummonBlessing::PhysicalProtection | SummonBlessing::MagicalProtection => {
-                    let buff = if matches!(definition.blessing, SummonBlessing::PhysicalProtection)
-                    {
-                        Buff::PhysicalBarrier { duration: None }
+                PhysicalProtection | MagicalProtection => {
+                    let (cure, buff) = if matches!(definition.blessing, PhysicalProtection) {
+                        (Cure::Physical, Buff::PhysicalBarrier { duration: None })
                     } else {
-                        Buff::MagicalBarrier { duration: None }
+                        (Cure::AntiMagic, Buff::MagicalBarrier { duration: None })
                     };
-                    actor.conditions.prepare_buff(buff, false).commit(actor);
+                    battle.apply_cure(target, cure);
+                    let actor = &mut battle.actors[target];
+                    actor.apply_buff(buff, false);
                     ConditionLabel::StatusSet
                 }
-                SummonBlessing::Heal { .. } => unreachable!(),
+                Heal { percent, effect } => {
+                    battle.cues.push(Cue::DeferredEffect(
+                        effect.centered(target, &battle.actors[target]),
+                    ));
+                    battle.recover(target, i16::from(percent), true)?;
+                    battle.cues.push(Cue::DeferredFlash {
+                        actor: target,
+                        color: definition.blessing_flash,
+                        fade_first: false,
+                    });
+                    continue;
+                }
             };
-            cues.push(Cue::ActorFlash {
+            battle.cues.push(Cue::ActorFlash {
                 actor: target,
                 color: definition.blessing_flash,
             });
-            cues.push(Cue::ConditionLabel {
-                actor: target,
-                position: actor.condition_label_origin(),
-                kind: label,
-            });
+            battle
+                .cues
+                .push(battle.actors[target].condition_label(target, label));
         }
         Ok(())
     }

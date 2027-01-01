@@ -1,77 +1,31 @@
 //! Script changes become visible after the next particle update.
-use super::{BillboardController, BillboardEffect, Blend, Fade, RotationOrder, SpriteOrientation};
+use super::{BillboardController, BillboardEffect, RotationOrder, SpriteOrientation};
 use resonance_content::effect::VerticalAnchor;
+use symphonia_constants::{EffectProperty as Key, ModelParticleProperty};
 
-#[derive(Debug, Clone)]
+// Keep the native selector for infallible component writes. Bind selectors
+// that need a checked conversion before queueing, even for an expired handle.
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum Change {
-    Sprite(Property),
-    Model(crate::model_particle::Property),
-}
-
-#[derive(Debug, Clone)]
-pub(crate) enum Property {
-    Position(usize, f32),
-    Velocity(usize, f32),
-    Size(usize, f32),
-    Color(usize, u8),
-    Spin(usize, f32),
-    Growth(f32),
-    Speed(f32),
-    NormalizeVelocity(bool),
-    Rotation(usize, f32),
-    RotationOrder(RotationOrder),
-    Orientation(SpriteOrientation),
-    Blend(Option<Blend>),
-    ProportionalFade,
+    Sprite(Key, i32),
     Anchor(VerticalAnchor),
-    Fog(bool),
+    Order(RotationOrder),
+    Model(ModelParticleProperty, i32),
 }
 
-impl Property {
-    fn decode(property: i32, value: i32) -> Result<Self, String> {
-        let scaled = value as f32 / 100.;
-        use symphonia_constants::EffectProperty as Key;
-        let index = |first: Key| (property - i32::from(first)) as usize;
-        Ok(match Key::try_from(property) {
-            Ok(Key::PositionX | Key::PositionY | Key::PositionZ) => {
-                Self::Position(index(Key::PositionX), value as f32)
-            }
-            Ok(Key::Width | Key::Height) => Self::Size(index(Key::Width), value as f32),
-            Ok(Key::Red | Key::Green | Key::Blue | Key::Alpha) => {
-                Self::Color(index(Key::Red), value as u8)
-            }
-            Ok(Key::VelocityXPercent | Key::VelocityYPercent | Key::VelocityZPercent) => {
-                Self::Velocity(index(Key::VelocityXPercent), scaled)
-            }
-            Ok(Key::SpinX | Key::SpinY | Key::SpinZ) => Self::Spin(index(Key::SpinX), scaled),
-            Ok(Key::Growth) => Self::Growth(scaled),
-            Ok(Key::Speed) => Self::Speed(scaled),
-            Ok(Key::NormalizeVelocity) => Self::NormalizeVelocity(value & 1 != 0),
-            Ok(Key::VelocityX | Key::VelocityY | Key::VelocityZ) => {
-                Self::Velocity(index(Key::VelocityX), value as f32)
-            }
-            Ok(Key::RotationX | Key::RotationY | Key::RotationZ) => {
-                Self::Rotation(index(Key::RotationX), scaled)
-            }
-            Ok(Key::Orientation) => Self::Orientation(match value {
-                2 => SpriteOrientation::WorldYUp,
-                _ if value & 1 == 0 => SpriteOrientation::World,
-                _ => SpriteOrientation::Camera,
-            }),
-            Ok(Key::Blend) => Self::Blend(if value & 3 == 3 {
-                Some(Blend::Previous)
-            } else {
-                Some(value.try_into()?)
-            }),
-            Ok(Key::Fade) if value == 8 => Self::ProportionalFade,
-            Ok(Key::Anchor) => Self::Anchor(match value {
+impl Change {
+    fn sprite(property: i32, value: i32) -> Result<Self, String> {
+        let invalid = || format!("unsupported effect property {property}: {value}");
+        let key = Key::try_from(property).map_err(|_| invalid())?;
+        Ok(match key {
+            Key::Fade if value != 8 => return Err(invalid()),
+            Key::Anchor => Self::Anchor(match value {
                 0 => VerticalAnchor::Center,
                 4 => VerticalAnchor::Bottom,
                 8 => VerticalAnchor::Top,
                 _ => return Err("unsupported particle quad layout".into()),
             }),
-            Ok(Key::Fog) => Self::Fog(value & 1 != 0),
-            Ok(Key::RotationOrder) => Self::RotationOrder(match value {
+            Key::RotationOrder => Self::Order(match value {
                 0 => RotationOrder::Zyx,
                 1 => RotationOrder::Zxy,
                 2 => RotationOrder::Xyz,
@@ -80,130 +34,178 @@ impl Property {
                 16 => RotationOrder::Yzx,
                 _ => return Err("invalid particle rotation order".into()),
             }),
-            _ => return Err(format!("unsupported effect property {property}: {value}")),
+            _ => Self::Sprite(key, value),
         })
     }
 
-    fn apply(self, effect: &mut BillboardEffect, tick: u32) {
-        if let Some(BillboardController::Flutter(flutter)) = &mut effect.controller {
-            // Flutter controls change its fall, wind heading and turn interval.
-            match self {
-                Self::Velocity(2, value) => {
-                    flutter.fall_speed = if flutter.rising { -value } else { value };
-                    return;
-                }
-                Self::Spin(1, value) => {
-                    flutter.heading = value;
-                    return;
-                }
-                Self::Growth(value) => {
-                    flutter.turn_after = value;
-                    return;
-                }
-                Self::Velocity(..)
-                | Self::Spin(..)
-                | Self::Speed(..)
-                | Self::NormalizeVelocity(..) => return,
-                _ => {}
-            }
-        }
+    fn refraction(self) -> Result<(), String> {
+        use Key::*;
         match self {
-            Self::Position(axis, value) => effect.position[axis] = value,
-            Self::Velocity(axis, value) => effect.velocity[axis] = value,
-            Self::Size(axis, value) => effect.size[axis] = value,
-            Self::Color(3, value) if matches!(effect.fade, Fade::Linear(delta) if delta != 0.) => {
-                effect.alpha_override = Some((effect.born.max(tick + 1), value));
+            Self::Order(_) => Ok(()),
+            Self::Sprite(key, _)
+                if (VelocityXPercent..=RotationZ).contains(&key) || (Red..=Blue).contains(&key) =>
+            {
+                Ok(())
             }
-            Self::Color(3, value) => {
-                if let Fade::Tail { after } = &mut effect.fade {
-                    *after = (*after).max((tick + 1).saturating_sub(effect.born));
-                }
-                effect.rgba[3] = value;
-            }
-            Self::Color(channel, value) => effect.rgba[channel] = value,
-            Self::Spin(axis, value) => effect.angular_velocity[axis] = value,
-            Self::Growth(value) => effect.size_delta = value,
-            Self::Speed(value) => effect.speed = value,
-            Self::NormalizeVelocity(value) => effect.normalize_velocity = value,
-            Self::Rotation(axis, value) => effect.rotation[axis] = value,
-            Self::RotationOrder(value) => effect.rotation_order = value,
-            Self::Orientation(value) => effect.orientation = value,
-            Self::Blend(value) => effect.blend = value,
-            Self::ProportionalFade => {
-                effect.rgba[3] = effect.alpha(tick + 1) as u8;
-                effect.fade = Fade::Proportional;
-            }
-            Self::Anchor(value) => effect.anchor = value,
-            Self::Fog(value) => effect.field_fog = value,
+            _ => Err("refraction property is not implemented".into()),
         }
     }
 }
 
-impl crate::GameWorld {
-    pub(crate) fn set_effect_property(
+// Both native property banks use the same motion units, axis ordering and
+// flag masks. Their selector numbers and the normalization flag's name differ.
+macro_rules! move_particle {
+    ($p:ident, $key:ident: $bank:ident, $value:ident, $normalize:ident, $($special:tt)*) => {{
+        use $bank::*;
+        let scaled = $value as f32 / 100.;
+        let axis = |first: $bank| usize::from($key.raw() - first.raw());
+        match $key {
+            VelocityXPercent | VelocityYPercent | VelocityZPercent => {
+                $p.velocity[axis(VelocityXPercent)] = scaled
+            }
+            VelocityX | VelocityY | VelocityZ => $p.velocity[axis(VelocityX)] = $value as f32,
+            SpinX | SpinY | SpinZ => $p.angular_velocity[axis(SpinX)] = scaled,
+            RotationX | RotationY | RotationZ => $p.rotation[axis(RotationX)] = scaled,
+            Speed => $p.speed = scaled,
+            $normalize => $p.normalize_velocity = $value & 1 != 0,
+            $($special)*
+        }
+    }};
+}
+pub(crate) use move_particle;
+
+impl BillboardEffect {
+    fn edit(&mut self, key: Key, value: i32, tick: u32) {
+        use Key::*;
+        let scaled = value as f32 / 100.;
+        if let Some(BillboardController::Flutter(f)) = &mut self.controller {
+            // Flutter controls change its fall, wind heading and turn interval.
+            match key {
+                VelocityZPercent | VelocityZ => {
+                    let speed = if key == VelocityZ {
+                        value as f32
+                    } else {
+                        scaled
+                    };
+                    f.fall_speed = if f.rising { -speed } else { speed };
+                    return;
+                }
+                SpinY => {
+                    f.heading = scaled;
+                    return;
+                }
+                Growth => {
+                    f.turn_after = scaled;
+                    return;
+                }
+                k if (VelocityXPercent..=VelocityZ).contains(&k) => return,
+                _ => {}
+            }
+        }
+        let axis = |first: Key| usize::from(key.raw() - first.raw());
+        move_particle!(self, key: Key, value, NormalizeVelocity,
+            PositionX | PositionY | PositionZ => self.position[axis(PositionX)] = value as f32,
+            Width | Height => self.size[axis(Width)] = value as f32,
+            Red | Green | Blue => self.rgba[axis(Red)] = value as u8,
+            Alpha if matches!(self.fade, super::Fade::Linear(delta) if delta != 0.) => {
+                self.alpha_override = Some((self.born.max(tick + 1), value as u8));
+            }
+            Alpha => {
+                if let super::Fade::Tail { after } = &mut self.fade {
+                    *after = (*after).max((tick + 1).saturating_sub(self.born));
+                }
+                self.rgba[3] = value as u8;
+            }
+            Growth => self.size_delta = scaled,
+            Orientation => self.orientation = match value {
+                2 => SpriteOrientation::WorldYUp,
+                _ if value & 1 == 0 => SpriteOrientation::World,
+                _ => SpriteOrientation::Camera,
+            },
+            Blend => self.blend = Some(match value & 3 {
+                3 => super::Blend::Previous,
+                index => super::Blend::ALL[index as usize],
+            }),
+            Fade => {
+                self.rgba[3] = self.alpha(tick + 1) as u8;
+                self.fade = super::Fade::Proportional;
+            }
+            Fog => self.field_fog = value & 1 != 0,
+            Anchor | RotationOrder => unreachable!("checked selector"),
+        );
+    }
+}
+
+impl super::Pool {
+    pub(crate) fn set_particle_property(
         &mut self,
+        tick: u32,
+        model: bool,
         handle: i32,
         property: i32,
         value: i32,
     ) -> Result<(), String> {
-        let change = Property::decode(property, value)?;
-        let born = if let Some(effect) = self.refractions.get(&handle) {
-            if !matches!(
-                change,
-                Property::Growth(_)
-                    | Property::Color(0..=2, _)
-                    | Property::Rotation(_, _)
-                    | Property::Spin(_, _)
-                    | Property::Velocity(_, _)
-                    | Property::Speed(_)
-                    | Property::NormalizeVelocity(_)
-                    | Property::RotationOrder(_)
-            ) {
-                return Err("refraction property is not implemented".into());
+        let (born, change) = if model {
+            // Model writes ignore expired handles before interpreting the selector.
+            let Some(p) = self.model_particles.get(&handle) else {
+                return Ok(());
+            };
+            let key = ModelParticleProperty::try_from(property)
+                .map_err(|_| format!("unsupported model-particle property {property}"))?;
+            match key {
+                ModelParticleProperty::Shading => return Ok(()), // explicit tint only
+                ModelParticleProperty::Blend => {
+                    super::Blend::try_from(value)?;
+                }
+                _ => {}
             }
-            effect.born
-        } else if let Some(effect) = self.billboards.get(&handle) {
-            effect.born
+            (p.born, Change::Model(key, value))
         } else {
-            return Ok(());
+            let change = Change::sprite(property, value)?;
+            let born = if let Some(p) = self.refractions.get(&handle) {
+                change.refraction()?;
+                p.born
+            } else if let Some(p) = self.billboards.get(&handle) {
+                p.born
+            } else {
+                return Ok(());
+            };
+            (born, change)
         };
-        self.queue_effect_change(handle, born, Change::Sprite(change));
+        // Constructor settings apply before presentation; changes to an already
+        // presented particle apply after its following motion update.
+        if tick < born || handle > self.particles_before_update {
+            self.apply_effect_change(handle, tick, change);
+        } else {
+            self.effect_changes.push((handle, tick, change));
+        }
         Ok(())
     }
 
-    pub(crate) fn queue_effect_change(&mut self, handle: i32, born: u32, change: Change) {
-        // Constructor settings apply before presentation; changes to an already
-        // presented particle apply after its following motion update.
-        if self.tick < born || handle > self.particles_before_update {
-            self.apply_effect_change(handle, self.tick, change);
-        } else {
-            self.effect_changes.push((handle, self.tick, change));
-        }
-    }
-
     fn apply_effect_change(&mut self, handle: i32, tick: u32, change: Change) {
-        match change {
-            Change::Sprite(change) => {
-                if let Some(effect) = self.billboards.get_mut(&handle) {
-                    change.apply(effect, tick);
-                } else if let Some(effect) = self.refractions.get_mut(&handle) {
-                    match change {
-                        Property::Growth(value) => effect.growth = value,
-                        Property::Color(channel, value) => effect.tint[channel] = Some(value),
-                        Property::Velocity(axis, value) => effect.velocity[axis] = value,
-                        Property::Speed(value) => effect.speed = value,
-                        Property::NormalizeVelocity(value) => effect.normalize_velocity = value,
-                        Property::Rotation(axis, value) => effect.rotation[axis] = value,
-                        Property::RotationOrder(value) => effect.rotation_order = value,
-                        Property::Spin(axis, value) => effect.angular_velocity[axis] = value,
-                        _ => unreachable!("validated refraction property"),
-                    }
-                }
+        use Change::*;
+        if let Model(key, value) = change {
+            if let Some(model) = self.model_particles.get_mut(&handle) {
+                model.edit(key, value);
             }
-            Change::Model(change) => {
-                if let Some(particle) = self.model_particles.get_mut(&handle) {
-                    change.apply(particle);
-                }
+        } else if let Some(p) = self.billboards.get_mut(&handle) {
+            match change {
+                Order(order) => p.rotation_order = order,
+                Anchor(anchor) => p.anchor = anchor,
+                Sprite(key, value) => p.edit(key, value, tick),
+                Model(..) => unreachable!(),
+            }
+        } else if let Some(p) = self.refractions.get_mut(&handle) {
+            match change {
+                Order(order) => p.rotation_order = order,
+                Sprite(key, value) => move_particle!(p, key: Key, value, NormalizeVelocity,
+                    Growth => p.growth = value as f32 / 100.,
+                    Red | Green | Blue => {
+                        p.tint[usize::from(key.raw() - Red.raw())] = Some(value as u8);
+                    }
+                    _ => unreachable!("validated refraction property"),
+                ),
+                _ => unreachable!("validated refraction property"),
             }
         }
     }

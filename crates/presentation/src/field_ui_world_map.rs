@@ -3,134 +3,82 @@ use super::*;
 use resonance_content::overworld::{WORLD_DEPTH, WORLD_WIDTH};
 use std::f32::consts::{FRAC_PI_2, PI};
 
-#[derive(Clone)]
-pub(super) struct Artwork {
-    maps: [Layer; 2],
-    decorations: Layer,
-}
-impl Artwork {
-    pub fn prepare(menu: &menu::MenuArtwork, commands: &mut Commands) -> Result<Self> {
-        // Validate the complete recipe before allocating any optional canvases.
-        let art = [menu.world_map_art(0)?, menu.world_map_art(1)?];
-        let (material, _, _) = menu.world_hud_art()?;
-        Ok(Self {
-            maps: art.map(|(material, _)| Layer::new(material.clone(), 2., commands)),
-            decorations: Layer::new(material.clone(), 3.1, commands),
-        })
-    }
-    pub(super) fn layers(&self) -> impl Iterator<Item = &Layer> {
-        self.maps.iter().chain(std::iter::once(&self.decorations))
-    }
-    pub fn despawn(self, world: &mut World) {
-        for layer in self.maps.into_iter().chain([self.decorations]) {
-            resident::retire(world, layer.entity);
-        }
-    }
-    pub fn render(
-        &mut self,
-        menu: &menu::MenuArtwork,
-        session: &resonance_game::overworld::Session,
-        future: Option<(&resonance_game::overworld::Session, f32)>,
-        overlay: &mut Batch,
-        commands: &mut Commands,
-    ) -> Result<()> {
-        let state = session.travel.state();
-        let world = state.world.index();
-        // A language switch keeps the canvases but can change the atlas layout.
-        let (_, map_size) = menu.world_map_art(world)?;
-        let (_, atlas_size, sprites) = menu.world_hud_art()?;
-        let future = future.filter(|(next, _)| {
-            next.travel.state().world == state.world
-                && next.cinematic.is_none() == session.cinematic.is_none()
-        });
-        let blend = |from: f32, to: f32| from + (to - from) * future.map_or(0., |(_, alpha)| alpha);
-        let position = future.map_or(state.position, |(next, alpha)| {
-            crate::overworld::travel_center(state.position, next.travel.state().position, alpha)
-        });
+pub(super) fn draw(
+    session: &resonance_game::overworld::Session,
+    future: Option<(&resonance_game::overworld::Session, f32)>,
+    overlay: &mut Batch,
+    map_size: [u32; 2],
+    sprites: &[[u32; 4]; 7],
+) -> (Batch, Batch) {
+    let state = session.travel.state();
+    let future = future.filter(|(next, _)| {
+        next.travel.state().world == state.world
+            && next.cinematic.is_none() == session.cinematic.is_none()
+    });
+    let blend = |from: f32, to: f32| from + (to - from) * future.map_or(0., |(_, alpha)| alpha);
+    let position = future.map_or(state.position, |(next, alpha)| {
+        crate::overworld::travel_center(state.position, next.travel.state().position, alpha)
+    });
 
-        let overlay_start = overlay.positions.len();
-        let mut map = Batch::default();
-        let mut decoration = Batch::default();
-        // Skits, menus and location prompts draw over the existing world HUD.
-        if session.cinematic.is_none() {
-            let compass = |session: &resonance_game::overworld::Session| {
-                Compass::at(
-                    session.travel.state().camera_yaw,
-                    session.travel.camera_turn_input(),
+    let overlay_start = overlay.len();
+    let mut map = Batch::default();
+    let mut decoration = Batch::default();
+    // Skits, menus and location prompts draw over the existing world HUD.
+    if session.cinematic.is_none() {
+        let compass = |session: &resonance_game::overworld::Session| {
+            Compass::at(
+                session.travel.state().camera_yaw,
+                session.travel.camera_turn_input(),
+            )
+        };
+        let mut heading = compass(session);
+        if let Some((next, alpha)) = future {
+            heading = heading.interpolate(compass(next), alpha);
+        }
+        heading.draw(&mut decoration, sprites);
+        let [x, y, _] = position.map();
+        for (index, opacity) in session.travel.map_opacity().into_iter().enumerate() {
+            let opacity = future.map_or(f32::from(opacity), |(next, _)| {
+                blend(
+                    f32::from(opacity),
+                    f32::from(next.travel.map_opacity()[index]),
                 )
-            };
-            let mut heading = compass(session);
-            if let Some((next, alpha)) = future {
-                heading = heading.interpolate(compass(next), alpha);
+            });
+            if opacity <= 0. {
+                continue;
             }
-            heading.draw(&mut decoration, sprites);
-            let [x, y, _] = position.map();
-            for (index, opacity) in session.travel.map_opacity().into_iter().enumerate() {
-                let opacity = future.map_or(f32::from(opacity), |(next, _)| {
-                    blend(
-                        f32::from(opacity),
-                        f32::from(next.travel.map_opacity()[index]),
-                    )
-                });
-                if opacity <= 0. {
-                    continue;
-                }
-                let alpha = opacity / 255.;
-                let slide = (255. - opacity) / 2.;
-                let layout = Layout::new(index == 0, [x, y], slide);
-                layout.map(&mut map, map_size, alpha);
-                if let Some(party) = &session.events.world.party {
-                    for (landmark, _) in session.locations.visible(state.world) {
-                        let point = layout.point(landmark.position);
-                        if !layout.contains(point) {
-                            continue;
-                        }
-                        let color = if party.travel.visited_locations.contains(&landmark.key) {
-                            [1., 0.5, 0.5, alpha]
-                        } else {
-                            [0.5, 0.5, 0.5, alpha]
-                        };
-                        overlay.quad(
-                            [
-                                point[0] - 1.5,
-                                point[1] - 1.5,
-                                point[0] + 1.5,
-                                point[1] + 1.5,
-                            ],
-                            [0.5; 4],
-                            color,
-                        );
+            let alpha = opacity / 255.;
+            let slide = (255. - opacity) / 2.;
+            let layout = Layout::new(index == 0, [x, y], slide);
+            layout.map(&mut map, map_size, alpha);
+            if let Some(party) = &session.events.world.party {
+                for (landmark, _) in session.locations.visible(state.world) {
+                    let point = layout.point(landmark.position);
+                    if !layout.contains(point) {
+                        continue;
                     }
-                }
-                draw_direction(overlay, layout.point([x, y]), heading.yaw, alpha);
-                if index == 0 {
-                    sprite(&mut decoration, sprites[0], [460. + slide, 281.], alpha);
+                    let color = if party.travel.visited_locations.contains(&landmark.key) {
+                        [1., 0.5, 0.5, alpha]
+                    } else {
+                        [0.5, 0.5, 0.5, alpha]
+                    };
+                    overlay.quad(centered(point, [3.; 2]), [0.5; 4], color);
                 }
             }
+            draw_direction(overlay, layout.point([x, y]), heading.yaw, alpha);
+            if index == 0 {
+                sprite(&mut decoration, sprites[0], [460. + slide, 281.], alpha);
+            }
         }
-        // World HUD artwork spans the full 448-line scene viewport.
-        for p in map
-            .positions
-            .iter_mut()
-            .chain(&mut decoration.positions)
-            .chain(&mut overlay.positions[overlay_start..])
-        {
-            p[1] = 240. - (240. - p[1]) * 480. / 448.;
-        }
-        let show_map = !map.indices.is_empty();
-        if show_map {
-            self.maps[world].update(map, map_size);
-        }
-        for (index, layer) in self.maps.iter_mut().enumerate() {
-            layer.show(index == world && show_map, commands);
-        }
-        let shown = !decoration.indices.is_empty();
-        if shown {
-            self.decorations.update(decoration, atlas_size);
-        }
-        self.decorations.show(shown, commands);
-        Ok(())
     }
+    // World HUD artwork spans the full 448-line scene viewport.
+    for p in positions_mut(&mut map)
+        .chain(positions_mut(&mut decoration))
+        .chain(positions_mut(&mut overlay[overlay_start..]))
+    {
+        p[1] = 240. - (240. - p[1]) * 480. / 448.;
+    }
+    (map, decoration)
 }
 
 struct Compass {
@@ -144,15 +92,14 @@ impl Compass {
         let center = [80., 64.];
         // The centre tilts with steering; the directional layer follows yaw.
         for (index, angle) in [(1, self.tilt), (2, self.yaw)] {
-            let start = batch.positions.len();
-            sprite(
+            let sprite = sprite(
                 batch,
                 sprites[index],
                 [center[0] - 28., center[1] - 28.],
                 1.,
             );
             let (s, c) = angle.sin_cos();
-            for p in &mut batch.positions[start..] {
+            for p in &mut sprite.positions {
                 let [x, y] = [p[0] + 320. - center[0], 240. - p[1] - center[1]];
                 *p = [
                     center[0] + c * x - s * y - 320.,
@@ -188,12 +135,12 @@ impl Compass {
     }
 }
 
-fn sprite(batch: &mut Batch, rect: [u32; 4], [x, y]: [f32; 2], alpha: f32) {
+fn sprite(batch: &mut Batch, rect: [u32; 4], [x, y]: [f32; 2], alpha: f32) -> &mut UiQuad {
     batch.quad(
         [x, y, x + rect[2] as f32, y + rect[3] as f32],
         glyph_uv(rect),
-        [1., 1., 1., alpha],
-    );
+        white(alpha),
+    )
 }
 
 struct Layout {
@@ -232,36 +179,27 @@ impl Layout {
     }
     fn map(&self, batch: &mut Batch, size: [u32; 2], alpha: f32) {
         // Split at world seams so a clamped map texture can wrap in either axis.
-        let world = [WORLD_WIDTH, WORLD_DEPTH];
-        let origin: [f32; 2] = std::array::from_fn(|i| self.origin[i].rem_euclid(world[i]));
-        let first: [f32; 2] = std::array::from_fn(|i| self.span[i].min(world[i] - origin[i]));
-        for row in 0..2 {
-            for column in 0..2 {
-                let cell = [column, row];
-                let offset: [f32; 2] =
-                    std::array::from_fn(|i| if cell[i] == 0 { 0. } else { first[i] });
-                let span: [f32; 2] = std::array::from_fn(|i| {
-                    if cell[i] == 0 {
-                        first[i]
-                    } else {
-                        self.span[i] - first[i]
-                    }
-                });
-                if span.contains(&0.) {
-                    continue;
-                }
-                let source: [f32; 2] =
-                    std::array::from_fn(|i| if cell[i] == 0 { origin[i] } else { 0. });
-                let mut rect = [0.; 4];
-                let mut uv = [0.; 4];
-                for i in 0..2 {
-                    let scale = (self.rect[i + 2] - self.rect[i]) / self.span[i];
-                    rect[i] = self.rect[i] + offset[i] * scale;
-                    rect[i + 2] = rect[i] + span[i] * scale;
-                    uv[i] = source[i] / world[i] * size[i] as f32;
-                    uv[i + 2] = (source[i] + span[i]) / world[i] * size[i] as f32;
-                }
-                batch.quad(rect, uv, [1., 1., 1., alpha * 0.5]);
+        let strips = |i: usize| {
+            let world = [WORLD_WIDTH, WORLD_DEPTH][i];
+            let length = self.span[i];
+            let scale = (self.rect[i + 2] - self.rect[i]) / length;
+            let source = self.origin[i].rem_euclid(world);
+            let first = length.min(world - source);
+            let texel = move |x: f32| x / world * size[i] as f32;
+            [(source, 0., first), (0., first, length - first)]
+                .into_iter()
+                .filter_map(move |(start, offset, n)| {
+                    let left = self.rect[i] + offset * scale;
+                    (n != 0.).then_some((left, left + n * scale, texel(start), texel(start + n)))
+                })
+        };
+        for (top, bottom, v0, v1) in strips(1) {
+            for (left, right, u0, u1) in strips(0) {
+                batch.quad(
+                    [left, top, right, bottom],
+                    [u0, v0, u1, v1],
+                    white(alpha * 0.5),
+                );
             }
         }
     }
@@ -270,33 +208,19 @@ impl Layout {
 // The viewing cone fades away from the player.
 fn draw_direction(batch: &mut Batch, center: [f32; 2], yaw: f32, opacity: f32) {
     let (s, c) = yaw.sin_cos();
-    let start = batch.positions.len() as u32;
-    for ([x, y], [r, g, b, a]) in [
-        ([0., 16.], [240., 32., 32., 160.]),
-        ([-24., -32.], [32., 0., 0., 32.]),
-        ([0., -32.], [8., 0., 0., 8.]),
-        ([24., -32.], [32., 0., 0., 32.]),
-    ] {
+    let colors = [
+        [240., 32., 32., 160.],
+        [32., 0., 0., 32.],
+        [8., 0., 0., 8.],
+        [32., 0., 0., 32.],
+    ]
+    .map(|[r, g, b, a]| [r / 255., g / 255., b / 255., opacity * a / 256.]);
+    let cone = batch.gradient([0.; 4], [0.5; 4], colors, 0.);
+    cone.positions = [[0., 16.], [24., -32.], [0., -32.], [-24., -32.]].map(|[x, y]| {
         let [x, y] = [center[0] + c * x - s * y, center[1] + s * x + c * y];
-        batch.positions.push([x - 320., 240. - y, 0.]);
-        batch.uv.push([0.5; 2]);
-        batch
-            .colors
-            .push([r / 255., g / 255., b / 255., opacity * a / 256.]);
-    }
-    batch
-        .indices
-        .extend([start, start + 1, start + 2, start, start + 2, start + 3]);
-    batch.quad(
-        [
-            center[0] - 1.5,
-            center[1] - 1.5,
-            center[0] + 1.5,
-            center[1] + 1.5,
-        ],
-        [0.5; 4],
-        [1., 1., 0.5, opacity],
-    );
+        [x - 320., 240. - y, 0.]
+    });
+    batch.quad(centered(center, [3.; 2]), [0.5; 4], [1., 1., 0.5, opacity]);
 }
 
 #[cfg(test)]
@@ -318,10 +242,10 @@ mod tests {
         assert_eq!(layout.point([30., 50.]), [540., 358.]);
         let mut map = Batch::default();
         layout.map(&mut map, [384, 288], 1.);
-        assert_eq!(map.positions.len(), 16);
+        assert_eq!(map.len(), 4);
         assert!(
-            map.uv
-                .iter()
+            map.iter()
+                .flat_map(|q| &q.uv)
                 .all(|p| (0. ..=384.).contains(&p[0]) && (0. ..=288.).contains(&p[1]))
         );
         assert!(layout.contains(layout.point([WORLD_WIDTH - 20., WORLD_DEPTH - 20.])));
@@ -340,11 +264,12 @@ mod tests {
         ] {
             let mut batch = Batch::default();
             draw_direction(&mut batch, [320., 240.], yaw, 1.);
-            let tip = batch.positions[2];
+            let cone = &batch[0];
+            let tip = cone.positions[2];
             assert!((tip[0] - direction[0] * 32.).abs() < 0.001);
             assert!((tip[1] - direction[1] * 32.).abs() < 0.001);
-            assert!(batch.colors[0][3] > batch.colors[2][3]);
-            assert!(batch.colors[0][3] < 1.);
+            assert!(cone.colors[0][3] > cone.colors[2][3]);
+            assert!(cone.colors[0][3] < 1.);
         }
     }
 }

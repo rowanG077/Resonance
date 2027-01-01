@@ -1,48 +1,21 @@
 //! Scene completion and visible speakers, independent of dialogue wording.
-use super::enter;
-use super::fixtures::*;
-use super::{native, native_field};
-use anyhow::Result;
-
-#[test]
-#[ignore = "requires locally cooked Dirk scenes; no devices"]
-fn balcony_conversation_finishes_and_returns_to_the_house() -> Result<()> {
-    let mut field = enter(MARTEL_START, 373, Some(502_000))?;
-    field.replay(|f| Ok(f.events.world.field_transition.is_some()))?;
-    assert_eq!(field.story_progress()?, 504_000);
-    assert_eq!(
-        field.events.world.field_transition.as_ref().unwrap().map,
-        native_field(375)?
-    );
-    assert!(field.events.world.movie.is_none());
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires locally cooked Iselia scenes; no devices"]
-fn genis_attacks_the_guards_and_the_party_escapes() -> Result<()> {
-    let mut field = enter(MARTEL_START, 193, Some(304_000))?;
-    field.advance_until(|f| f.player_has_control())?;
-    assert!(field.events.trigger(3004, true)?);
-    field.replay(|f| Ok(f.events.world.field_transition.is_some()))?;
-    assert_eq!(field.story_progress()?, 306_000);
-    assert_eq!(
-        field.events.world.field_transition.as_ref().unwrap().map,
-        native_field(192)?
-    );
-    Ok(())
-}
+use super::*;
 
 #[test]
 #[ignore = "requires locally cooked Iselia scenes; no devices"]
 fn iselia_scenes_keep_one_lloyd_and_visible_speakers() -> Result<()> {
+    let install = Install::new()?;
     for (map, story, end) in [
         (195, 20_303_000, 20_305_000),
         (197, 20_305_000, 20_307_000),
         (193, 20_307_000, 20_308_000),
     ] {
-        let mut field = enter(ISELIA_RANCH, map, Some(story))?;
-        let lloyd = native::<resonance_content::characters::Entry>(1)?;
+        let mut field = ISELIA_RANCH
+            .story(story)
+            .prepared(&install.field(map)?, |_| Ok(()))?;
+        let lloyd = field
+            .namespace()?
+            .native_key::<resonance_content::characters::Entry>(1)?;
         let mut heard_kratos = false;
         let mut full_party = false;
         let battles = field.replay(|f| {
@@ -72,9 +45,29 @@ fn iselia_scenes_keep_one_lloyd_and_visible_speakers() -> Result<()> {
                 && (f.player_has_control() || f.events.world.field_transition.is_some()))
         })?;
         if map == 197 {
-            assert!(heard_kratos && full_party);
-            assert_eq!(battles, 1);
+            observe!(heard_kratos, full_party, battles => 1);
         }
     }
     Ok(())
+}
+
+scenarios! {
+    "requires locally cooked Dirk and Iselia scenes; no devices";
+
+    balcony_conversation_finishes_and_returns_to_the_house(
+        f = MARTEL_START.story(502_000).enter(373)?
+    ) {
+        { f.replay_to_exit()?; } => [
+            f.story_progress()? => 504_000,
+            f.target_field() => Some(&f.namespace()?.native_key(375)?),
+            f.world().movie.is_none(),
+        ];
+    }
+
+    genis_attacks_the_guards_and_the_party_escapes(f = MARTEL_START.story(304_000).playable(193)?) {
+        {
+            f.trigger(3004, true)?;
+            f.replay_to_exit()?;
+        } => [f.story_progress()? => 306_000, f.target_field() => Some(&f.namespace()?.native_key(192)?)];
+    }
 }

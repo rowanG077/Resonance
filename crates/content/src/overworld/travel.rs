@@ -1,23 +1,11 @@
 use super::{Position, World};
-use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
+use crate::prelude::*;
 use std::f32::consts::TAU;
 
 pub use symphonia_constants::MountId as Mount;
 
 /// World HUD display modes, in the original Start-button cycle order.
-#[derive(
-    Debug,
-    Default,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Default, Copy, PartialEq, Eq)]
 pub enum MapDisplay {
     #[default]
     Small,
@@ -42,8 +30,7 @@ impl MapDisplay {
 }
 
 /// Stable travel data retained while a field, battle or save owns the session.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq)]
 pub struct TravelState {
     pub world: World,
     pub position: Position,
@@ -57,14 +44,25 @@ pub struct TravelState {
     pub altitude: f32,
 }
 impl TravelState {
+    /// Neutral on-foot entry. The supplied height is the initial altitude.
+    pub fn standing(world: World, position: Position) -> Self {
+        Self {
+            world,
+            position,
+            heading: 0.,
+            camera_yaw: 0.,
+            alternate_perspective: false,
+            map_display: Default::default(),
+            mount: Mount::Foot,
+            altitude: position.map()[2],
+        }
+    }
+
     pub fn validate_shape(&self) -> Result<()> {
-        ensure!(
-            [self.heading, self.camera_yaw]
-                .into_iter()
-                .all(|v| v.is_finite() && (0.0..TAU).contains(&v))
-                && self.altitude.is_finite(),
-            "invalid saved world heading or altitude"
-        );
-        Ok(())
+        ([self.heading, self.camera_yaw]
+            .into_iter()
+            .all(|v| v.is_finite() && (0.0..TAU).contains(&v))
+            && self.altitude.is_finite())
+        .require("invalid saved world heading or altitude")
     }
 }

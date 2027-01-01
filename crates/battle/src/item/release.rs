@@ -1,19 +1,7 @@
 use super::*;
-use crate::conditions::Condition;
-use crate::{RecoveryKind, conditions::PreparedBuff};
-
-struct Recovery {
-    actor: ActorId,
-    hp: Option<(i32, i32)>,
-    tp: Option<(u16, i32)>,
-}
-
-struct LiveEffect {
-    request: Release,
-    policy: Policy,
-    recoveries: Vec<Recovery>,
-    buff: Option<(PreparedBuff, [f32; 3])>,
-}
+use crate::{ActorAvailability, Ex, conditions::Condition};
+use Effect::*;
+use resonance_content::Required;
 
 pub(super) fn percentage(mut percent: i16, compound: bool, sealed: bool) -> i16 {
     if compound {
@@ -25,99 +13,11 @@ pub(super) fn percentage(mut percent: i16, compound: bool, sealed: bool) -> i16 
     percent
 }
 
-fn actor_conditions_seal(actor: &crate::Actor) -> bool {
-    actor
-        .conditions
-        .effective()
-        .contains(Condition::ReduceItemEffect)
-}
-
 impl Battle {
-    fn prepare_item_release(&self, request: Release) -> Result<Option<LiveEffect>> {
-        let user = request.user;
-        ensure!(
-            self.actor(user)?.side == Side::Party && self.actor(user)?.available(),
-            "item user is unavailable"
-        );
-        if !self.item_target_eligible(request.item, request.target)? {
-            return Ok(None);
-        }
-        let policy = *self
-            .item_policy(request.item)
-            .context("unprepared battle item")?;
-        self.prepare_item_effect(request, policy).map(Some)
-    }
-
-    fn prepare_item_effect(&self, request: Release, policy: Policy) -> Result<LiveEffect> {
-        let user = request.user;
-        let effect = policy.effect;
-        let recipients: Vec<_> = if matches!(effect, Effect::PartyRecover { .. }) {
-            self.actors
-                .iter()
-                .enumerate()
-                .filter_map(|(index, actor)| {
-                    (actor.side == Side::Party && actor.available()).then_some(ActorId(index as u8))
-                })
-                .collect()
-        } else {
-            vec![request.target]
-        };
-        let recovery = match effect {
-            Effect::Recover { hp, tp } | Effect::PartyRecover { hp, tp } => Some((hp, tp, true)),
-            Effect::FullRecovery => Some((100, 100, false)),
-            Effect::Revive => Some((30, 15, true)),
-            _ => None,
-        };
-        let mut recoveries = Vec::new();
-        if let Some((hp_percent, tp_percent, modified)) = recovery {
-            for &id in &recipients {
-                let actor = self.actor(id)?;
-                let source = if matches!(effect, Effect::PartyRecover { .. }) {
-                    user
-                } else {
-                    id
-                };
-                let source = &self.actors[source.index()];
-                let percent = |value| {
-                    if modified {
-                        percentage(
-                            i16::from(value),
-                            source.conditions.traits().extended_duration,
-                            actor_conditions_seal(source),
-                        )
-                    } else {
-                        i16::from(value)
-                    }
-                };
-                let hp =
-                    (hp_percent != 0).then(|| actor.recovered_hp(i32::from(percent(hp_percent))));
-                let tp =
-                    (tp_percent != 0).then(|| actor.recovered_tp(i32::from(percent(tp_percent))));
-                recoveries.push(Recovery { actor: id, hp, tp });
-            }
-        }
-        let buff = if let Effect::Buff(buff) = effect {
-            let target = self.actor(request.target)?;
-            Some((
-                target.conditions.prepare_buff(buff, false),
-                target.condition_label_origin(),
-            ))
-        } else {
-            None
-        };
-        Ok(LiveEffect {
-            request,
-            policy,
-            recoveries,
-            buff,
-        })
-    }
-
     pub(super) fn release_item(
         &mut self,
         user: ActorId,
         provider: &mut dyn Provider,
-        cues: &mut Vec<Cue>,
     ) -> Result<()> {
         // Consume the reservation before preflight so failed releases cannot retry.
         let request = self
@@ -125,62 +25,16 @@ impl Battle {
             .pending
             .take_if(|request| request.user == user)
             .context("item release has no pending reservation")?;
-        let Some(effect) = self.prepare_item_release(request)? else {
+        let actor = self.actor(user)?;
+        (actor.side == Side::Party && actor.available()).require("item user is unavailable")?;
+        let Some(policy) = self.item_for_target(request.item, request.target)? else {
             return Ok(());
         };
-        let kind = effect.policy.effect;
-        let discovered = if matches!(kind, Effect::Scan) {
-            let mut loan = provider.acquire_scan(request)?;
-            // Gameplay writes remain infallible until the loan is consumed.
-            if effect.policy.records_gel_use {
-                loan.item.record_gel_use();
-            }
-            let learned = loan.scan();
-            self.commit_item_effect(effect, cues);
-            loan.consume();
-            learned
-        } else {
-            let mut loan = provider.acquire_item(request)?;
-            if effect.policy.records_gel_use {
-                loan.record_gel_use();
-            }
-            if effect.policy.records_potion_use {
-                let mut credit = |actor: ActorId| {
-                    let count = &mut self.ledger.achievements[actor.index()].potions;
-                    *count = count.saturating_add(1);
-                };
-                match kind {
-                    Effect::PartyRecover { .. } => {
-                        for recovery in &effect.recoveries {
-                            credit(recovery.actor);
-                        }
-                    }
-                    // Battle-wide effects have no individual recipient.
-                    Effect::AllDivide
-                    | Effect::AllMultiply
-                    | Effect::UnisonGauge
-                    | Effect::Hourglass => {}
-                    _ => credit(request.target),
-                }
-            }
-            self.commit_item_effect(effect, cues);
-            loan.consume();
-            false
-        };
-        self.ledger.item_consumed(user);
-        self.ledger.item_effect();
-        self.items.cooldown = ITEM_COOLDOWN_TICKS;
-        cues.push(Cue::ItemNotice {
-            actor: request.user,
-            item: request.item,
-            duration: 90,
-        });
-        cues.push(Cue::ItemReleased {
-            user,
-            target: request.target,
-            effect: kind,
-            discovered,
-        });
+
+        // All fallible validation precedes acquisition. From here through
+        // consumption there is one synchronous, infallible gameplay write.
+        let loan = provider.acquire_item(request, policy.effect == Scan)?;
+        self.commit_item_effect(request, policy, Some(loan));
         Ok(())
     }
 
@@ -189,121 +43,125 @@ impl Battle {
         user: ActorId,
         target: ActorId,
         item: u16,
-        cues: &mut Vec<Cue>,
     ) -> Result<()> {
-        ensure!(
-            self.actor(user)?.side == Side::Enemy,
-            "enemy item has a party user"
-        );
-        if !self.actors[user.index()].available() {
+        (self.actor(user)?.side == Side::Enemy).require("enemy item has a party user")?;
+        if !self.actors[user].available() {
             return Ok(());
         }
         let policy = *self.item_policy(item).context("unprepared enemy item")?;
         let recipient = self.actor(target)?;
         let eligible = match policy.effect {
-            Effect::Revive => {
-                recipient.hp <= 0 && recipient.availability == crate::ActorAvailability::Dead
-            }
-            Effect::Recover { .. } | Effect::Buff(_) => recipient.available(),
-            Effect::Hourglass => true,
+            Revive => recipient.hp <= 0 && recipient.availability == ActorAvailability::Dead,
+            Recover { party: false, .. } | Grant { .. } => recipient.available(),
+            Hourglass => true,
             _ => anyhow::bail!("unsupported enemy item benefit"),
         };
-        if !eligible
-            || (!matches!(policy.effect, Effect::Hourglass) && recipient.side != Side::Enemy)
-        {
+        if !eligible || (policy.effect != Hourglass && recipient.side != Side::Enemy) {
             return Ok(());
         }
-        let effect = self.prepare_item_effect(Release { user, target, item }, policy)?;
-        self.commit_item_effect(effect, cues);
-        cues.push(Cue::ItemReleased {
-            user,
-            target,
-            effect: policy.effect,
-            discovered: false,
-        });
+        self.commit_item_effect(Release { user, target, item }, policy, None);
         Ok(())
     }
 
-    fn commit_item_effect(&mut self, effect: LiveEffect, cues: &mut Vec<Cue>) {
-        let LiveEffect {
-            request,
-            policy,
-            recoveries,
-            buff,
-        } = effect;
-        if matches!(policy.effect, Effect::Revive) {
-            self.enter_revival(request.target, cues);
+    /// Party and enemy releases share effect application and release feedback.
+    /// Only an inventory-backed use affects player history and cooldown.
+    fn commit_item_effect(
+        &mut self,
+        Release { user, target, item }: Release,
+        policy: Policy,
+        loan: Option<ItemLoan<'_>>,
+    ) {
+        let effect = policy.effect;
+        let record_potion = loan.is_some() && policy.records_potion_use;
+        if effect == Revive {
+            self.enter_revival(target);
         }
-        for recovery in recoveries {
-            let actor = &mut self.actors[recovery.actor.index()];
-            if let Some((hp, nominal)) = recovery.hp {
-                let applied = hp.wrapping_sub(actor.hp);
-                actor.hp = hp;
-                cues.push(Cue::Recovered {
-                    floating: true,
-                    kind: crate::RecoveryKind::Hp,
-                    actor: recovery.actor,
-                    nominal,
-                    applied,
+        let ids = self.actor_ids();
+        let mut credit = |id: ActorId| {
+            if record_potion {
+                let count = &mut self.ledger.achievements[id].potions;
+                *count = count.saturating_add(1);
+            }
+        };
+        // Battle-wide effects have no individual recipient. Only party
+        // recovery changes both the source of the modifiers and the recipients.
+        if effect != Scan && !effect.targets_user() {
+            credit(target);
+        }
+        match effect {
+            Recover { .. } | FullRecovery | Revive => {
+                let group = matches!(effect, Recover { party: true, .. });
+                let source = if group { user } else { target };
+                let conditions = &self.actors[source].conditions;
+                let compound = self.actors[source].has_ex(Ex::ExtendedConditions);
+                let sealed = conditions.effective().contains(Condition::ReduceItemEffect);
+                let amounts = match effect {
+                    Recover { hp, tp, .. } => [hp, tp],
+                    FullRecovery => [100, 100],
+                    _ => [30, 15],
+                }
+                .map(|base| match base {
+                    0 => None,
+                    _ if effect == FullRecovery => Some(100),
+                    _ => Some(i32::from(percentage(i16::from(base), compound, sealed))),
                 });
-            }
-            if let Some((tp, nominal)) = recovery.tp {
-                cues.push(Cue::Recovered {
-                    floating: true,
-                    actor: recovery.actor,
-                    kind: RecoveryKind::Tp,
-                    nominal,
-                    applied: i32::from(tp) - i32::from(actor.tp),
-                });
-                actor.tp = tp;
-            }
-            // Use the same recipients as recovery, even if their availability
-            // changes later in this update. The item user does not answer.
-            if matches!(policy.effect, Effect::PartyRecover { .. })
-                && recovery.actor != request.user
-            {
-                cues.push(Cue::AidReceived {
-                    actor: recovery.actor,
-                });
-            }
-        }
-        if let Effect::Cure(cure) = policy.effect {
-            self.apply_cure(request.target, cure, cues);
-        }
-        if let Some((buff, position)) = buff {
-            let actor = &mut self.actors[request.target.index()];
-            if let Some(kind) = buff.commit(actor) {
-                cues.push(Cue::ConditionLabel {
-                    actor: request.target,
-                    kind,
-                    position,
-                });
-            }
-        }
-        if matches!(policy.effect, Effect::Scan) {
-            self.reveal_enemy(request.target, cues);
-        }
-        if matches!(policy.effect, Effect::AllDivide) {
-            self.items.all_divide = true;
-        }
-        match policy.effect {
-            Effect::AllMultiply => self.items.all_multiply = true,
-            Effect::Haste { percent, updates } => {
-                self.set_haste(request.target, crate::ActionRate::new(percent, updates));
-            }
-            Effect::UnisonGauge if self.prepared.unison_available => {
-                self.unison_gauge = crate::MAX_UNISON_GAUGE;
-            }
-            Effect::Overlimit => self.grant_overlimit(request.target, cues),
-            _ => {}
-        }
-        if matches!(policy.effect, Effect::Hourglass) {
-            let user_side = self.actors[request.user.index()].side;
-            for actor in &mut self.actors {
-                if actor.side != user_side && actor.available() {
-                    actor.time_stop = HOURGLASS_TICKS;
+                if group {
+                    for (id, actor) in ids.zip(&mut self.actors) {
+                        if actor.side == Side::Party && actor.available() {
+                            credit(id);
+                            actor.recover_percentages(id, amounts, true, &mut self.cues);
+                            if id != user {
+                                self.cues.push(Cue::AidReceived { actor: id });
+                            }
+                        }
+                    }
+                } else {
+                    self.actors[target].recover_percentages(target, amounts, true, &mut self.cues);
                 }
             }
+            Scan => self.reveal_enemy(target, false),
+            AllDivide => self.items.damage.divide = true,
+            AllMultiply => self.items.damage.multiply = true,
+            Haste { percent, duration } => {
+                self.set_haste(target, crate::ActionRate::new(percent, duration))
+            }
+            UnisonGauge => {
+                if self.prepared.unison_available {
+                    self.unison_gauge = crate::MAX_UNISON_GAUGE
+                }
+            }
+            OverLimit => self.grant_overlimit(target),
+            Hourglass => {
+                let side = self.actors[user].side;
+                for actor in &mut self.actors {
+                    if actor.side != side && actor.available() {
+                        actor.time_stop = HOURGLASS_TICKS;
+                    }
+                }
+            }
+            Cure { scope } => self.apply_cure(target, scope),
+            Grant { buff } => self
+                .cues
+                .extend(self.actors[target].buff_cue(target, buff, false)),
         }
+        let discovered = if let Some(loan) = loan {
+            let learned = loan.consume(policy.records_gel_use);
+            self.ledger.item_consumed(user);
+            self.items.cooldown = ITEM_COOLDOWN_TICKS;
+            self.cues.push(Cue::ItemNotice {
+                actor: user,
+                item,
+                duration: 90,
+            });
+            learned
+        } else {
+            false
+        };
+        self.cues.push(Cue::ItemReleased {
+            user,
+            target,
+            effect,
+            discovered,
+        });
     }
 }

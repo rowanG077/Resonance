@@ -1,108 +1,139 @@
 use super::*;
-use crate::conditions::{Condition, ConditionSet};
 use crate::{
-    ActionId, ActorAvailability, HitProtection, HitResult, HitRule, MeleeDefinition, Power,
-    Protection, ProtectionMode, ReactionRule, contact::Contacts,
+    Activity::{Defeated, Evading, Hurt},
+    ActorAvailability::Dead,
 };
+use crate::{HitProtection, HitResult, HitRule, Protection, ProtectionMode};
 
-fn guarding(enabled: bool, control: Control) -> Battle {
+fn guarding(enabled: bool) -> Battle {
     let mut battle = battle();
-    battle.actors[0].equipment.backstep_guard = enabled;
-    battle.actors[0].control = control;
+    battle.actors[0]
+        .equipment
+        .ex
+        .set(Ex::BackstepGuard, enabled);
+    battle.actors[0].control = Manual;
     battle.step(input([0, 0], true, 0)).unwrap();
-    assert!(!battle.is_diagnostic());
-    assert_eq!(battle.activity(ActorId(0)), Activity::Guarding);
+    observe!(!battle.is_diagnostic(), battle.activity(PLAYER) => Activity::Guarding);
     battle
 }
 
 fn begin(battle: &mut Battle) -> crate::BattleFrame {
     let frame = battle.step(input([-70, 0], true, -1)).unwrap();
-    assert!(!battle.is_diagnostic());
-    assert_eq!(battle.activity(ActorId(0)), Activity::Evading);
+    observe!(!battle.is_diagnostic(), battle.activity(PLAYER) => Activity::Evading);
     frame
 }
 
-fn contact(battle: &mut Battle, stun_chance: u8) -> HitResult {
-    battle.actors[1].position = battle.actors[0].position;
-    battle.actors[0].body.collider = Some(crate::Collider::sphere(2.));
-
-    let mut contacts = Contacts::default();
-    contacts
-        .melee(
-            ActorId(1),
-            ActionId(1),
-            &MeleeDefinition {
-                hit: HitRule {
-                    overlimit_pause: true,
-                    power: Power::Fixed(9),
-                    reaction: ReactionRule {
-                        hitstun: 60,
-                        stagger: if stun_chance == 0 { 0 } else { 200 },
-                        stun_chance,
-                        ..Default::default()
-                    },
-                    ..crate::tests::hit()
-                },
-                trail: None,
-                volume: crate::MeleeVolume::Fixed {
-                    offset: [0.; 3],
-                    radius: 20.,
-                    half_height: 20.,
-                },
-            },
-            &[],
-        )
-        .unwrap();
-    let mut cues = Vec::new();
-    contacts.resolve(battle, &mut cues, &[]).unwrap();
-    assert!(!battle.is_diagnostic());
-    cues.iter()
-        .find_map(|cue| match cue {
-            crate::Cue::Hit { actor, result, .. } if *actor == ActorId(0) => Some(*result),
-            _ => None,
-        })
-        .expect("the submitted contact must reach the backstepping actor")
+fn contact(b: &mut Battle, stun_chance: u8) -> HitResult {
+    b.actors[0].body.collider = Some(crate::Collider::sphere(2.));
+    let rule = HitRule {
+        overlimit_pause: true,
+        hitstun: 60,
+        stagger: if stun_chance == 0 { 0 } else { 200 },
+        stun_chance,
+        ..crate::tests::fixed_hit(9)
+    };
+    let hit = incoming_hit(b, ActionId(1), rule);
+    assert!(!b.is_diagnostic());
+    hit
 }
 
-#[test]
-fn backstep_starts_moving_with_optional_armor() {
-    for enabled in [false, true] {
-        let mut battle = guarding(enabled, Control::Manual);
-        let mut model = crate::tests::model_definition(1, [(0, 30.), (1, 30.)]);
-        model.reactions.backstep = Some(1);
-        set_model(&mut battle, model);
+fn equip_guard(b: &mut Battle, enabled: bool) -> Result<()> {
+    let mut gear = b.actors[PLAYER].clone();
+    gear.equipment.ex.set(Ex::BackstepGuard, enabled);
+    crate::tests::equip(b, PLAYER, gear)?;
+    assert_eq!(b.actors[PLAYER].has_ex(Ex::BackstepGuard), enabled);
+    Ok(())
+}
 
-        let position = battle.actors[0].position;
-        let frame = begin(&mut battle);
-        assert!(frame.model_requests.is_empty());
-        assert_eq!(
-            frame
-                .cues
-                .iter()
-                .filter(|cue| matches!(cue, Cue::Backstepped { actor: ActorId(0) }))
-                .count(),
-            1,
-            "audio feedback survives contact-pose preparation"
-        );
-        let owner = &battle.actors[0];
-        assert!(owner.position[0] < position[0]);
-        assert!(owner.position[1] > position[1]);
-        assert!(!owner.guard.active && !owner.movement.turning_disabled);
-        assert_eq!(
-            owner.reaction.protection.mode,
-            if enabled {
-                ProtectionMode::Armor
-            } else {
-                ProtectionMode::None
-            }
-        );
-        let next = battle.step(input([-70, 0], true, 0)).unwrap();
-        assert!(
-            !next
-                .cues
-                .iter()
-                .any(|cue| matches!(cue, Cue::Backstepped { .. }))
-        );
+commands! {
+    backstep_starts_moving_with_optional_armor(
+        b[PLAYER] = guarding(enabled); enabled in [false, true]
+    ) {
+        {
+            let mut model = crate::tests::model_definition(1, [(0, 30.), (1, 30.)]);
+            model.reactions.backstep = Some(1);
+            b.show_models_with([(PLAYER, model)], Default::default())?;
+            let position = b.actors[PLAYER].position;
+            let frame = begin(b);
+        } [p] => [
+            frame.model_requests.is_empty(),
+            count_cues!(frame.cues, Cue::Backstepped { actor: PLAYER }) => 1,
+            p.position[0] < position[0], p.position[1] > position[1],
+            !p.guard.active, !p.movement.turning_disabled,
+            p.reaction.protection.mode =>
+                if enabled { ProtectionMode::Armor } else { ProtectionMode::None },
+        ];
+        input([-70, 0], true, 0) -> next => [count_cues!(next.cues, Cue::Backstepped { .. }) => 0];
+    }
+
+    backstep_guard_common_clock_holds_in_menus_and_expires_during_local_hit_stop(
+        b[PLAYER] = guarding(true)
+    ) {
+        {
+            begin(b);
+            let position = b.actors[PLAYER].position;
+        }
+        Pause [p] => [!b.is_diagnostic(), p.reaction.protection.remaining => 29, p.position => position];
+        {
+            use ProtectionMode::{Armor, None};
+            b.actors[PLAYER].hit_stop = 100;
+            let visits = (1u8..=29).map(|visit| {
+                let mode = if visit == 29 { None } else { Armor };
+                (Tick, (100 - visit, 29 - u32::from(visit), mode))
+            });
+            b.trace(visits, |b, _| {
+                assert!(!b.is_diagnostic());
+                let p = &b.actors[PLAYER];
+                let guard = p.reaction.protection;
+                (p.hit_stop, guard.remaining, guard.mode)
+            })?;
+            let hit = contact(b, 0); // Disable stun/stagger for ordinary hurt.
+        } => [hit.protection => HitProtection::None, hit.hp_change => -9, b.activity(PLAYER) => Hurt];
+    }
+
+    backstep_armor_allows_damage_but_prevents_interruption(
+        b[PLAYER] = guarding(armored);
+        (armored, chance, expected) in [(false, 0, Hurt), (true, 255, Evading)]
+    ) {
+        {
+            b.actors[1].tp = 0;
+            begin(b);
+            let hp = b.actors[PLAYER].hp;
+            let hit = contact(b, chance);
+        } [p] => [
+            p.hp => hp - 9, hit.suppresses_reaction() => armored,
+            b.activity(PLAYER) => expected, b.actors[1].tp => 1,
+        ];
+        Wait(120) => [b.activity(PLAYER) => Idle];
+    }
+
+    backstep_guard_lethal_contact_normalizes_result_and_clears_the_live_timer(
+        b[PLAYER] = guarding(true)
+    ) {
+        {
+            b.actors[PLAYER].hp = 1;
+            begin(b);
+            let hit = contact(b, 0);
+        } [p] => [
+            hit.hp_change => -1, hit.protection => HitProtection::None, !hit.suppresses_reaction(),
+            b.activity(PLAYER) => Defeated, p.availability => Dead,
+            p.reaction.protection => Protection::default(),
+        ];
+    }
+
+    backstep_guard_equipment_and_mode_refresh_preserve_existing_entry_and_timer(
+        b[PLAYER] = guarding(true)
+    ) {
+        {
+            begin(b);
+            let before = b.actors[PLAYER].reaction.clone();
+            equip_guard(b, false)?;
+        } [p] => [p.reaction => before];
+        { b.actors[PLAYER].control = Auto; }
+        Tick [p] => [
+            !b.is_diagnostic(), b.activity(PLAYER) => Evading, p.reaction.protection.remaining => 28,
+        ];
+        { equip_guard(b, true)?; } [p] => [p.reaction.protection.remaining => 28];
     }
 }
 
@@ -117,16 +148,18 @@ fn backstep_forms_use_distinct_movement_and_recovery() {
     for (floating, speed, lift, recovery, delay) in
         [(false, 11., 12.5, 2, 17), (true, 14.3, 0., 0, 12)]
     {
-        let mut battle = guarding(true, Control::Manual);
-        battle.prepared.actor_setup[0].floating_backstep = floating;
+        let mut battle = guarding(true);
+        battle.rules_mut().actor_setup[0].floating_backstep = floating;
         let mut model = crate::tests::model_definition(1, [(0, 60.), (1, 60.), (2, 60.)]);
         model.reactions.backstep = Some(1);
         model.reactions.landing = Some(2);
         model.idle_motions[0] = Some(0);
-        set_model(&mut battle, model);
+        battle
+            .show_models_with([(PLAYER, model)], Default::default())
+            .unwrap();
         let origin = battle.actors[0].position;
         assert_eq!(step(&mut battle, input([-70, 0], true, -1)), 1);
-        crate::tests::assert_close(origin[0] - battle.actors[0].position[0], speed, 0.0001);
+        assert_close(origin[0] - battle.actors[0].position[0], speed, 0.0001);
         assert_eq!(battle.actors[0].position[1], lift);
         for update in 1..=delay {
             assert_eq!(
@@ -134,15 +167,11 @@ fn backstep_forms_use_distinct_movement_and_recovery() {
                 if update < delay { 1 } else { recovery }
             );
         }
-        let motion = battle
-            .models()
-            .unwrap()
-            .main_motion_observation(ActorId(0))
-            .unwrap();
+        let motion = battle.motion(PLAYER);
         assert_eq!(motion.repeat, floating);
         assert!(battle.actors[0].movement.forward > 0.);
-        assert_eq!(battle.activity(ActorId(0)), Activity::Evading);
-        step_until(&mut battle, Activity::Idle, 30);
+        assert_eq!(battle.activity(PLAYER), Activity::Evading);
+        battle.until_activity(PLAYER, Activity::Idle, 30).unwrap();
         if floating {
             assert!(battle.actors[0].reaction.protection.remaining > 0);
         }
@@ -152,6 +181,12 @@ fn backstep_forms_use_distinct_movement_and_recovery() {
 
 #[test]
 fn backstep_guard_requires_the_actual_guard_away_edge_and_excludes_jump() {
+    #[track_caller]
+    fn unprotected(battle: &Battle, expected: Activity) {
+        assert!(!battle.is_diagnostic());
+        assert_eq!(battle.activity(PLAYER), expected);
+        assert_eq!(battle.actors[0].reaction.protection, Protection::default());
+    }
     for (stick, edge, held, hit_stop, blocked) in [
         ([-70, 0], 0, true, 0, false),
         ([70, 0], 1, true, 0, false),
@@ -160,143 +195,30 @@ fn backstep_guard_requires_the_actual_guard_away_edge_and_excludes_jump() {
         ([-70, 0], -1, true, 2, false),
         ([-70, 0], -1, true, 0, true),
     ] {
-        let mut battle = guarding(true, Control::Manual);
+        let mut battle = guarding(true);
         battle.actors[0].hit_stop = hit_stop;
         if blocked {
-            battle.actors[0].conditions =
-                crate::conditions::Conditions::new(crate::conditions::Layers {
-                    intrinsic: ConditionSet::of(&[Condition::Heavy]),
-                    ..Default::default()
-                });
+            heavy(&mut battle);
         }
         battle.step(input(stick, held, edge)).unwrap();
         assert!(!battle.is_diagnostic());
-        assert_eq!(
-            battle.activity(ActorId(0)),
-            if held || hit_stop > 0 {
-                Activity::Guarding
-            } else {
-                Activity::Idle
-            }
-        );
-        assert_eq!(battle.actors[0].reaction.protection, Protection::default());
+        let expected = if held || hit_stop > 0 { Guarding } else { Idle };
+        unprotected(&battle, expected);
     }
     let mut idle = battle();
-    idle.actors[0].equipment.backstep_guard = true;
+    idle.actors[0].equip_ex([Ex::BackstepGuard]);
     idle.step(input([-70, 0], true, -1)).unwrap();
-    assert!(!idle.is_diagnostic());
-    assert_eq!(idle.activity(ActorId(0)), Activity::Guarding);
-    assert_eq!(idle.actors[0].reaction.protection, Protection::default());
+    unprotected(&idle, Activity::Guarding);
 
-    let mut jump = guarding(true, Control::Manual);
+    let mut jump = guarding(true);
     for _ in 0..6 {
         jump.step(input([0, 70], true, 0)).unwrap();
         assert!(!jump.is_diagnostic());
     }
-    assert_eq!(jump.activity(ActorId(0)), Activity::Jumping);
-    assert_eq!(jump.actors[0].reaction.protection, Protection::default());
+    unprotected(&jump, Activity::Jumping);
 
-    let mut automatic = guarding(true, Control::Manual);
-    automatic.actors[0].control = Control::Auto;
+    let mut automatic = guarding(true);
+    automatic.actors[0].control = Auto;
     automatic.step(input([-70, 0], true, -1)).unwrap();
-    assert!(!automatic.is_diagnostic());
-    assert_eq!(automatic.activity(ActorId(0)), Activity::Idle);
-    assert_eq!(
-        automatic.actors[0].reaction.protection,
-        Protection::default()
-    );
-}
-
-#[test]
-fn backstep_guard_common_clock_holds_in_menus_and_expires_during_local_hit_stop() {
-    let mut battle = guarding(true, Control::Manual);
-    begin(&mut battle);
-    let position = battle.actors[0].position;
-    pause(&mut battle);
-    assert!(!battle.is_diagnostic());
-    assert_eq!(battle.actors[0].reaction.protection.remaining, 29);
-    assert_eq!(battle.actors[0].position, position);
-    battle.actors[0].hit_stop = 100;
-    for visit in 1..=29 {
-        battle.step(BattleInput::default()).unwrap();
-        assert!(!battle.is_diagnostic());
-        assert_eq!(battle.actors[0].hit_stop, 100 - visit);
-        assert_eq!(
-            battle.actors[0].reaction.protection.remaining,
-            29 - u32::from(visit)
-        );
-        assert_eq!(
-            battle.actors[0].reaction.protection.mode,
-            if visit == 29 {
-                ProtectionMode::None
-            } else {
-                ProtectionMode::Armor
-            }
-        );
-    }
-    let hit = contact(&mut battle, 0); // Disable stun/stagger for ordinary hurt.
-    assert_eq!(hit.protection, HitProtection::None);
-    assert_eq!(hit.hp_change, -9);
-    assert_eq!(battle.activity(ActorId(0)), Activity::Hurt);
-}
-
-#[test]
-fn backstep_armor_allows_damage_but_prevents_interruption() {
-    for armored in [false, true] {
-        let mut battle = guarding(armored, Control::Manual);
-        battle.actors[1].tp = 0;
-        begin(&mut battle);
-        let hp = battle.actors[0].hp;
-        let hit = contact(&mut battle, if armored { 255 } else { 0 });
-        assert_eq!(battle.actors[0].hp, hp - 9);
-        assert_eq!(hit.suppresses_reaction(), armored);
-        assert_eq!(
-            battle.activity(ActorId(0)),
-            if armored {
-                Activity::Evading
-            } else {
-                Activity::Hurt
-            }
-        );
-        assert_eq!(battle.actors[1].tp, 1);
-        crate::tests::step_idle(&mut battle, 120).unwrap();
-        assert_eq!(battle.activity(ActorId(0)), Activity::Idle);
-    }
-}
-
-#[test]
-fn backstep_guard_lethal_contact_normalizes_result_and_clears_the_live_timer() {
-    let mut battle = guarding(true, Control::Manual);
-    battle.actors[0].hp = 1;
-    begin(&mut battle);
-    let hit = contact(&mut battle, 0);
-    assert_eq!(hit.hp_change, -1);
-    assert_eq!(hit.protection, HitProtection::None);
-    assert!(!hit.suppresses_reaction());
-    assert_eq!(battle.activity(ActorId(0)), Activity::Defeated);
-    assert_eq!(battle.actors[0].availability, ActorAvailability::Dead);
-    assert_eq!(battle.actors[0].reaction.protection, Protection::default());
-}
-
-#[test]
-fn backstep_guard_equipment_and_mode_refresh_preserve_existing_entry_and_timer() {
-    let mut battle = guarding(true, Control::Manual);
-    begin(&mut battle);
-    let before = battle.actors[0].reaction.clone();
-    let mut replacement = battle.actors[0].clone();
-    replacement.equipment.backstep_guard = false;
-    crate::tests::equip(&mut battle, ActorId(0), replacement).unwrap();
-    assert!(!battle.actors[0].equipment.backstep_guard);
-    assert_eq!(battle.actors[0].reaction, before);
-    // Active movement continues after a control-mode edit.
-    battle.actors[0].control = Control::Auto;
-    battle.step(BattleInput::default()).unwrap();
-    assert!(!battle.is_diagnostic());
-    assert_eq!(battle.activity(ActorId(0)), Activity::Evading);
-    assert_eq!(battle.actors[0].reaction.protection.remaining, 28);
-    let mut replacement = battle.actors[0].clone();
-    replacement.equipment.backstep_guard = true;
-    crate::tests::equip(&mut battle, ActorId(0), replacement).unwrap();
-    assert!(battle.actors[0].equipment.backstep_guard);
-    assert_eq!(battle.actors[0].reaction.protection.remaining, 28);
+    unprotected(&automatic, Activity::Idle);
 }

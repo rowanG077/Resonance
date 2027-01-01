@@ -1,273 +1,71 @@
 //! Known technique identities, including the maintained elemental variants.
-ids! {
-    pub enum TechniqueId: u16 {
-        DemonFangLloyd = 1 => "demon-fang-lloyd",
-        DoubleDemonFangLloyd = 2 => "double-demon-fang-lloyd",
-        DemonicChaos = 3 => "demonic-chaos",
-        FierceDemonFangLloyd = 4 => "fierce-demon-fang-lloyd",
-        DemonicCircle = 5 => "demonic-circle",
-        TigerBlade = 6 => "tiger-blade",
-        TigerRage = 7 => "tiger-rage",
-        HeavyTigerBlade = 8 => "heavy-tiger-blade",
-        TwinTigerBlade = 9 => "twin-tiger-blade",
-        SonicThrustLloyd = 10 => "sonic-thrust-lloyd",
-        HurricaneThrustLloyd = 11 => "hurricane-thrust-lloyd",
-        SuperSonicThrustLloyd = 12 => "super-sonic-thrust-lloyd",
-        SwordRain = 13 => "sword-rain",
-        SwordRainAlpha = 14 => "sword-rain-alpha",
-        SwordRainBeta = 15 => "sword-rain-beta",
-        SonicSwordRain = 16 => "sonic-sword-rain",
-        Tempest = 17 => "tempest",
-        OmegaTempest = 18 => "omega-tempest",
-        PsiTempest = 19 => "psi-tempest",
-        BeastLloyd = 20 => "beast-lloyd",
-        RagingBeast = 21 => "raging-beast",
-        HuntingBeast = 22 => "hunting-beast",
-        DemonicTigerBlade = 23 => "demonic-tiger-blade",
-        DemonicThrust = 24 => "demonic-thrust",
-        RainingTigerBlade = 25 => "raining-tiger-blade",
-        TempestThrust = 26 => "tempest-thrust",
-        TempestBeast = 27 => "tempest-beast",
-        BeastSwordRain = 28 => "beast-sword-rain",
-        RisingFalcon = 29 => "rising-falcon",
-        FinalJustice = 30 => "final-justice",
-        SonicBurst = 31 => "sonic-burst",
-        AuroraSlash = 32 => "aurora-slash",
-        HolyGuardian = 33 => "holy-guardian",
-        Guardian = 34 => "guardian",
-        RayThrust = 35 => "ray-thrust",
-        DualRayThrust = 36 => "dual-ray-thrust",
-        TripleRayThrust = 37 => "triple-ray-thrust",
-        RaySatellite = 38 => "ray-satellite",
-        TripleRaySatellite = 39 => "triple-ray-satellite",
-        PowHammer = 40 => "pow-hammer",
-        PowPowHammer = 41 => "pow-pow-hammer",
-        HammerRain = 42 => "hammer-rain",
-        ParaBall = 43 => "para-ball",
-        TorrentialParaBall = 44 => "torrential-para-ball",
-        RingWhirlwind = 45 => "ring-whirlwind",
-        RingCyclone = 46 => "ring-cyclone",
-        ListraColette47 = 47 => "listra-colette-47",
-        WhirlwindRush = 48 => "whirlwind-rush",
-        ListraColette49 = 49 => "listra-colette-49",
-        GrandChariot = 50 => "grand-chariot",
-        GrandFall = 51 => "grand-fall",
-        StardustCross = 52 => "stardust-cross",
-        MirageSaber = 53 => "mirage-saber",
-        DancingSickles = 54 => "dancing-sickles",
-        FinalFury = 55 => "final-fury",
-        AngelFeathers = 56 => "angel-feathers",
-        HolySong = 57 => "holy-song",
-        JudgmentColetteAndZelos = 58 => "judgment-colette-and-zelos",
-        Sacrifice = 59 => "sacrifice",
-        GrandCross = 60 => "grand-cross",
-        Sephiroth = 61 => "sephiroth",
-        AquaEdge = 62 => "aqua-edge",
-        Spread = 63 => "spread",
-        TidalWave = 64 => "tidal-wave",
-        AquaLaser = 65 => "aqua-laser",
-        FireBallGenis = 66 => "fire-ball-genis",
-        EruptionGenis = 67 => "eruption-genis",
-        Explosion = 68 => "explosion",
-        FlameLance = 69 => "flame-lance",
-        WindBladeGenis = 70 => "wind-blade-genis",
-        AirThrustGenis = 71 => "air-thrust-genis",
-        Cyclone = 72 => "cyclone",
-        AirBlade = 73 => "air-blade",
-        StoneBlastGenis = 74 => "stone-blast-genis",
-        Stalagmite = 75 => "stalagmite",
-        GroundDasher = 76 => "ground-dasher",
-        GraveGenis = 77 => "grave-genis",
-        LightningGenis = 78 => "lightning-genis",
-        SparkWave = 79 => "spark-wave",
-        Indignation = 80 => "indignation",
-        ThunderBladeGenis = 81 => "thunder-blade-genis",
-        Icicle = 82 => "icicle",
-        IceTornado = 83 => "ice-tornado",
-        FreezeLancer = 84 => "freeze-lancer",
-        RagingMist = 85 => "raging-mist",
-        DreadedWave = 86 => "dreaded-wave",
-        Gungnir = 87 => "gungnir",
-        SpiralFlare = 88 => "spiral-flare",
-        ThunderArrow = 89 => "thunder-arrow",
-        GravityWell = 90 => "gravity-well",
-        Atlas = 91 => "atlas",
-        Absolute = 92 => "absolute",
-        EarthBite = 93 => "earth-bite",
-        PrismSword = 94 => "prism-sword",
-        MeteorStorm = 95 => "meteor-storm",
-        DivinePower = 96 => "divine-power",
-        Tetraspell = 97 => "tetraspell",
-        FirstAidRaine = 98 => "first-aid-raine",
-        Nurse = 99 => "nurse",
-        Heal = 100 => "heal",
-        Recover = 101 => "recover",
-        Purify = 102 => "purify",
-        Restore = 103 => "restore",
-        Dispel = 104 => "dispel",
-        Nullify = 105 => "nullify",
-        AntiMagic = 106 => "anti-magic",
-        Sharpness = 107 => "sharpness",
-        Acuteness = 108 => "acuteness",
-        Keenness = 109 => "keenness",
-        Barrier = 110 => "barrier",
-        FieldBarrier = 111 => "field-barrier",
-        Permaguard = 112 => "permaguard",
-        Photon = 113 => "photon",
-        Ray = 114 => "ray",
-        HolyLance = 115 => "holy-lance",
-        Charge = 116 => "charge",
-        HealingStream = 117 => "healing-stream",
-        HealingWind = 118 => "healing-wind",
-        Cure = 119 => "cure",
-        HealingCircle = 120 => "healing-circle",
-        Resurrection = 121 => "resurrection",
-        Revitalize = 122 => "revitalize",
-        Revive = 123 => "revive",
-        MagicShell = 124 => "magic-shell",
-        PyreSeal = 125 => "pyre-seal",
-        PowerSeal = 126 => "power-seal",
-        PowerSealPinion = 127 => "power-seal-pinion",
-        PowerSealAbsolute = 128 => "power-seal-absolute",
-        SerpentSeal = 129 => "serpent-seal",
-        SerpentSealPinion = 130 => "serpent-seal-pinion",
-        SSealAbsolute = 131 => "s-seal-absolute",
-        MirageSeal = 132 => "mirage-seal",
-        MirageSealPinion = 133 => "mirage-seal-pinion",
-        MSealAbsolute = 134 => "m-seal-absolute",
-        LifeSeal = 135 => "life-seal",
-        SpiritSeal = 136 => "spirit-seal",
-        SSealFire = 137 => "s-seal-fire",
-        TSealEarth = 138 => "t-seal-earth",
-        SummonCorrine = 139 => "summon-corrine",
-        ForceSeal = 140 => "force-seal",
-        DemonSeal = 141 => "demon-seal",
-        PurgatorySeal = 142 => "purgatory-seal",
-        CycloneSeal = 143 => "cyclone-seal",
-        Unassigned144 = 144 => "unassigned-144",
-        LightSpear = 145 => "light-spear",
-        VictoryLightSpear = 146 => "victory-light-spear",
-        LightSpearCannon = 147 => "light-spear-cannon",
-        HellPyre = 148 => "hell-pyre",
-        LightningBlade = 149 => "lightning-blade",
-        DemonSpear = 150 => "demon-spear",
-        SLightningBlade = 151 => "s-lightning-blade",
-        SpiritOfTheEarth = 152 => "spirit-of-the-earth",
-        EternalChaos = 153 => "eternal-chaos",
-        Destruction = 154 => "destruction",
-        DeadlyDestruction = 155 => "deadly-destruction",
-        InfiniteDestruction = 156 => "infinite-destruction",
-        FieryDestruction = 157 => "fiery-destruction",
-        Ultimate = 158 => "ultimate",
-        Punishment = 159 => "punishment",
-        DualPunishment = 160 => "dual-punishment",
-        RisingPunishment = 161 => "rising-punishment",
-        FinalityPunishment = 162 => "finality-punishment",
-        Infliction = 163 => "infliction",
-        DualInfliction = 164 => "dual-infliction",
-        ResoluteInfliction = 165 => "resolute-infliction",
-        FinalityInfliction = 166 => "finality-infliction",
-        Devastation = 167 => "devastation",
-        FiniteDevastation = 168 => "finite-devastation",
-        MassDevastation = 169 => "mass-devastation",
-        FieryInfliction = 170 => "fiery-infliction",
-        EternalDamnation = 171 => "eternal-damnation",
-        BeastPresea = 172 => "beast-presea",
-        EndlessInfliction = 173 => "endless-infliction",
-        EternalWind = 174 => "eternal-wind",
-        EternalDevastation = 175 => "eternal-devastation",
-        CrescentMoon = 176 => "crescent-moon",
-        SpinKick = 177 => "spin-kick",
-        TripleKick = 178 => "triple-kick",
-        Wolverine = 179 => "wolverine",
-        HeelKick = 180 => "heel-kick",
-        DragonFang = 181 => "dragon-fang",
-        SwallowKick = 182 => "swallow-kick",
-        SwallowDance = 183 => "swallow-dance",
-        DragonDance = 184 => "dragon-dance",
-        EagleDive = 185 => "eagle-dive",
-        EagleRage = 186 => "eagle-rage",
-        EagleFall = 187 => "eagle-fall",
-        RisingDragon = 188 => "rising-dragon",
-        DragonFury = 189 => "dragon-fury",
-        DragonRage = 190 => "dragon-rage",
-        HeavensCharge = 191 => "heavens-charge",
-        Healer = 192 => "healer",
-        ChiHealer = 193 => "chi-healer",
-        GrandHealer = 194 => "grand-healer",
-        TripleRageKick = 195 => "triple-rage-kick",
-        DragonStrike = 196 => "dragon-strike",
-        CrescentDarkMoon = 197 => "crescent-dark-moon",
-        HeavenRising = 198 => "heaven-rising",
-        DragonsTalon = 199 => "dragons-talon",
-        Rage = 200 => "rage",
-        Mirage = 201 => "mirage",
-        DamageGuard = 202 => "damage-guard",
-        ForceField = 203 => "force-field",
-        GuardianSeal = 204 => "guardian-seal",
-        EarthlyProtection = 205 => "earthly-protection",
-        Bastion = 206 => "bastion",
-        DemonFangZelosAndKratos = 207 => "demon-fang-zelos-and-kratos",
-        DoubleDemonFangZelosAndKratos = 208 => "double-demon-fang-zelos-and-kratos",
-        FierceDemonFangZelosAndKratos = 209 => "fierce-demon-fang-zelos-and-kratos",
-        SonicThrustZelosAndKratos = 210 => "sonic-thrust-zelos-and-kratos",
-        HurricaneThrustZelosAndKratos = 211 => "hurricane-thrust-zelos-and-kratos",
-        SuperSonicThrustZelosAndKratos = 212 => "super-sonic-thrust-zelos-and-kratos",
-        FireBallZelosAndKratos = 213 => "fire-ball-zelos-and-kratos",
-        EruptionZelosAndKratos = 214 => "eruption-zelos-and-kratos",
-        WindBladeZelosAndKratos = 215 => "wind-blade-zelos-and-kratos",
-        AirThrustZelosAndKratos = 216 => "air-thrust-zelos-and-kratos",
-        StoneBlastZelosAndKratos = 217 => "stone-blast-zelos-and-kratos",
-        GraveZelosAndKratos = 218 => "grave-zelos-and-kratos",
-        LightningZelosAndKratos = 219 => "lightning-zelos-and-kratos",
-        ThunderBladeZelosAndKratos = 220 => "thunder-blade-zelos-and-kratos",
-        FirstAidZelosAndKratos = 221 => "first-aid-zelos-and-kratos",
-        SacredLight = 222 => "sacred-light",
-        ItemThief = 223 => "item-thief",
-        ItemRover = 224 => "item-rover",
-        InspectEye = 225 => "inspect-eye",
-        AcidRain = 226 => "acid-rain",
-        TimeStop = 227 => "time-stop",
-        FalconsCrest = 228 => "falcons-crest",
-        SSealWater = 229 => "s-seal-water",
-        SSealWind = 230 => "s-seal-wind",
-        SSealLight = 231 => "s-seal-light",
-        TSealIce = 232 => "t-seal-ice",
-        TSealLightning = 233 => "t-seal-lightning",
-        TSealDarkness = 234 => "t-seal-darkness",
-        SummonFire = 235 => "summon-fire",
-        SummonWater = 236 => "summon-water",
-        SummonWind = 237 => "summon-wind",
-        SummonLight = 238 => "summon-light",
-        SummonEarth = 239 => "summon-earth",
-        SummonIce = 240 => "summon-ice",
-        SummonLightning = 241 => "summon-lightning",
-        SummonDarkness = 242 => "summon-darkness",
-        SummonOrigin = 243 => "summon-origin",
-        SummonBirth = 244 => "summon-birth",
-        SummonHeart = 245 => "summon-heart",
-        DarkSphere = 246 => "dark-sphere",
-        FairyCircle = 247 => "fairy-circle",
-        IndignationJudg = 248 => "indignation-judg",
-        HolyBinds = 249 => "holy-binds",
-        BloodyLance = 250 => "bloody-lance",
+asset_schema_derive::catalogue! {
+    pub enum TechniqueId: u16 named {
+        1..=4: DemonFangLloyd, DoubleDemonFangLloyd, DemonicChaos, FierceDemonFangLloyd;
+        5..=9: DemonicCircle, TigerBlade, TigerRage, HeavyTigerBlade, TwinTigerBlade;
+        10..=13: SonicThrustLloyd, HurricaneThrustLloyd, SuperSonicThrustLloyd, SwordRain;
+        14..=18: SwordRainAlpha, SwordRainBeta, SonicSwordRain, Tempest, OmegaTempest;
+        19: PsiTempest;
+        20..=24: BeastLloyd, RagingBeast, HuntingBeast, DemonicTigerBlade, DemonicThrust;
+        25..=29: RainingTigerBlade, TempestThrust, TempestBeast, BeastSwordRain, RisingFalcon;
+        30..=35: FinalJustice, SonicBurst, AuroraSlash, HolyGuardian, Guardian, RayThrust;
+        36..=39: DualRayThrust, TripleRayThrust, RaySatellite, TripleRaySatellite;
+        40..=44: PowHammer, PowPowHammer, HammerRain, ParaBall, TorrentialParaBall;
+        45..=49: RingWhirlwind, RingCyclone, ListraColette47, WhirlwindRush, ListraColette49;
+        50..=55: GrandChariot, GrandFall, StardustCross, MirageSaber, DancingSickles, FinalFury;
+        56..=59: AngelFeathers, HolySong, JudgmentColetteAndZelos, Sacrifice;
+        60..=66: GrandCross, Sephiroth, AquaEdge, Spread, TidalWave, AquaLaser, FireBallGenis;
+        67..=69: EruptionGenis, Explosion, FlameLance;
+        70..=75: WindBladeGenis, AirThrustGenis, Cyclone, AirBlade, StoneBlastGenis, Stalagmite;
+        76..=79: GroundDasher, GraveGenis, LightningGenis, SparkWave;
+        80..=85: Indignation, ThunderBladeGenis, Icicle, IceTornado, FreezeLancer, RagingMist;
+        86..=89: DreadedWave, Gungnir, SpiralFlare, ThunderArrow;
+        90..=96: GravityWell, Atlas, Absolute, EarthBite, PrismSword, MeteorStorm, DivinePower;
+        97..=99: Tetraspell, FirstAidRaine, Nurse;
+        100..=107: Heal, Recover, Purify, Restore, Dispel, Nullify, AntiMagic, Sharpness;
+        108..=109: Acuteness, Keenness;
+        110..=116: Barrier, FieldBarrier, Permaguard, Photon, Ray, HolyLance, Charge;
+        117..=119: HealingStream, HealingWind, Cure;
+        120..=125: HealingCircle, Resurrection, Revitalize, Revive, MagicShell, PyreSeal;
+        126..=129: PowerSeal, PowerSealPinion, PowerSealAbsolute, SerpentSeal;
+        130..=134: SerpentSealPinion, SSealAbsolute, MirageSeal, MirageSealPinion, MSealAbsolute;
+        135..=139: LifeSeal, SpiritSeal, SSealFire, TSealEarth, SummonCorrine;
+        140..=145: ForceSeal, DemonSeal, PurgatorySeal, CycloneSeal, Unassigned144, LightSpear;
+        146..=149: VictoryLightSpear, LightSpearCannon, HellPyre, LightningBlade;
+        150..=154: DemonSpear, SLightningBlade, SpiritOfTheEarth, EternalChaos, Destruction;
+        155..=158: DeadlyDestruction, InfiniteDestruction, FieryDestruction, Ultimate;
+        159: Punishment;
+        160..=163: DualPunishment, RisingPunishment, FinalityPunishment, Infliction;
+        164..=167: DualInfliction, ResoluteInfliction, FinalityInfliction, Devastation;
+        168..=169: FiniteDevastation, MassDevastation;
+        170..=173: FieryInfliction, EternalDamnation, BeastPresea, EndlessInfliction;
+        174..=178: EternalWind, EternalDevastation, CrescentMoon, SpinKick, TripleKick;
+        179: Wolverine;
+        180..=185: HeelKick, DragonFang, SwallowKick, SwallowDance, DragonDance, EagleDive;
+        186..=189: EagleRage, EagleFall, RisingDragon, DragonFury;
+        190..=195: DragonRage, HeavensCharge, Healer, ChiHealer, GrandHealer, TripleRageKick;
+        196..=199: DragonStrike, CrescentDarkMoon, HeavenRising, DragonsTalon;
+        200..=205: Rage, Mirage, DamageGuard, ForceField, GuardianSeal, EarthlyProtection;
+        206..=208: Bastion, DemonFangZelosAndKratos, DoubleDemonFangZelosAndKratos;
+        209: FierceDemonFangZelosAndKratos;
+        210..=211: SonicThrustZelosAndKratos, HurricaneThrustZelosAndKratos;
+        212..=213: SuperSonicThrustZelosAndKratos, FireBallZelosAndKratos;
+        214..=216: EruptionZelosAndKratos, WindBladeZelosAndKratos, AirThrustZelosAndKratos;
+        217..=219: StoneBlastZelosAndKratos, GraveZelosAndKratos, LightningZelosAndKratos;
+        220..=223: ThunderBladeZelosAndKratos, FirstAidZelosAndKratos, SacredLight, ItemThief;
+        224..=229: ItemRover, InspectEye, AcidRain, TimeStop, FalconsCrest, SSealWater;
+        230..=235: SSealWind, SSealLight, TSealIce, TSealLightning, TSealDarkness, SummonFire;
+        236..=239: SummonWater, SummonWind, SummonLight, SummonEarth;
+        240..=244: SummonIce, SummonLightning, SummonDarkness, SummonOrigin, SummonBirth;
+        245..=249: SummonHeart, DarkSphere, FairyCircle, IndignationJudg, HolyBinds;
+        250: BloodyLance;
         /// Colette's technique selects battle scene 296. The original
         /// technique table masks the name as `-????-`.
-        HolyJudgment = 251 => "unassigned-251",
-        JudgmentKratos = 252 => "judgment-kratos",
-        LightningThrust = 253 => "lightning-thrust",
-        LightningTiger = 254 => "lightning-tiger",
-        GraveBladeLloyd = 255 => "grave-blade-lloyd",
-        GraveBladeZelosAndKratos = 256 => "grave-blade-zelos-and-kratos",
-        IceHammer = 257 => "ice-hammer",
-        SuperSwallowDance = 258 => "super-swallow-dance",
-        RisingPhoenix = 259 => "rising-phoenix",
+        251..=253: HolyJudgment = "unassigned-251", JudgmentKratos, LightningThrust;
+        254..=257: LightningTiger, GraveBladeLloyd, GraveBladeZelosAndKratos, IceHammer;
+        258..=259: SuperSwallowDance, RisingPhoenix;
         // Steam adds two techniques at IDs 260 and 261.
-        BlazingTempest = 262 => "blazing-tempest",
-        DecisiveSlice = 263 => "decisive-slice",
-        PunishingGale = 264 => "punishing-gale",
-        DecimatingStorm = 265 => "decimating-storm",
-        BlazingStrike = 266 => "blazing-strike",
-        StormDance = 267 => "storm-dance",
+        262..=266: BlazingTempest, DecisiveSlice, PunishingGale, DecimatingStorm, BlazingStrike;
+        267: StormDance;
     }
 }

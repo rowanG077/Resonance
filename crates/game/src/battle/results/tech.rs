@@ -1,7 +1,6 @@
 //! Apply live combat effects after the menu has validated and drawn the party draft.
 use super::*;
 use crate::menu::techniques::{Edit, TargetKind};
-use anyhow::{Result, ensure};
 use resonance_battle::{ActorId, Battle, Control};
 
 impl Candidate {
@@ -12,46 +11,23 @@ impl Candidate {
     ) -> Result<()> {
         let slot = self
             .setup
-            .actors
-            .iter()
-            .position(|&(id, _)| id == actor)
+            .slot(actor)
             .context("control selector actor is absent")?;
         let mode = battle.show_or_cycle_control_mode(actor)?;
         self.party.settings.battle_controls[slot] = saved_control_mode(mode)?;
         Ok(())
     }
 
-    pub(in crate::battle) fn tech_actor(
-        setup: &Setup,
-        character: &CharacterKey,
-    ) -> Result<ActorId> {
-        setup
-            .actors
-            .iter()
-            .find(|(_, saved)| saved == character)
-            .map(|&(actor, _)| actor)
+    pub(super) fn tech_actor(&self, character: &CharacterKey) -> Result<ActorId> {
+        self.setup
+            .actor(character)
             .context("Tech character has no live actor")
     }
 
-    pub(in crate::battle) fn queue_tech_target(
-        &mut self,
-        battle: &mut Battle,
-        target: crate::battle::command::TechTarget,
-    ) -> Result<bool> {
-        let Some(selected) = target.selected else {
-            return Ok(false);
-        };
-        let Some(prepared) = battle.prepared_technique(target.actor, target.technique) else {
-            return Ok(false);
-        };
-        battle.queue_technique_target_from(target.actor, prepared.action, selected, target.issuer)
-    }
-
     pub(super) fn apply_tech_effect(&self, battle: &mut Battle, edit: Edit) -> Result<()> {
-        let actor = |member: usize| {
-            Self::tech_actor(&self.setup, &self.menu_party().members[member].character)
-        };
+        let actor = |member: usize| self.tech_actor(&self.menu_party().members[member].character);
         match edit {
+            Edit::PartyOnly => {}
             Edit::Unison { member, technique } => {
                 let id = technique
                     .as_ref()
@@ -84,8 +60,7 @@ impl Candidate {
                     .action;
                 battle.set_technique_enabled(actor, action, enabled)?;
             }
-            Edit::Shortcut { .. } | Edit::RemoveBinding { .. } | Edit::TransferBinding(_) => {}
-            _ => anyhow::bail!("unexpected live Tech effect"),
+            Edit::BattleCast { .. } => anyhow::bail!("unexpected live Tech effect"),
         }
         Ok(())
     }
@@ -105,12 +80,11 @@ impl Candidate {
             .members
             .get(member)
             .context("Tech caster is absent")?;
-        ensure!(
-            caster.active_arte(technique),
-            "Tech caster has not learned this arte"
-        );
-        let actor = Self::tech_actor(&self.setup, &caster.character)?;
-        let technique = Self::technique_id(&self.session, technique)?;
+        caster
+            .active_arte(technique)
+            .require("Tech caster has not learned this arte")?;
+        let actor = self.tech_actor(&caster.character)?;
+        let technique = self.technique_handle(technique)?;
         let prepared = *battle
             .prepared_technique(actor, technique)
             .context("Tech queue action is not prepared")?;
@@ -161,8 +135,8 @@ impl Candidate {
         let (Some(party), Some(menu)) = (&mut self.menu_party, &mut self.script.screen) else {
             return false;
         };
-        let binding = &mut menu.0.drafts_mut().arte_binding;
-        let (captured, changed) = binding.capture_physical(party, &self.menus, held);
+        let binding = &mut menu.drafts_mut().arte_binding;
+        let (captured, changed) = binding.capture_physical(party, &self.session.rules, held);
         if changed {
             self.publish_menu_edits();
         }

@@ -1,10 +1,10 @@
 //! DLS volume envelopes using cooked logarithmic conversion tables.
-use crate::volume::{Ramp, frames_from_millis};
+use crate::{envelope::Generator, volume::frames_from_millis};
 use anyhow::{Result, ensure};
 
-const LOG_MAXIMUM: i32 = 193 << 16;
+pub(crate) const LOG_MAXIMUM: i32 = 193 << 16;
 
-#[derive(Clone, serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct Tables {
     #[serde(with = "crate::package::array")]
     pub attenuation: [u16; 194],
@@ -19,20 +19,12 @@ impl Tables {
         Ok(())
     }
 
-    fn level(&self, logarithmic: i32) -> i32 {
+    pub(crate) fn level(&self, logarithmic: i32) -> i32 {
         let position = LOG_MAXIMUM - logarithmic.clamp(0, LOG_MAXIMUM);
-        let index = (position >> 16) as usize;
-        let initial = i32::from(self.attenuation[index]);
-        let target = i32::from(
-            *self
-                .attenuation
-                .get(index + 1)
-                .unwrap_or(&self.attenuation[index]),
-        );
-        (initial << 16) + (target - initial) * (position & 65535)
+        crate::volume::table_gain(&self.attenuation, position as u32)
     }
 
-    fn logarithmic(&self, value: i32) -> i32 {
+    pub(crate) fn logarithmic(&self, value: i32) -> i32 {
         for (index, pair) in self.attenuation.windows(2).enumerate() {
             let initial = i32::from(pair[0]) << 16;
             let target = i32::from(pair[1]) << 16;
@@ -60,9 +52,8 @@ pub struct Parameters {
 }
 
 /// Typed instrument envelope, before note-dependent time scaling.
-#[derive(
-    Clone, Copy, Debug, serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema,
-)]
+#[cfg_attr(test, derive(PartialEq))]
+#[symphonia_script::asset(Copy)]
 pub struct Definition {
     #[serde(flatten)]
     pub timing: Timing,
@@ -70,9 +61,8 @@ pub struct Definition {
     pub sustain: u16,
 }
 
-#[derive(
-    Clone, Copy, Debug, serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema,
-)]
+#[cfg_attr(test, derive(PartialEq))]
+#[symphonia_script::asset(Copy)]
 pub struct Timing {
     pub attack_timecents: i32,
     pub decay_timecents: i32,
@@ -130,105 +120,20 @@ impl Timing {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    Attack,
-    Decay,
-    Sustain,
-    Release,
-    Done,
-}
-
-pub struct Envelope<'a> {
-    tables: &'a Tables,
-    parameters: Parameters,
-    phase: Phase,
-    ramp: Ramp,
-    value: i32,
-}
-
-fn scaled_duration(frames: u64, distance: i32) -> u64 {
-    (u128::from(frames) * distance as u128).div_ceil(LOG_MAXIMUM as u128) as u64
-}
+pub struct Envelope<'a>(Generator<'a>);
 
 impl<'a> Envelope<'a> {
-    const MAXIMUM: i32 = 32767 << 16;
-
     pub fn new(parameters: Parameters, tables: &'a Tables) -> Result<Self> {
-        ensure!(parameters.sustain <= 193, "invalid DLS logarithmic sustain");
-        let mut envelope = Self {
-            tables,
-            parameters,
-            phase: Phase::Attack,
-            ramp: Ramp::new(0, Self::MAXIMUM, parameters.attack_frames),
-            value: 0,
-        };
-        envelope.settle();
-        Ok(envelope)
+        Generator::logarithmic(parameters, tables).map(Self)
     }
-
-    fn settle(&mut self) {
-        while self.ramp.finished() {
-            match self.phase {
-                Phase::Attack => {
-                    self.phase = Phase::Decay;
-                    let target = i32::from(self.parameters.sustain) << 16;
-                    self.ramp = Ramp::new(
-                        LOG_MAXIMUM,
-                        target,
-                        scaled_duration(self.parameters.decay_frames, LOG_MAXIMUM - target),
-                    );
-                    self.value = Self::MAXIMUM;
-                }
-                Phase::Decay => {
-                    self.phase = if self.parameters.sustain == 0 {
-                        Phase::Done
-                    } else {
-                        Phase::Sustain
-                    };
-                    self.value = if self.parameters.sustain == 0 {
-                        0
-                    } else {
-                        self.tables.level(self.ramp.value())
-                    };
-                }
-                Phase::Release => {
-                    self.phase = Phase::Done;
-                    self.value = 0;
-                }
-                Phase::Sustain | Phase::Done => break,
-            }
-        }
-    }
-
     pub fn release(&mut self) {
-        if matches!(self.phase, Phase::Release | Phase::Done) {
-            return;
-        }
-        let logarithmic = self.tables.logarithmic(self.value);
-        self.phase = Phase::Release;
-        self.ramp = Ramp::new(
-            logarithmic,
-            0,
-            scaled_duration(self.parameters.release_frames, logarithmic),
-        );
-        self.settle();
+        self.0.release();
     }
-
     pub fn is_done(&self) -> bool {
-        self.phase == Phase::Done
+        self.0.is_done()
     }
-
     pub fn next_gain(&mut self) -> u16 {
-        let gain = (self.value >> 16) as u16;
-        self.ramp.advance(1);
-        self.value = match self.phase {
-            Phase::Attack => self.ramp.value(),
-            Phase::Decay | Phase::Release => self.tables.level(self.ramp.value()),
-            Phase::Sustain | Phase::Done => self.value,
-        };
-        self.settle();
-        gain
+        self.0.next_gain()
     }
 }
 
@@ -257,34 +162,37 @@ mod tests {
         assert_eq!(slow.decay_frames, u64::from(crate::SOURCE_RATE));
         assert_eq!(slow.release_frames, frames_from_millis(493).unwrap());
         assert!(timing.resolve(193, 128, 99).is_err());
-        let wide = Timing {
-            attack_timecents: 1_600_000_000,
-            attack_velocity_scale: 1_600_000_000,
-            ..timing
+        let attack = |start, scale, velocity| {
+            let t = Timing {
+                attack_timecents: start,
+                attack_velocity_scale: scale,
+                ..timing
+            };
+            t.resolve(193, velocity, 0).map(|p| p.attack_frames)
         };
-        assert!(
-            wide.resolve(193, 127, 0).unwrap().attack_frames
-                > wide.resolve(193, 0, 0).unwrap().attack_frames
-        );
-        assert!(
-            Timing {
-                attack_timecents: i32::MAX,
-                attack_velocity_scale: i32::MAX,
-                ..timing
-            }
-            .resolve(193, 127, 0)
-            .is_err()
-        );
+        let wide = |velocity| attack(1_600_000_000, 1_600_000_000, velocity).unwrap();
+        assert!(wide(127) > wide(0));
+        assert!(attack(i32::MAX, i32::MAX, 127).is_err());
         assert_eq!(
-            Timing {
-                attack_timecents: i32::MIN,
-                ..timing
-            }
-            .resolve(193, 127, 0)
-            .unwrap()
-            .attack_frames,
+            attack(i32::MIN, timing.attack_velocity_scale, 127).unwrap(),
             0
         );
+    }
+
+    fn envelope(
+        tables: &Tables,
+        attack_frames: u64,
+        decay_frames: u64,
+        sustain: u16,
+        release_frames: u64,
+    ) -> Envelope<'_> {
+        let p = Parameters {
+            attack_frames,
+            decay_frames,
+            sustain,
+            release_frames,
+        };
+        Envelope::new(p, tables).unwrap()
     }
 
     #[test]
@@ -293,16 +201,7 @@ mod tests {
         tables.attenuation =
             std::array::from_fn(|i| ((193 - i).pow(2) * 32767 / 193usize.pow(2)) as u16);
         tables.validate().unwrap();
-        let mut env = Envelope::new(
-            Parameters {
-                attack_frames: 0,
-                decay_frames: 386,
-                sustain: 96,
-                release_frames: 386,
-            },
-            &tables,
-        )
-        .unwrap();
+        let mut env = envelope(&tables, 0, 386, 96, 386);
         let mut previous = 32767;
         for frame in 0..194 {
             let gain = env.next_gain();
@@ -327,31 +226,12 @@ mod tests {
     #[test]
     fn release_during_attack_preserves_current_gain_between_control_boundaries() {
         let tables = tables();
+        let attack = frames_from_millis(4).unwrap();
+        let release = frames_from_millis(8).unwrap();
         for elapsed in [1, 31, 33, 80] {
-            let mut env = Envelope::new(
-                Parameters {
-                    attack_frames: frames_from_millis(4).unwrap(),
-                    decay_frames: 0,
-                    sustain: 193,
-                    release_frames: frames_from_millis(8).unwrap(),
-                },
-                &tables,
-            )
-            .unwrap();
-            for _ in 0..elapsed {
-                env.next_gain();
-            }
-            let current = (env.value >> 16) as u16;
-            env.release();
-            assert_eq!(env.next_gain(), current);
-            let mut previous = current;
-            for _ in 1..frames_from_millis(8).unwrap() {
-                let gain = env.next_gain();
-                assert!(gain <= previous);
-                previous = gain;
-            }
-            assert!(env.is_done());
-            assert_eq!(env.next_gain(), 0);
+            envelope(&tables, attack, 0, 193, release)
+                .0
+                .expect_release(elapsed, release);
         }
     }
 }

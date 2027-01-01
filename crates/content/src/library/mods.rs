@@ -1,6 +1,7 @@
 //! An installed mod is a directory with its own package metadata.
 //! The player chooses its position independently of its public name.
 use super::*;
+use crate::Required;
 use resonance_formats::{MANIFEST_LIMIT, README};
 use std::io::Write;
 
@@ -33,10 +34,7 @@ pub fn starter_manifest(folder: &str) -> Result<Manifest> {
         .collect::<Vec<_>>()
         .join("-")
         .to_lowercase();
-    ensure!(
-        !name.is_empty(),
-        "choose a folder name containing letters or digits"
-    );
+    (!name.is_empty()).require("choose a folder name containing letters or digits")?;
     let title = name
         .split('-')
         .map(|word| {
@@ -65,11 +63,9 @@ pub fn init_mod(root: &Path) -> Result<()> {
     let title = &package.title;
     for parent in absolute.ancestors() {
         for marker in [MANIFEST, DESCRIPTOR] {
-            ensure!(
-                !parent.join(marker).try_exists()?,
-                "already inside a library or mod at {}",
-                parent.display()
-            );
+            (!parent.join(marker).try_exists()?).require_with(|| {
+                format!("already inside a library or mod at {}", parent.display())
+            })?;
         }
     }
     if root.try_exists()?
@@ -83,11 +79,9 @@ pub fn init_mod(root: &Path) -> Result<()> {
     reject_links(&readme)?;
     fs::create_dir_all(root)?;
     if readme.try_exists()? {
-        ensure!(
-            readme.is_file(),
-            "{} must be a regular file",
-            readme.display()
-        );
+        readme
+            .is_file()
+            .require_with(|| format!("{} must be a regular file", readme.display()))?;
     } else {
         writeln!(
             File::create_new(&readme)?,
@@ -108,11 +102,9 @@ fn unnumbered(name: &str) -> Option<&str> {
 }
 
 fn check_numbered(name: &str) -> Result<()> {
-    ensure!(
-        unnumbered(name).is_some(),
-        "invalid mod directory {name:?}. Expected NNNNNN-modname"
-    );
-    Ok(())
+    unnumbered(name)
+        .is_some()
+        .require_with(|| format!("invalid mod directory {name:?}. Expected NNNNNN-modname"))
 }
 
 // Catch the common extra directory left by extracting a ZIP. A directory
@@ -148,11 +140,12 @@ pub fn check_mod_root(directory: &Path, root: &Path) -> Result<()> {
     let directory = std::path::absolute(directory)?;
     let root = std::path::absolute(root)?;
     if let Ok(relative) = root.strip_prefix(&directory) {
-        ensure!(
-            relative.components().count() == 1,
-            "choose a numbered mod root directly inside {}",
-            directory.display()
-        );
+        (relative.components().count() == 1).require_with(|| {
+            format!(
+                "choose a numbered mod root directly inside {}",
+                directory.display()
+            )
+        })?;
         check_numbered(relative.to_str().context("non-UTF-8 mod directory name")?)?;
     }
     Ok(())
@@ -221,10 +214,9 @@ pub fn select_mods(directory: &Path, explicit: &[PathBuf]) -> Result<Vec<PathBuf
     let mut selected = Vec::new();
     for path in automatic {
         let id = name(&path)?;
-        ensure!(
-            installed.insert(id.clone()),
-            "duplicate automatic mod name {id:?}"
-        );
+        installed
+            .insert(id.clone())
+            .require_with(|| format!("duplicate automatic mod name {id:?}"))?;
         if !explicit_names.contains(&id) {
             selected.push(path);
         }

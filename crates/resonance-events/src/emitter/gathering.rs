@@ -1,9 +1,6 @@
 //! Inward stars charge a flickering glow, then disperse when released.
-use super::{normalized, particle, rotated};
-use crate::{
-    effect::{Fade, STAR_SPRITE},
-    world::random,
-};
+use super::{ParticleRandom, normalized};
+use crate::effect::{Fade, STAR_SPRITE};
 
 const PALETTE: u16 = 9;
 const STAR_SIZE: f32 = 25.;
@@ -11,41 +8,22 @@ const INWARD_SPEED: f32 = 2.;
 const RELEASE_SPEED: f32 = 6.;
 const RELEASE_STARS: usize = 250;
 
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) enum Phase {
-    #[default]
-    Gathering,
-    Charging(u32),
-    Release,
-    Done,
-}
+const GATHERING: u8 = 0;
+const CHARGING: u8 = 1;
+const RELEASE: u8 = 2;
+pub(super) const DONE: u8 = 3;
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Gathering {
-    size: f32,
-    pub phase: Phase,
-}
-impl Gathering {
-    pub fn emit(
-        &mut self,
-        center: [f32; 3],
-        born: u32,
-        clock: u32,
-        rng: &mut u32,
-        out: &mut super::Births,
-    ) {
-        random(rng);
-        let charged = matches!(self.phase, Phase::Charging(0));
-        if let Phase::Charging(remaining) = &mut self.phase {
-            *remaining = remaining.saturating_sub(1);
-        }
-        if matches!(self.phase, Phase::Done) {
+impl super::Emitter {
+    pub(super) fn gathering(&mut self, visit: super::Visit<'_, '_>) {
+        let super::Visit { src, rng, out } = visit;
+        if self.phase == DONE {
             return;
         }
-        let release = charged || matches!(self.phase, Phase::Release);
+        let charged = self.phase == CHARGING && src.age >= self.charge_ticks;
+        let release = charged || self.phase == RELEASE;
         let mut glow = |release| {
-            let mut p = particle(center, born, PALETTE, if release { 181 } else { 2 });
-            p.size = [self.size + (random(rng) % 10) as f32; 2];
+            let mut p = src.particle(PALETTE, if release { 181 } else { 2 });
+            p.size = [self.charge_size + rng.sample(10); 2];
             p.rgba[3] = if release { 200 } else { 100 };
             p.fade = Fade::Linear(if release { -2. } else { 0. });
             p.size_delta = if release { 7. } else { 0. };
@@ -58,54 +36,31 @@ impl Gathering {
         for _ in 0..if release {
             RELEASE_STARS
         } else {
-            usize::from(matches!(self.phase, Phase::Gathering))
+            usize::from(self.phase == GATHERING)
         } {
-            let spin = if random(rng).is_multiple_of(2) {
-                -3.
+            let spin = rng.signed(3.);
+            let direction = rng.tumble([if release { 1. } else { 100. }; 3]);
+            let distance = crate::effect::emission::length(direction);
+            let (lifetime, speed) = if release {
+                (61, RELEASE_SPEED)
             } else {
-                3.
+                ((distance / INWARD_SPEED) as u32 + 1, -INWARD_SPEED)
             };
-            let mut direction = [if release { 1. } else { 100. }; 3];
-            for axis in [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]] {
-                direction = rotated(direction, axis, (random(rng) % 360) as f32);
-            }
-            let distance = direction.iter().map(|v| v * v).sum::<f32>().sqrt();
-            let mut star = particle(
-                center,
-                born,
-                PALETTE,
-                if release {
-                    61
-                } else {
-                    (distance / INWARD_SPEED) as u32 + 1
-                },
-            );
-            star.recipe = STAR_SPRITE;
-            star.size = [STAR_SIZE; 2];
-            star.rotation[2] = 45.;
+            let mut star = src.light(STAR_SPRITE, PALETTE, lifetime, STAR_SIZE, 255);
             star.angular_velocity[2] = spin;
-            star.rgba[3] = 255;
-            star.fade = if release {
-                Fade::Linear(-5.)
-            } else {
-                Fade::tail(star.lifetime)
-            };
-            star.velocity = normalized(direction).map(|v| {
-                v * if release {
-                    RELEASE_SPEED
-                } else {
-                    -INWARD_SPEED
-                }
-            });
+            if release {
+                star.fade = Fade::Linear(-5.);
+            }
+            star.velocity = normalized(direction).map(|v| v * speed);
             if !release {
-                star.position = std::array::from_fn(|i| center[i] + direction[i]);
+                star.position = std::array::from_fn(|i| src.center[i] + direction[i]);
             }
             out.push(star);
         }
         if release {
-            self.phase = Phase::Done;
-        } else if clock.is_multiple_of(5) {
-            self.size = (self.size + 4.).min(200.);
+            self.phase = DONE;
+        } else if src.clock.is_multiple_of(5) {
+            self.charge_size = (self.charge_size + 4.).min(200.);
         }
     }
 }

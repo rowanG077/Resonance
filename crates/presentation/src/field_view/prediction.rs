@@ -1,12 +1,13 @@
 //! Retain the next endpoint while its committed source and inputs are unchanged.
 //! It is never promoted, dispatched to services, or used as simulation input.
+use crate::battle::prediction::{Branch, Sample};
 use crate::sparse_animation::affine::PoseEndpoint;
 use bevy::ecs::change_detection::Tick;
 use bevy::prelude::*;
-use resonance_events::camera::CameraRig;
+use resonance_events::{Fork, OperationFork, camera::CameraRig};
 use resonance_game::{
     MenuInput,
-    field::{FieldInput, FieldPrediction},
+    field::{FieldInput, FieldSession},
 };
 
 type TitleSample = (
@@ -28,14 +29,7 @@ pub(super) fn install(app: &mut App) {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Key {
-    Battle {
-        request: u64,
-        revision: u64,
-        tick: u32,
-        input: crate::battle::input::Frame,
-        last_page: bool,
-        voice_busy: resonance_battle::ActorSet,
-    },
+    Battle(Box<Sample>),
     Field(Tick, FieldInput),
     World(Tick, resonance_game::overworld::Input),
     Menu(Tick, FieldInput),
@@ -51,49 +45,35 @@ pub(crate) enum Key {
 /// Exactly one scene owns the cached branch and its operation dependencies.
 #[allow(clippy::large_enum_variant)] // Keep scene ownership inline; nested data already uses arenas.
 pub(crate) enum Endpoint {
-    Field(FieldPrediction),
-    Battle(
-        crate::battle::prediction::Endpoint,
-        resonance_events::OperationFork,
-    ),
-    Hold(resonance_events::OperationFork),
-    World(crate::overworld::Scene, resonance_events::OperationFork),
-    Title(TitleSample, resonance_events::OperationFork),
+    Field(FieldSession),
+    Battle(Box<Branch>),
+    Hold,
+    World(crate::overworld::Scene),
+    Title(TitleSample),
     Menu(resonance_game::menu::Menu),
 }
 
 impl Endpoint {
-    fn sources_unchanged(&self) -> bool {
+    pub(crate) fn field(&self) -> Option<&FieldSession> {
         match self {
-            Self::Field(next) => next.sources_unchanged(),
-            Self::Battle(_, sources)
-            | Self::Hold(sources)
-            | Self::World(_, sources)
-            | Self::Title(_, sources) => sources.sources_unchanged(),
-            Self::Menu(_) => true,
-        }
-    }
-
-    pub(crate) fn field(&self) -> Option<&resonance_game::field::FieldSession> {
-        match self {
-            Self::Field(next) => next.state.as_ref(),
+            Self::Field(next) => Some(next),
             _ => None,
         }
     }
 
     pub(crate) fn world(&self) -> Option<&crate::overworld::Scene> {
         match self {
-            Self::World(next, _) => Some(next),
+            Self::World(next) => Some(next),
             _ => None,
         }
     }
 
     pub(crate) fn menu(&self) -> Option<&resonance_game::menu::Menu> {
         match self {
-            Self::Field(next) => next.state.as_ref()?.menu.as_ref(),
-            Self::World(next, _) => next.session.menu.as_ref(),
+            Self::Field(next) => next.menu(),
+            Self::World(next) => next.session.menu.as_ref(),
             Self::Menu(next) => Some(next),
-            Self::Title(..) | Self::Battle(..) | Self::Hold(_) => None,
+            Self::Title(..) | Self::Battle(..) | Self::Hold => None,
         }
     }
 }
@@ -113,21 +93,20 @@ pub(crate) struct Prediction {
 struct Cached {
     key: Key,
     endpoint: Endpoint,
+    sources: OperationFork,
     poses: Option<Vec<PoseEndpoint>>,
 }
 
 // Persistent system queries avoid constructing allocating QueryStates per frame.
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct Scene<'w, 's> {
-    checkpoint: Option<Res<'w, super::Session>>,
+    checkpoint: Option<Res<'w, super::Checkpoint>>,
     resident: Option<Res<'w, crate::loading::Resident>>,
-    art: Option<Res<'w, super::Art>>,
+    models: super::Models<'w, 's>,
     ui: Option<Res<'w, crate::field_ui::Artwork>>,
     images: Option<Res<'w, Assets<Image>>>,
     session: Option<Res<'w, crate::new_game::Session>>,
     controls: Option<Res<'w, super::Controls>>,
-    parts: Query<'w, 's, &'static super::ActorPart>,
-    particles: Query<'w, 's, &'static crate::field_model_particles::Part>,
 }
 
 pub(super) fn reset(
@@ -135,7 +114,7 @@ pub(super) fn reset(
     options: Option<Res<crate::RunOptions>>,
     fixed: Res<Time<Fixed>>,
     testing: Option<Res<crate::testing::Controls>>,
-    loading: Option<Res<crate::loading::Pending>>,
+    loading: Option<Res<crate::new_game::Request>>,
     preferences: Option<Res<crate::config::Preferences>>,
     (session, title): (
         Option<Res<crate::new_game::Session>>,
@@ -163,7 +142,7 @@ pub(super) fn reset(
     prediction.alpha = if options.is_some_and(|o| {
         (o.speculative || enabled) && !o.headless() && o.replay.is_none() && o.capture_at.is_none()
     }) && testing.is_none_or(|t| !t.paused && !t.skipping)
-        && loading.is_none()
+        && loading.is_none_or(|r| !r.starting())
         && !prediction.reported_error
     {
         fixed.overstep_fraction().clamp(0., 1.)
@@ -189,8 +168,7 @@ pub(super) fn update(mut prediction: ResMut<Prediction>, scene: Scene) {
     {
         return;
     }
-    let (Some(session), Some(art), Some(controls)) = (scene.session, scene.art, scene.controls)
-    else {
+    let (Some(session), Some(controls)) = (scene.session, scene.controls) else {
         return;
     };
     if !session.ready_for_field
@@ -200,31 +178,18 @@ pub(super) fn update(mut prediction: ResMut<Prediction>, scene: Scene) {
             !ui.menu_published(session.field())
                 || scene.images.as_ref().is_none_or(|images| !ui.ready(images))
         })
-        || !art.ready
-        || !art.belongs_to(&session)
-        || !art.has_actor_instances(&session.field().events.world)
-        || scene.parts.iter().any(|part| !part.prepared)
-        || scene
-            .particles
-            .iter()
-            .filter(|part| part.prepared())
-            .count()
-            != session
-                .field()
-                .events
-                .world
-                .model_particles
-                .values()
-                .map(|p| art.models.get(&p.resource).map_or(1, Vec::len))
-                .sum::<usize>()
+        || !scene.models.ready(&session)
     {
         return;
     }
-    let key = Key::Field(session.last_changed(), controls.input);
-    let input = controls.input;
-    prediction.predict(key, || {
+    let key = Key::Field(session.last_changed(), controls.field);
+    let input = controls.field;
+    prediction.predict(key, |sources| {
         let _timer = crate::performance::smoothing_profile::Timer::start(0);
-        session.field().predict_next(input).map(Endpoint::Field)
+        Ok(session
+            .field()
+            .predict_next(input, sources)?
+            .map_or(Endpoint::Hold, Endpoint::Field))
     });
 }
 
@@ -236,27 +201,57 @@ impl Prediction {
 
     /// Reuse an unchanged endpoint, or release it before rebuilding scene storage.
     /// Committed frames also need an endpoint for their remaining fractional tick.
-    pub(crate) fn predict(&mut self, key: Key, visit: impl FnOnce() -> anyhow::Result<Endpoint>) {
+    pub(crate) fn predict(
+        &mut self,
+        key: Key,
+        visit: impl FnOnce(&mut OperationFork) -> anyhow::Result<Endpoint>,
+    ) {
+        if !self.reuse(|previous| previous == &key) {
+            self.build(|sources| Ok((key, visit(sources)?)));
+        }
+    }
+
+    /// Keep the four-controller sample in scene storage. A hit borrows it
+    /// without copying it, including on visits with no drawable endpoint.
+    pub(crate) fn predict_battle(
+        &mut self,
+        sample: Sample,
+        visit: impl FnOnce(&Sample, &mut OperationFork) -> anyhow::Result<Option<Box<Branch>>>,
+    ) {
+        if !self.reuse(|key| matches!(key, Key::Battle(old) if **old == sample)) {
+            self.build(|sources| {
+                let next = visit(&sample, sources)?.map_or(Endpoint::Hold, Endpoint::Battle);
+                Ok((Key::Battle(Box::new(sample)), next))
+            });
+        }
+    }
+
+    fn reuse(&mut self, matches: impl FnOnce(&Key) -> bool) -> bool {
         if self
             .cached
             .as_ref()
-            .is_some_and(|cached| cached.key == key && cached.endpoint.sources_unchanged())
+            .is_some_and(|cached| matches(&cached.key) && cached.sources.sources_unchanged())
         {
             self.active = true;
             self.reused += 1;
-            return;
+            return true;
         }
+        false
+    }
+
+    fn build(&mut self, visit: impl FnOnce(&mut OperationFork) -> anyhow::Result<(Key, Endpoint)>) {
         self.clear();
         let Some(storage) = self.storage.as_mut() else {
             return;
         };
-        match storage.execute(visit).and_then(|result| result) {
-            Ok(endpoint) => {
+        match storage.branch(visit) {
+            Ok(((key, endpoint), sources)) => {
                 self.built += 1;
                 self.active = true;
                 self.cached = Some(Cached {
                     key,
                     endpoint,
+                    sources,
                     poses: None,
                 });
             }
@@ -293,9 +288,12 @@ impl Prediction {
         Some(&self.cached.as_ref().filter(|_| self.active)?.endpoint)
     }
 
-    pub(crate) fn battle(&self) -> Option<&crate::battle::prediction::Endpoint> {
-        match self.endpoint()? {
-            Endpoint::Battle(next, _) => Some(next),
+    /// The branch and all derived render poses expire together. Its build
+    /// number distinguishes new endpoints for the view's scenery and trails.
+    pub(crate) fn battle(&mut self) -> Option<(&mut Branch, u64)> {
+        let cached = self.cached.as_mut().filter(|_| self.active)?;
+        match &mut cached.endpoint {
+            Endpoint::Battle(branch) => Some((branch, self.built)),
             _ => None,
         }
     }
@@ -310,7 +308,7 @@ impl Prediction {
 
     pub(crate) fn title(&self) -> Option<&TitleSample> {
         match self.endpoint()? {
-            Endpoint::Title(next, _) => Some(next),
+            Endpoint::Title(next) => Some(next),
             _ => None,
         }
     }
@@ -342,20 +340,20 @@ impl Prediction {
 
     pub(crate) fn report_error(&mut self, error: &anyhow::Error) {
         self.clear();
+        // This session will never predict again. Escaped allocations keep their
+        // own region alive until the last owner releases them.
+        self.storage = None;
         self.alpha = 0.;
         if !self.reported_error {
             warn!("Smoothing prediction failed; showing committed state: {error:#}");
             self.reported_error = true;
         }
     }
-    pub fn field(&self) -> Option<&resonance_game::field::FieldSession> {
+    pub fn field(&self) -> Option<&FieldSession> {
         self.endpoint()?.field()
     }
 
-    pub fn scratch<T>(
-        &mut self,
-        work: impl FnOnce(&resonance_game::field::FieldSession, f32) -> T,
-    ) -> Option<T> {
+    pub fn scratch<T>(&mut self, work: impl FnOnce(&FieldSession, f32) -> T) -> Option<T> {
         self.try_scratch(Endpoint::field, |field, alpha| Ok(work(field, alpha)))
     }
     pub fn reserve(&mut self) -> anyhow::Result<()> {
@@ -370,17 +368,19 @@ impl Prediction {
             .then_some(next)
     }
 
+    pub fn future(&self) -> Option<(&resonance_events::GameWorld, f32)> {
+        Some((&self.field()?.events.world, self.alpha))
+    }
     pub fn camera_transform(&self, current: &CameraRig) -> Transform {
         let from = super::camera_transform(current);
         let Some(next) = self.camera(current) else {
             return from;
         };
-        let to = super::camera_transform(next);
-        Transform {
-            translation: from.translation.lerp(to.translation, self.alpha),
-            rotation: from.rotation.slerp(to.rotation, self.alpha),
-            ..from
-        }
+        crate::sparse_animation::affine::interpolate(
+            from,
+            super::camera_transform(next),
+            self.alpha,
+        )
     }
 
     pub fn camera_fov(&self, current: &CameraRig) -> f32 {
@@ -395,14 +395,13 @@ pub(super) fn title(
     mut prediction: ResMut<Prediction>,
     menu: Res<crate::Menu>,
     events: Option<Res<crate::Events>>,
-    pending: Res<crate::PendingInput>,
     controls: Res<super::Controls>,
     clock: Res<crate::Clock>,
     ready: Res<crate::timing::Ready>,
     movie: Res<crate::movie::Playback>,
     boot: Res<crate::boot::Playback>,
     session: Option<Res<crate::new_game::Session>>,
-    loading: Option<Res<crate::loading::Pending>>,
+    loading: Option<Res<crate::new_game::Request>>,
     title_menu: Option<Res<crate::saves::title::TitleMenu>>,
     selector: Option<Res<crate::saves::title::Selector>>,
     game_over: Option<Res<crate::session_screen::GameOver>>,
@@ -411,7 +410,7 @@ pub(super) fn title(
 ) {
     if prediction.alpha <= 0.
         || session.is_some()
-        || loading.is_some()
+        || loading.is_some_and(|r| r.starting())
         || game_over.is_some()
         || !ready.0
         || movie.active
@@ -425,9 +424,9 @@ pub(super) fn title(
         {
             return;
         }
-        let input = controls.input.for_menu_prediction();
+        let input = controls.field.for_menu_prediction();
         let key = Key::Menu(menu.last_changed(), input);
-        prediction.predict(key, || {
+        prediction.predict(key, |_| {
             let mut next = menu.0.clone();
             next.step(input);
             Ok(Endpoint::Menu(next))
@@ -438,17 +437,17 @@ pub(super) fn title(
         }
         let mut time = clock.0;
         time.advance();
-        let input = (*pending).clone().consume(time);
+        let pending = &controls.title;
+        let input = pending.clone().consume(time);
         let key = Key::Title {
             events: events.last_changed(),
             selector: selector.last_changed(),
             menu: menu.last_changed(),
             clock: time.tick(),
-            input: (input, pending.pressed, pending.held, controls.input),
+            input: (input, pending.pressed, pending.held, controls.field),
         };
-        prediction.predict(key, || {
-            let mut fork = resonance_events::OperationFork::default();
-            let mut next = events.0.fork_for_prediction(&mut fork);
+        prediction.predict(key, |sources| {
+            let mut next = events.0.fork(sources);
             next.step()?;
             let mut state = menu.0;
             let mut selector = (*selector).clone();
@@ -457,17 +456,29 @@ pub(super) fn title(
                 input,
                 pending.pressed,
                 pending.held,
-                controls.input,
+                controls.field,
             )?;
             Ok(if action.is_none() {
-                Endpoint::Title((selector.frame().cloned().unwrap_or_default(), next), fork)
+                Endpoint::Title((selector.frame().cloned().unwrap_or_default(), next))
             } else {
-                Endpoint::Hold(fork)
+                Endpoint::Hold
             })
         });
     }
 }
 
+pub(crate) fn view(
+    world: &resonance_events::GameWorld,
+    prediction: Option<&Prediction>,
+) -> Transform {
+    let Some(camera) = &world.field_camera else {
+        return Transform::IDENTITY;
+    };
+    prediction.map_or_else(
+        || super::camera_transform(camera),
+        |p| p.camera_transform(camera),
+    )
+}
 /// Follow short periodic scrolls. Callers must identify scroll channels first:
 /// a small delta can also be an atlas-row change and must remain discrete.
 pub(crate) fn uv_offsets(from: Vec4, to: Vec4, alpha: f32) -> Vec4 {
@@ -511,48 +522,34 @@ pub(crate) fn continuous_pose(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{input::Controls, test_support::TestApp};
+
+    fn smoothing(app: &mut App, enabled: bool) {
+        app.edit_resource::<crate::config::Preferences>()
+            .settings
+            .experimental_high_fps = enabled;
+    }
 
     #[test]
     fn title_smoothing_follows_fixed_updates_and_preserves_committed_state() {
         use crate::saves::title::{Selector, selector_tests};
         use bevy::time::TimeUpdateStrategy;
-        use std::{sync::Arc, time::Duration};
+        use std::time::Duration;
         const OPACITY: &str = "menu::title_state::opacity";
-        let current = |app: &App| app.world().resource::<Selector>().ui().get(OPACITY, -1);
+        let current = |app: &App| app.read_resource::<Selector>().ui().get(OPACITY, -1);
         let step = resonance_game::clock::UPDATE_STEP;
         for frames in [1, 2, 4, 8] {
-            let bytes: Vec<_> = [4u16, 0, 0, 0, 0x20ff]
-                .into_iter()
-                .flat_map(u16::to_be_bytes)
-                .collect();
-            let events = resonance_events::EventRuntime::new(
-                Arc::new(symphonia_script::Program::decode(&bytes).unwrap()),
-                Default::default(),
-            )
-            .unwrap();
-            let mut app = App::new();
-            let session = resonance_game::TitleSession {
+            let mut app = crate::timing::tests::title(resonance_game::TitleSession {
                 reveal_requested: true,
                 ..default()
-            };
-            app.add_plugins(MinimalPlugins)
-                .insert_resource(Time::<Fixed>::from_duration(step))
-                .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO))
+            });
+            app.insert_resource(Time::<Fixed>::from_duration(step))
                 .insert_resource(crate::test_support::run_options(""))
-                .insert_resource(crate::Events(events))
-                .insert_resource(selector_tests::prepared(None, None, session, &[]).unwrap())
-                .insert_resource(crate::Menu(session))
+                .insert_resource(crate::Events(crate::test_support::empty_events()))
                 .insert_resource(crate::timing::Ready(true))
                 .init_resource::<crate::config::Preferences>()
                 .init_resource::<crate::Clock>()
-                .init_resource::<crate::PendingInput>()
-                .init_resource::<super::super::Controls>()
-                .init_resource::<crate::movie::Playback>()
-                .init_resource::<crate::boot::Playback>()
-                .init_resource::<crate::audio::MenuSounds>()
                 .init_resource::<crate::diagnostics::Diagnostics>()
-                .init_resource::<crate::scene::FieldAssets>()
-                .init_resource::<crate::sparse_animation::affine::Locals>()
                 .init_resource::<Assets<Image>>()
                 .init_resource::<Assets<crate::TitleText>>()
                 .init_resource::<Assets<crate::TitleOutput>>()
@@ -563,82 +560,63 @@ mod tests {
                 )
                 .add_systems(Update, (crate::scene::animate_field, crate::layout).chain());
             install(&mut app);
-            let image = app
-                .world_mut()
-                .resource_mut::<Assets<Image>>()
-                .add(Image::default());
-            let material = app
-                .world_mut()
-                .resource_mut::<Assets<crate::TitleText>>()
-                .add(crate::TitleText {
-                    source: image.clone(),
-                    opacity_pulse: Vec4::ZERO,
-                });
-            app.insert_resource(crate::Art {
-                manifest: Vec::new(),
-                images: vec![crate::TitleImage {
-                    handle: image,
-                    size: [16, 16],
+            let image = app.add_asset(Image::default());
+            let art = crate::Art {
+                images: vec![image],
+                slots: vec![resonance_game::menu::script::paint::query::TitleSlot {
+                    count: 1,
+                    row: -1,
+                    sizes: [[16.; 2]; 2],
+                    ..default()
                 }],
-            });
-            app.world_mut().spawn((
-                crate::TitleQuad {
-                    index: 0,
-                    row: None,
-                    selected_index: None,
-                    top: 0.,
-                },
-                crate::MeshMaterial2d(material.clone()),
-                Transform::IDENTITY,
-            ));
+            };
+            let mut quads = art.quads(
+                default(),
+                &mut app.edit_resource::<Assets<crate::TitleText>>(),
+            );
+            let quad = quads.pop().unwrap();
+            let material = quad.1.0.clone();
+            app.insert_resource(art);
+            app.world_mut().spawn(quad);
             app.update();
-            assert!(app.world().resource::<Prediction>().storage.is_none());
-            app.world_mut()
-                .resource_mut::<crate::config::Preferences>()
-                .settings
-                .experimental_high_fps = true;
+            assert!(app.read_resource::<Prediction>().storage.is_none());
+            smoothing(&mut app, true);
             // Offset the render cadence from the simulation boundary, as a
             // window's refresh naturally does, including at one frame per tick.
             let mut elapsed = Duration::from_millis(5);
             app.insert_resource(TimeUpdateStrategy::ManualDuration(elapsed));
             app.update();
-            assert_eq!(app.world().resource::<Prediction>().counts(), [1, 0]);
+            assert_eq!(app.read_resource::<Prediction>().counts(), [1, 0]);
             let frame = step / frames;
             app.insert_resource(TimeUpdateStrategy::ManualDuration(frame));
             for _ in 0..12 * frames {
-                let prediction = app.world().resource::<Prediction>();
+                let prediction = app.read_resource::<Prediction>();
                 let before = prediction.counts();
                 let bytes = prediction.storage.as_ref().unwrap().used_bytes();
-                let tick = app.world().resource::<crate::Menu>().0.tick;
+                let tick = app.read_resource::<crate::Menu>().0.tick;
                 app.update();
                 elapsed += frame;
                 crate::playthrough::check_exit(&app).unwrap();
                 let expected_tick = (elapsed.as_nanos() / step.as_nanos()) as u32;
                 let world = app.world();
-                assert_eq!(world.resource::<crate::Menu>().0.tick, expected_tick);
-                assert_eq!(current(&app), 8 * expected_tick as i32);
-                assert_eq!(world.resource::<crate::Events>().0.tick(), expected_tick);
-                assert_eq!(world.resource::<crate::Clock>().0.tick(), expected_tick);
                 let prediction = world.resource::<Prediction>();
                 let (frame, events) = prediction.title().unwrap();
-                assert_eq!(events.tick(), expected_tick + 1);
-                assert_eq!(frame.value(OPACITY), Some(8 * (expected_tick + 1) as i32));
                 let changed = u64::from(expected_tick != tick);
-                assert_eq!(
-                    prediction.counts(),
-                    [before[0] + changed, before[1] + 1 - changed]
-                );
+                resonance_content::observe! {format_args!("{frames} frames per tick at {elapsed:?}");
+                    world.resource::<crate::Menu>().0.tick => expected_tick;
+                    current(&app) => 8 * expected_tick as i32;
+                    world.resource::<crate::Events>().0.tick() => expected_tick;
+                    world.resource::<crate::Clock>().0.tick() => expected_tick;
+                    events.tick() => expected_tick + 1;
+                    frame.value(OPACITY) => Some(8 * (expected_tick + 1) as i32);
+                    prediction.counts() => [before[0]+changed, before[1]+1-changed];
+                }
                 if changed == 0 {
                     assert_eq!(prediction.storage.as_ref().unwrap().used_bytes(), bytes);
                 }
                 // Observe the actual published title material, with a known
                 // eight-alpha-units-per-tick fade independent of the sampler.
-                let opacity = world
-                    .resource::<Assets<crate::TitleText>>()
-                    .get(&material)
-                    .unwrap()
-                    .opacity_pulse
-                    .x;
+                let opacity = world.asset(&material).opacity_pulse.x;
                 let expected = 8. * elapsed.as_secs_f64() / step.as_secs_f64() / 255.;
                 assert!(
                     (f64::from(opacity) - expected).abs() < 0.000001,
@@ -646,35 +624,20 @@ mod tests {
                 );
             }
             app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
-            let tick = app.world().resource::<crate::Menu>().0.tick;
-            let before = app.world().resource::<Prediction>().counts();
-            app.world_mut()
-                .resource_mut::<crate::PendingInput>()
-                .pressed
-                .reveal = true;
+            let tick = app.read_resource::<crate::Menu>().0.tick;
+            let before = app.read_resource::<Prediction>().counts();
+            let counts = |app: &App| app.read_resource::<Prediction>().counts();
+            app.edit_resource::<Controls>().title.pressed.reveal = true;
             app.update();
-            assert_eq!(
-                app.world().resource::<Prediction>().counts(),
-                [before[0] + 1, before[1]]
-            );
-            assert!(app.world().resource::<crate::PendingInput>().pressed.reveal);
-            assert_eq!(app.world().resource::<crate::Menu>().0.tick, tick);
+            assert_eq!(counts(&app), [before[0] + 1, before[1]]);
+            assert!(app.read_resource::<Controls>().title.pressed.reveal);
+            assert_eq!(app.read_resource::<crate::Menu>().0.tick, tick);
             app.update();
-            assert_eq!(
-                app.world().resource::<Prediction>().counts(),
-                [before[0] + 1, before[1] + 1]
-            );
+            assert_eq!(counts(&app), [before[0] + 1, before[1] + 1]);
             // A source edit with no simulation tick also invalidates the cache.
-            app.world_mut()
-                .resource_mut::<crate::Events>()
-                .0
-                .world
-                .random_state = 123;
+            app.edit_resource::<crate::Events>().0.world.random_state = 123;
             app.update();
-            assert_eq!(
-                app.world().resource::<Prediction>().counts(),
-                [before[0] + 2, before[1] + 1]
-            );
+            assert_eq!(counts(&app), [before[0] + 2, before[1] + 1]);
             // A language switch can replace only the selector at the same tick.
             let committed = current(&app);
             let custom = selector_tests::prepared(
@@ -691,30 +654,24 @@ mod tests {
                 "#,
                 ),
                 None,
-                app.world().resource::<crate::Menu>().0,
+                app.read_resource::<crate::Menu>().0,
                 &[(OPACITY, committed)],
             )
             .unwrap();
             app.insert_resource(custom);
             app.update();
-            let prediction = app.world().resource::<Prediction>();
+            let prediction = app.read_resource::<Prediction>();
             assert_eq!(prediction.title().unwrap().0.value(OPACITY), Some(217));
             assert_eq!(current(&app), 8 * tick as i32);
-            app.world_mut().resource_mut::<crate::timing::Ready>().0 = false;
+            app.edit_resource::<crate::timing::Ready>().0 = false;
             app.update();
-            assert!(app.world().resource::<Prediction>().title().is_none());
-            app.world_mut().resource_mut::<crate::timing::Ready>().0 = true;
-            app.world_mut()
-                .resource_mut::<crate::config::Preferences>()
-                .settings
-                .experimental_high_fps = false;
+            assert!(app.read_resource::<Prediction>().title().is_none());
+            app.edit_resource::<crate::timing::Ready>().0 = true;
+            smoothing(&mut app, false);
             app.update();
-            assert_eq!(app.world().resource::<Prediction>().alpha, 0.);
-            assert!(app.world().resource::<Prediction>().cached.is_none());
-            app.world_mut()
-                .resource_mut::<crate::config::Preferences>()
-                .settings
-                .experimental_high_fps = true;
+            assert_eq!(app.read_resource::<Prediction>().alpha, 0.);
+            assert!(app.read_resource::<Prediction>().cached.is_none());
+            smoothing(&mut app, true);
             for mode in 0..3 {
                 let mut options = crate::test_support::run_options("");
                 match mode {
@@ -724,30 +681,40 @@ mod tests {
                 }
                 app.insert_resource(options);
                 app.update();
-                assert_eq!(app.world().resource::<Prediction>().alpha, 0.);
-                assert!(app.world().resource::<Prediction>().title().is_none());
+                assert_eq!(app.read_resource::<Prediction>().alpha, 0.);
+                assert!(app.read_resource::<Prediction>().title().is_none());
             }
         }
     }
 
-    #[test]
-    fn cached_scene_and_pose_endpoints_share_scene_storage_and_release_before_reuse() {
-        use bevy::ecs::change_detection::Tick;
+    fn reserved() -> Prediction {
         let mut prediction = Prediction::default();
         prediction.reserve().unwrap();
-        let calls = resonance_simulation_memory::system_calls();
+        prediction
+    }
+
+    fn menu_prediction(prediction: &mut Prediction, tick: u32) -> Key {
+        use resonance_game::menu::{Menu, Mode, Page};
+        let key = Key::Menu(Tick::new(tick), default());
+        prediction.predict(key.clone(), |_| {
+            Ok(Endpoint::Menu(Menu::new(
+                Page::Slots(Mode::Load),
+                None,
+                false,
+            )))
+        });
+        key
+    }
+
+    #[test]
+    fn cached_scene_and_pose_endpoints_share_scene_storage_and_release_before_reuse() {
+        let mut prediction = reserved();
+        let calls = resonance_game::simulation_memory::system_calls();
         for tick in 0..20 {
-            let key = Key::Menu(Tick::new(tick), Default::default());
-            prediction.predict(key.clone(), || {
-                Ok(Endpoint::Menu(resonance_game::menu::Menu::new(
-                    resonance_game::menu::Page::Slots(resonance_game::menu::Mode::Load),
-                    None,
-                    false,
-                )))
-            });
+            let key = menu_prediction(&mut prediction, tick);
             prediction
                 .retain_poses(&[PoseEndpoint {
-                    entity: Entity::PLACEHOLDER,
+                    entity: Entity::PLACEHOLDER.into(),
                     poses: crate::sparse_animation::affine::PosePair::new(
                         Transform::IDENTITY.into(),
                         Transform::from_xyz(1., 2., 3.).into(),
@@ -758,50 +725,39 @@ mod tests {
             let address = prediction.poses().unwrap().as_ptr();
             for _ in 0..10 {
                 prediction.active = false;
-                prediction.predict(key.clone(), || panic!("unchanged endpoint was rebuilt"));
+                prediction.predict(key.clone(), |_| panic!("unchanged endpoint was rebuilt"));
                 assert_eq!(prediction.poses().unwrap().as_ptr(), address);
                 // Retained poses must never occupy the transient scratch slot.
                 prediction
                     .scratch_scene(|_, _| {
-                        let scratch = vec![0u8; 1024];
-                        assert_eq!(scratch.len(), 1024);
+                        use symphonia_script::{Width::S32, vm::Memory};
+                        let mut scratch = Memory::default();
+                        assert_eq!(scratch.read(0, S32).unwrap(), 0);
+                        scratch.write(0, S32, 1).unwrap();
                     })
                     .unwrap();
             }
         }
         prediction.clear();
-        assert_eq!(resonance_simulation_memory::system_calls(), calls);
+        assert_eq!(resonance_game::simulation_memory::system_calls(), calls);
     }
 
     #[test]
     fn escaped_scratch_disables_prediction_without_overwriting_live_storage() {
-        let mut prediction = Prediction::default();
-        prediction.reserve().unwrap();
-        prediction.predict(
-            Key::Menu(
-                bevy::ecs::change_detection::Tick::new(1),
-                Default::default(),
-            ),
-            || {
-                Ok(Endpoint::Menu(resonance_game::menu::Menu::new(
-                    resonance_game::menu::Page::Slots(resonance_game::menu::Mode::Load),
-                    None,
-                    false,
-                )))
-            },
-        );
+        let mut prediction = reserved();
+        menu_prediction(&mut prediction, 1);
         prediction.alpha = 0.5;
         // Selecting another scene must not enter scratch memory or call the renderer.
         assert_eq!(prediction.scratch(|_, _| panic!("not a field")), None::<()>);
         let retained = prediction.scratch_scene(|_, _| vec![7u8; 128]).unwrap();
-        assert_eq!(
-            prediction.scratch_scene(|_, _| panic!("arena still in use")),
-            None::<()>
+        resonance_content::observe!(
+            prediction.scratch_scene(|_, _| panic!("arena still in use")) => None::<()>,
+            prediction.reported_error,
+            prediction.storage.is_none(),
+            prediction.endpoint().is_none(),
+            prediction.alpha => 0.,
+            retained => [7; 128],
         );
-        assert!(prediction.reported_error);
-        assert!(prediction.endpoint().is_none());
-        assert_eq!(prediction.alpha, 0.);
-        assert_eq!(retained, [7; 128]);
         drop(retained);
         assert_eq!(
             prediction.scratch_scene(|_, _| panic!("disabled")),
@@ -826,19 +782,17 @@ mod tests {
     }
     #[test]
     fn held_predictions_reuse_dependencies_and_release_their_arena_on_invalidation() {
-        use bevy::ecs::{change_detection::Tick, system::RunSystemOnce};
+        use bevy::ecs::change_detection::Tick;
         use std::sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
         };
         let key = Key::Menu(Tick::new(1), Default::default());
         let flag = Arc::new(AtomicBool::new(false));
-        let mut prediction = Prediction::default();
-        prediction.reserve().unwrap();
-        let capture = || {
-            let mut sources = resonance_events::OperationFork::default();
+        let mut prediction = reserved();
+        let capture = |sources: &mut OperationFork| {
             sources.fork_flag(&flag);
-            Ok(Endpoint::Hold(sources))
+            Ok(Endpoint::Hold)
         };
         prediction.predict(key.clone(), capture);
         let mut world = World::new();
@@ -850,9 +804,9 @@ mod tests {
         world.insert_resource(fixed);
         world.insert_resource(prediction);
         for _ in 0..30 {
-            world.run_system_once(reset).unwrap();
+            world.run_once(reset);
             let mut p = world.resource_mut::<Prediction>();
-            p.predict(key.clone(), || {
+            p.predict(key.clone(), |_| {
                 panic!("unchanged held endpoint was rebuilt")
             });
             assert!(
@@ -880,8 +834,8 @@ mod tests {
             assert_eq!(p.counts(), [6, 30]);
         }
         // Readiness must still be checked each frame. A missed visit clears the cache.
-        world.run_system_once(reset).unwrap();
-        world.run_system_once(reset).unwrap();
+        world.run_once(reset);
+        world.run_once(reset);
         let mut p = world.resource_mut::<Prediction>();
         assert!(p.cached.is_none());
         p.predict(input_key, capture);

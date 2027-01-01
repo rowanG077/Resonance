@@ -1,14 +1,10 @@
 //! Shared party/enemy preparation of real named actions and projectile graphs.
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_battle as engine;
-use resonance_content::{
-    action as source, battle_action::ActionPose, battle_normal::Event, battle_rules::ProfileKey,
-    prepared::Files, sound,
-};
-use std::{collections::BTreeMap, sync::Arc};
+use resonance_content::{action as source, battle_action::ActionPose, battle_normal::Event, sound};
 
 /// Empty model slots are intentional no-ops on every other action.
-fn next_motion_slot(last: Option<u16>, empty: &std::collections::BTreeSet<u16>) -> Result<u16> {
+fn next_motion_slot(last: Option<u16>, empty: &BTreeSet<u16>) -> Result<u16> {
     last.map_or(Some(0), |slot| slot.checked_add(1))
         .and_then(|start| (start..=u16::MAX).find(|slot| !empty.contains(slot)))
         .context("scene motion slots exhausted")
@@ -22,44 +18,9 @@ fn local_motion_slots_preserve_empty_model_slots() -> Result<()> {
     Ok(())
 }
 
-/// A fighter can borrow a skill's portrait or effects without its weapon rig.
-pub(super) fn equips_skill_weapon(action: &source::Definition, profile: &ProfileKey) -> bool {
-    use resonance_content::battle_martial::Presentation;
-    let Some((track, alternate)) = action.technique_tracks(Some(profile)) else {
-        return false;
-    };
-    std::iter::once(track)
-        .chain(alternate)
-        .flat_map(|row| row.presentation.iter().flatten())
-        .any(|(_, event)| matches!(event, Presentation::EquipSkillWeapon))
-}
-
-/// A shared action can carry clips for several incompatible skeletons.
-fn technique_slots(
-    action: &source::Definition,
-    profile: &ProfileKey,
-) -> Option<std::collections::BTreeSet<u16>> {
-    let (track, alternate) = action.technique_tracks(Some(profile))?;
-    let mut slots = std::collections::BTreeSet::new();
-    for row in std::iter::once(track).chain(alternate) {
-        slots.extend(row.pose_sequence.iter().map(|step| step.pose.clip));
-        slots.extend(row.finish_pose.map(|pose| pose.clip));
-        slots.extend(row.landing.map(|landing| landing.pose.clip));
-        for (_, event) in row
-            .events
-            .iter()
-            .chain(row.steal.iter().flat_map(|steal| &steal.success_events))
-        {
-            if let Event::Pose(pose) = event {
-                slots.insert(pose.clip);
-            }
-        }
-    }
-    Some(slots)
-}
-
 #[test]
 fn shared_technique_binds_only_the_selected_users_tracks() -> Result<()> {
+    use resonance_content::battle_rules::ProfileKey;
     let action: source::Definition = serde_json::from_value(serde_json::json!({
         "execution":{"kind":"technique",
             "track":{"duration":20,"recovery":3,"events":[[0,{"pose":{"clip":"slot-34"}}]]},
@@ -71,160 +32,154 @@ fn shared_technique_binds_only_the_selected_users_tracks() -> Result<()> {
                 "presentation":[[0,"equip_skill_weapon"]]}}
         }
     }))?;
-    let selected = |key| technique_slots(&action, &key);
-    assert_eq!(
-        selected(ProfileKey::new("battle/profiles/lloyd")?),
-        Some([35, 36, 37].into())
+    let selected = |key| {
+        action
+            .technique_tracks(Some(&key))
+            .map(|tracks| tracks.slots())
+    };
+    observe!("named action profile";
+        selected(ProfileKey::new("battle/profiles/lloyd")?) => Some([35, 36, 37].into());
+        selected(ProfileKey::new("battle/profiles/zelos")?) => Some([34].into());
     );
-    assert_eq!(
-        selected(ProfileKey::new("battle/profiles/zelos")?),
-        Some([34].into())
-    );
-    let equips = |key| equips_skill_weapon(&action, &key);
+    let equips = |key| {
+        action
+            .technique_tracks(Some(&key))
+            .unwrap()
+            .equips_skill_weapon()
+    };
     assert!(equips(ProfileKey::new("battle/profiles/lloyd")?));
     assert!(!equips(ProfileKey::new("battle/profiles/zelos")?));
     Ok(())
 }
 
+/// Shared by every spawn of a rig. Only equipment and combat state are per spawn.
+pub(super) type MotionBindings = BTreeMap<engine::ResourceId, ModelClips>;
+
 #[derive(Default)]
-pub struct MotionBindings(
-    BTreeMap<
-        (engine::ResourceId, source::Key, String),
-        (u16, Arc<resonance_content::animation::Motion>),
-    >,
-);
-impl MotionBindings {
-    /// The caller's scene model is cloned before action-local clips are installed.
-    pub fn bind(
+pub(super) struct ModelClips {
+    motions: super::model::Motions,
+    slots: BTreeMap<source::Key, BTreeMap<String, u16>>,
+    pub(super) overrides: BTreeMap<source::Key, BTreeMap<u16, u16>>,
+}
+
+impl super::encounter::resources::Resources<'_> {
+    pub(super) fn install_motions<'a>(
         &mut self,
-        files: &Files,
-        owner: &source::Key,
-        action: &source::Definition,
-        profile: Option<&ProfileKey>,
-        null_motions: &std::collections::BTreeSet<u16>,
-        model: &mut Arc<engine::ModelDefinition>,
+        model: Option<&mut engine::ModelDefinition>,
+        actions: impl IntoIterator<Item = &'a source::Key>,
+        slots: Option<&source::MotionSlots>,
+        empty: &BTreeSet<u16>,
     ) -> Result<()> {
-        if action.motions.is_empty() {
+        let Some(model) = model else {
+            for key in actions {
+                self.actions
+                    .get(key)?
+                    .motions
+                    .is_empty()
+                    .require_with(|| format!("action {key} requires a model"))?;
+            }
+            return Ok(());
+        };
+        // A reserve supplies the same rig and action set to every enemy spawn.
+        if let Some(bank) = self.authored_motions.get(&model.resource) {
+            for (&slot, motion) in &bank.motions {
+                model
+                    .motions
+                    .get(&slot)
+                    .is_none_or(|old| Arc::ptr_eq(old, motion))
+                    .require("action motion slot is occupied")?;
+                model.motions.insert(slot, Arc::clone(motion));
+            }
             return Ok(());
         }
-        let used = profile.and_then(|key| technique_slots(action, key));
-        let model = Arc::make_mut(model);
-        let bones = model
-            .skeleton
-            .bones
-            .iter()
-            .map(|bone| bone.name.clone())
-            .collect::<Vec<_>>();
+        let bank = self.authored_motions.entry(model.resource).or_default();
+        let rig =
+            std::cell::LazyCell::new(|| resonance_content::Geometry::for_skeleton(&model.skeleton));
         let mut sources = resonance_content::MotionSources::new();
-        let mut decode = |reference: &str| {
-            let selected = files.resolve(reference)?.motion()?;
-            let bytes = files.read(reference)?;
-            resonance_content::MotionSource::capture(&mut sources, &selected, &bytes)?
-                .named(&selected)
-        };
-        for (name, motion) in &action.motions {
-            let original = if let Some(slots) = &used {
-                let slot = resonance_content::battle_motion::slot(name)?;
-                if !slots.contains(&slot) {
+        for key in actions {
+            let action = self.actions.get(key)?;
+            if action.motions.is_empty() {
+                continue;
+            }
+            let used = slots.and_then(|slots| slots.get(key));
+            for (name, motion) in &action.motions {
+                let original = used
+                    .map(|_| resonance_content::battle_motion::slot(name))
+                    .transpose()?;
+                if let (Some(slots), Some(id)) = (used, original)
+                    && !slots.contains(&id)
+                {
                     continue;
                 }
-                Some(slot)
-            } else {
-                None
-            };
-            let key = (model.resource, owner.clone(), name.clone());
-            let (slot, prepared) = if let Some((slot, motion)) = self.0.get(&key) {
-                ensure!(
-                    model
-                        .motions
-                        .get(slot)
-                        .is_none_or(|current| Arc::ptr_eq(current, motion)),
-                    "action motion slot is occupied"
-                );
-                (*slot, Arc::clone(motion))
-            } else {
-                let last = model
-                    .motions
-                    .keys()
-                    .copied()
-                    .chain(
-                        self.0
-                            .iter()
-                            .filter(|(key, _)| key.0 == model.resource)
-                            .map(|(_, (slot, _))| *slot),
-                    )
-                    .max();
-                let slot = next_motion_slot(last, null_motions)?;
-                let decoded = decode(&motion.file).with_context(|| {
-                    format!("action {owner} motion {name} file {}", motion.file)
-                })?;
-                let mut prepared = decoded.bind_shared(&bones, &motion.joints)?;
-                if let Some(reference) = &motion.reference {
-                    let reference_motion = decode(&reference.file)
-                        .with_context(|| format!("decode reference motion {}", reference.file))?
-                        .bind(&bones, &Default::default())?;
-                    prepared = Arc::new(
-                        prepared
-                            .resolve_reference(&model.skeleton, &reference_motion, reference.frame)
-                            .with_context(|| {
-                                format!("action {owner} motion {name} reference {}", reference.file)
-                            })?,
-                    );
+                let slot = next_motion_slot(model.motions.keys().next_back().copied(), empty)?;
+                let prepared =
+                    decode_motion(self.files, &mut sources, &rig, &model.skeleton, motion)
+                        .with_context(|| {
+                            format!("action {key} motion {name} file {}", motion.file)
+                        })?;
+                if let Some(original) = original {
+                    bank.overrides
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(original, slot);
+                    model.weapon_motion_slots.insert(slot, original);
+                } else {
+                    bank.slots
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(name.clone(), slot);
                 }
-                prepared.validate(&model.skeleton)?;
-                self.0.insert(key, (slot, Arc::clone(&prepared)));
-                (slot, prepared)
-            };
-            model.motions.insert(slot, prepared);
-            if let Some(original) = original {
-                model.weapon_motion_slots.insert(slot, original);
+                bank.motions.insert(slot, Arc::clone(&prepared));
+                model.motions.insert(slot, prepared);
             }
         }
         Ok(())
     }
-    pub(super) fn overrides(
-        &self,
-        model: &engine::ModelDefinition,
-        owner: &source::Key,
-        action: &source::Definition,
-    ) -> Result<BTreeMap<u16, u16>> {
-        let mut slots = BTreeMap::new();
-        for name in action.motions.keys() {
-            if let Some(&(clip, _)) = self.0.get(&(model.resource, owner.clone(), name.clone())) {
-                slots.insert(resonance_content::battle_motion::slot(name)?, clip);
-            }
-        }
-        Ok(slots)
-    }
 
-    fn slot(
+    fn local_motion(
         &self,
         model: &engine::ModelDefinition,
         owner: &source::Key,
         name: &str,
     ) -> Result<u16> {
-        self.0
-            .get(&(model.resource, owner.clone(), name.to_owned()))
-            .map(|(slot, _)| *slot)
+        self.authored_motions
+            .get(&model.resource)
+            .and_then(|bank| bank.slots.get(owner)?.get(name))
+            .copied()
             .with_context(|| format!("action {owner} has no bound motion {name}"))
     }
 }
 
-/// Direct cues and voice takes use the same named resources on both martial timelines.
-pub(super) fn audio_or_movement<H, E, P, F>(
-    event: &Event<H, E, sound::Key, sound::Key, P, F>,
-    voices: bool,
-    mut bind: impl FnMut(&sound::Key, sound::Role) -> Result<Option<engine::Sound>>,
-) -> Result<Option<engine::AttackEvent>> {
-    if let Event::Sound { cue, priority } = event {
-        return Ok(Some(engine::AttackEvent::Sound {
-            sound: bind(cue, sound::Role::Effect)?,
-            priority: *priority,
-        }));
+fn decode_motion(
+    files: &resonance_content::prepared::Files,
+    sources: &mut resonance_content::MotionSources,
+    rig: &Arc<resonance_content::Geometry>,
+    skeleton: &resonance_content::animation::Skeleton,
+    motion: &source::Motion,
+) -> Result<Arc<resonance_content::animation::Motion>> {
+    let mut decode = |name: &str| {
+        let file = files.resolve(name)?.motion()?;
+        resonance_content::animation::Bank::capture(sources, &file, &files.read(name)?)?
+            .named(file.clip.as_deref())
+    };
+    let mut prepared = decode(&motion.file)?.bind_shared(rig, &motion.joints)?;
+    if let Some(reference) = &motion.reference {
+        let base = decode(&reference.file)
+            .with_context(|| format!("reference motion {}", reference.file))?
+            .bind(&rig.bone_names, &Default::default())?;
+        prepared = Arc::new(
+            prepared
+                .resolve_reference(skeleton, &base, reference.frame)
+                .with_context(|| format!("reference motion {}", reference.file))?,
+        );
     }
-    let voice = voices.then_some(|key: &sound::Key| bind(key, sound::Role::ActionVoice));
-    super::normal::voice_or_movement(event, voice)
+    prepared.validate(skeleton)?;
+    Ok(prepared)
 }
+
+use super::normal::Audio;
+#[cfg(test)]
+use super::normal::feedback;
 
 #[test]
 fn technique_audio_keeps_effect_priority_and_silent_voice_draws() -> Result<()> {
@@ -239,27 +194,29 @@ fn technique_audio_keeps_effect_priority_and_silent_voice_draws() -> Result<()> 
         sounds: [None, Some(key.clone())],
         first_chance: 30,
     });
-    let bind = |line: &sound::Key, role| {
-        assert_eq!(line, &key);
-        Ok(match role {
-            sound::Role::Effect => Some(Sound::Named(7)),
-            sound::Role::ActionVoice => None,
-            sound::Role::RecordedVoice => panic!("unexpected recorded voice restriction"),
+    let bind = |line| {
+        Ok(match line {
+            Audio::Effect(line) => {
+                assert_eq!(line, &key);
+                Some(Sound::Named(7))
+            }
+            Audio::Voice(line) => {
+                assert_eq!(line, &key);
+                None
+            }
         })
     };
     assert!(matches!(
-        audio_or_movement(&cue, true, bind)?,
+        feedback(&cue, true, bind)?,
         Some(AttackEvent::Sound {
             sound: Some(Sound::Named(7)),
             priority: 3,
         })
     ));
-    let Some(AttackEvent::WeightedVoice { choice, .. }) = audio_or_movement(&weighted, true, bind)?
-    else {
+    let Some(AttackEvent::WeightedVoice { choice, .. }) = feedback(&weighted, true, bind)? else {
         panic!("missing weighted voice draw")
     };
-    assert_eq!(choice.sounds, [None; 2]);
-    assert_eq!(choice.first_chance, 30);
+    resonance_content::observe!(choice.sounds => [None; 2], choice.first_chance => 30);
     Ok(())
 }
 
@@ -267,8 +224,10 @@ impl super::encounter::resources::Resources<'_> {
     fn named_effect(&mut self, reference: &source::EffectRef) -> Result<engine::EffectAppearance> {
         let key = &reference.bank;
         self.prepared.effect_member(
-            self.authored_effects
+            self.scenes
+                .authored
                 .get(key)
+                .copied()
                 .with_context(|| format!("uncaptured action effect {key}"))?,
             reference.member(self.files.catalogue()?)?,
         )
@@ -278,29 +237,33 @@ impl super::encounter::resources::Resources<'_> {
         (self.sound)(self.voices.sound(key, role)?)?.context("required action sound was suppressed")
     }
 
-    fn hit(&mut self, source: &source::Hit) -> Result<engine::HitRule> {
-        let mut hit = super::hit::rules(source, self.recoil)?;
-        hit.effect = source
-            .effect
+    fn optional_effect(
+        &mut self,
+        source: &Option<source::EffectRef>,
+    ) -> Result<Option<engine::EffectAppearance>> {
+        source
             .as_ref()
             .map(|key| self.named_effect(key))
-            .transpose()?;
-        hit.sound = source
-            .sound
+            .transpose()
+    }
+    fn effect_sound(&mut self, source: &Option<sound::Key>) -> Result<Option<engine::Sound>> {
+        source
             .as_ref()
             .map(|key| self.named_sound(key, sound::Role::Effect))
-            .transpose()?;
+            .transpose()
+    }
+
+    fn hit(&mut self, source: &source::Hit) -> Result<engine::HitRule> {
+        let mut hit = super::hit::rules(source, &self.rules.recoil)?;
+        hit.effect = self.optional_effect(&source.effect)?;
+        hit.sound = self.effect_sound(&source.sound)?;
         Ok(hit)
     }
     fn feedback(&mut self, source: &source::Feedback) -> Result<engine::ProjectileContactFeedback> {
         Ok(engine::ProjectileContactFeedback {
             appearance: self.named_effect(&source.effect)?,
             on_guard: source.on_guard,
-            sound: source
-                .sound
-                .as_ref()
-                .map(|key| self.named_sound(key, sound::Role::Effect))
-                .transpose()?,
+            sound: self.effect_sound(&source.sound)?,
         })
     }
     pub(super) fn projectile(
@@ -318,43 +281,31 @@ impl super::encounter::resources::Resources<'_> {
             // once so contact rules still apply and rebounds keep their own hit.
             let source = hit_override.take().unwrap_or(&refs.hit);
             let hit = self.hit(source)?;
+            let feedback = feedback_override.take().or(refs.feedback.as_ref());
+            let trail = match &refs.trail {
+                Some((key, interval)) => Some((self.named_effect(key)?, *interval)),
+                None => None,
+            };
             let effects = engine::ProjectileEffects {
-                trail: refs
-                    .trail
-                    .as_ref()
-                    .map(|(key, interval)| -> Result<_> {
-                        Ok((self.named_effect(key)?, *interval))
-                    })
-                    .transpose()?,
-                ground: refs
-                    .ground
-                    .as_ref()
-                    .map(|key| self.named_effect(key))
-                    .transpose()?,
-                contact: feedback_override
-                    .take()
-                    .or(refs.feedback.as_ref())
+                trail,
+                ground: self.optional_effect(&refs.ground)?,
+                contact: feedback
                     .map(|feedback| self.feedback(feedback))
                     .transpose()?,
                 ..Default::default()
             };
-            bindings.push((doc, hit, source.cooldown, effects));
+            bindings.push((doc, hit, effects));
         }
         // Bind on the way back from the last rebound, keeping each child's birth effects first.
         let mut rebound = None;
-        for (doc, hit, cooldown, mut effects) in bindings.into_iter().rev() {
+        for (doc, hit, mut effects) in bindings.into_iter().rev() {
             effects.rebound_projectile = rebound;
             let refs = &doc.bindings;
-            let birth = refs
-                .birth
-                .as_ref()
-                .map(|key| self.named_effect(key))
-                .transpose()?;
+            let birth = self.optional_effect(&refs.birth)?;
             rebound = Some(Arc::new(engine::ProjectileDefinition::from_document(
                 doc,
                 refs.offset,
                 hit,
-                cooldown,
                 birth,
                 effects,
             )));
@@ -372,89 +323,66 @@ impl super::encounter::resources::Resources<'_> {
     ) -> Result<engine::PreparedAttack> {
         use super::martial::authored::append_poses;
         let voices = self.voices.available_voices(actor)?.is_some();
-        let motions = self.authored_motions;
         let clip = |name: String| {
-            motions.slot(
+            self.local_motion(
                 model.context("action pose has no owner model")?,
                 owner,
                 &name,
             )
         };
-        let mut timeline = source
-            .events
-            .iter()
-            .cloned()
-            .map(|(at, event)| Ok((at, event.try_map_motion(clip)?)))
-            .collect::<Result<Vec<_>>>()?;
-        let poses = source
-            .pose_sequence
-            .iter()
-            .map(|step| {
-                Ok(resonance_content::battle_martial::PoseStep {
-                    start: step.start,
-                    pose: step.pose.clone().try_map(clip)?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut track = source.clone().try_map(
+            |event| event.try_map(Ok, Ok, Ok, Ok, Ok, Ok, clip),
+            |step| step.try_map(clip),
+        )?;
+        let duration = |clip| Some(model?.motions.get(&clip)?.duration_frames);
         append_poses(
-            &poses,
-            &mut timeline,
-            |clip| {
-                model?
-                    .motions
-                    .get(&clip)
-                    .map(|motion| motion.duration_frames)
-            },
+            &track.pose_sequence,
+            &mut track.events,
+            duration,
             false,
             Vec::new(),
         )?;
         // Preserve explicit commands before sequence poses on ties.
-        timeline.sort_by_key(|(at, _)| *at);
+        track.events.sort_by_key(|(at, _)| *at);
         let mut events = Vec::new();
-        for (at, event) in &timeline {
-            let event = match event {
-                Event::Pose(pose) => engine::AttackEvent::Pose(
-                    super::model::action_pose(model, *pose)
-                        .context("action motion is not prepared")?,
-                ),
-                Event::Contact(contact) => {
-                    super::normal::contact_event(contact, model, self.hit(&contact.hit)?)?
-                }
-                Event::Projectile {
-                    member,
-                    hit,
-                    feedback,
-                } => engine::AttackEvent::projectile(self.projectile(
-                    member,
-                    hit.as_ref(),
-                    feedback.as_ref(),
-                )?),
-                Event::Effect(key) => engine::AttackEvent::ActionEffect {
-                    appearance: self.named_effect(key)?,
-                    origin: engine::AttackOrigin::ActorRoot,
-                },
-                Event::Throw {
-                    slot,
-                    flight,
-                    radius,
-                    hit,
-                } => engine::AttackEvent::Throw(Arc::new(super::normal::flight(
-                    *slot,
-                    *flight,
-                    *radius,
-                    self.hit(hit)?,
-                ))),
-                other => {
-                    let Some(event) = audio_or_movement(other, voices, |key, role| {
-                        self.named_sound(key, role).map(Some)
-                    })?
-                    else {
-                        continue;
+        let binding = super::normal::Track {
+            model,
+            empty: &|_| false,
+            manual_trails: true,
+            voices,
+        };
+        for (at, event) in &track.events {
+            binding.push(
+                self,
+                &mut events,
+                (*at, event),
+                Self::hit,
+                |resources, line| {
+                    let (key, role) = match line {
+                        Audio::Effect(key) => (key, sound::Role::Effect),
+                        Audio::Voice(key) => (key, sound::Role::ActionVoice),
                     };
-                    event
-                }
-            };
-            events.push((*at, event));
+                    resources.named_sound(key, role).map(Some)
+                },
+                |resources| {
+                    Ok(match event {
+                        Event::Projectile {
+                            member,
+                            hit,
+                            feedback,
+                        } => engine::AttackEvent::projectile(resources.projectile(
+                            member,
+                            hit.as_ref(),
+                            feedback.as_ref(),
+                        )?),
+                        Event::Effect(key) => engine::AttackEvent::ActionEffect {
+                            appearance: resources.named_effect(key)?,
+                            origin: engine::AttackOrigin::ActorRoot,
+                        },
+                        _ => anyhow::bail!("local actions do not support emit_projectile"),
+                    })
+                },
+            )?;
         }
         Ok(engine::PreparedAttack {
             events,
@@ -470,31 +398,6 @@ impl super::encounter::resources::Resources<'_> {
         spell: &source::Spell,
         aim: resonance_content::arte::TechniqueTarget,
     ) -> Result<engine::PreparedSpell> {
-        let projectiles = spell
-            .projectiles
-            .iter()
-            .map(|shot| {
-                Ok(engine::SpellProjectile {
-                    at: shot.at,
-                    definition: self.projectile(&shot.projectile, None, None)?,
-                    origin_offset: shot.offset,
-                    launch: engine::SpellLaunch::Live,
-                })
-            })
-            .collect::<Result<_>>()?;
-        let effects = spell
-            .effects
-            .iter()
-            .map(|(at, key)| {
-                Ok(engine::SpellEffect {
-                    at: *at,
-                    appearance: self.named_effect(key)?,
-                    placement: engine::SpellEffectPlacement::Scene([0.; 3]),
-                    deferred: false,
-                    captured_heading_offset: Some(0.),
-                })
-            })
-            .collect::<Result<_>>()?;
         let origin = match spell.origin {
             source::Origin::Caster => engine::SpellOrigin::Caster,
             source::Origin::CasterRoot => engine::SpellOrigin::CasterRoot,
@@ -503,17 +406,31 @@ impl super::encounter::resources::Resources<'_> {
             }
             source::Origin::Fixed { position } => engine::SpellOrigin::FixedAtRelease { position },
         };
-        Ok(engine::PreparedSpell {
-            sounds: spell
+        let mut release = engine::PreparedSpell::new(origin, spell.duration);
+        for shot in &spell.projectiles {
+            release.projectiles.push(engine::SpellProjectile {
+                at: shot.at,
+                definition: self.projectile(&shot.projectile, None, None)?,
+                origin_offset: shot.offset,
+                launch: engine::SpellLaunch::Live,
+            });
+        }
+        for (at, key) in &spell.effects {
+            release.effects.push(engine::SpellEffect {
+                tick: *at,
+                member: self.named_effect(key)?,
+                placement: engine::SpellEffectPlacement::Scene([0.; 3]),
+                deferred: false,
+                heading_offset: Some(0.),
+            });
+        }
+        for (at, key) in &spell.sounds {
+            release
                 .sounds
-                .iter()
-                .map(|(at, key)| Ok((*at, self.named_sound(key, sound::Role::Effect)?)))
-                .collect::<Result<_>>()?,
-            projectiles,
-            effects,
-            recovery: super::stored_recovery::timeline(spell, aim),
-            ..engine::PreparedSpell::new(origin, spell.duration)
-        })
+                .push((*at, self.named_sound(key, sound::Role::Effect)?));
+        }
+        release.recovery = super::stored_recovery::timeline(spell, aim);
+        Ok(release)
     }
 
     pub(super) fn timeline_cast(
@@ -525,22 +442,22 @@ impl super::encounter::resources::Resources<'_> {
         aim: resonance_content::arte::TechniqueTarget,
         release: Arc<engine::PreparedSpell>,
     ) -> Result<engine::CastingDefinition> {
-        let motions = self.authored_motions;
+        let voices = self.voices.available_voices(actor)?.is_some();
+        let release_voice = spell
+            .voice
+            .as_ref()
+            .filter(|_| voices)
+            .map(|key| self.named_sound(key, sound::Role::ActionVoice))
+            .transpose()?;
         let pose = |pose: &ActionPose<String>| -> Result<_> {
             let model = model.context("action pose has no owner model")?;
             let pose = pose
                 .clone()
-                .try_map(|name| motions.slot(model, key, &name))?;
+                .try_map(|name| self.local_motion(model, key, &name))?;
             super::model::action_pose(Some(model), pose).context("action motion is not prepared")
         };
-        let voices = self.voices.available_voices(actor)?.is_some();
         Ok(engine::CastingDefinition {
-            release_voice: spell
-                .voice
-                .as_ref()
-                .filter(|_| voices)
-                .map(|key| self.named_sound(key, sound::Role::ActionVoice))
-                .transpose()?,
+            release_voice,
             duration_override: Some(u32::from(spell.cast_ticks)),
             fixed_timing: spell.fixed_timing,
             profile_ticks: i16::try_from(spell.cast_ticks)?,

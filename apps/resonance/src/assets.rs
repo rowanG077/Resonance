@@ -43,6 +43,13 @@ pub(super) enum Operation {
     },
     /// Print public names and paths, optionally restricted to a prefix or bank.
     List { prefix: Option<String> },
+    /// Show JSONC fields, types, defaults and choices without loading any mods.
+    Describe {
+        #[arg(value_name = "DOCUMENT.jsonc")]
+        name: String,
+        /// A field or dotted path, such as field_use or field_use.hp.
+        field: Option<String>,
+    },
     /// Print a typed no-op patch for an inherited document.
     Patch {
         #[arg(value_name = "DOCUMENT.jsonc")]
@@ -58,8 +65,30 @@ pub(super) enum Operation {
     },
 }
 
+impl Args {
+    /// Only commands that read the library need to select layers.
+    pub(super) fn run_asset_command(&mut self) -> Result<bool> {
+        use Command::*;
+        if !self.no_default_mods
+            && !matches!(
+                self.command,
+                Some(Mod(_) | Assets(Operation::IndexGlb { .. } | Operation::Describe { .. }))
+            )
+        {
+            self.mods = library::select_mods(&self.mods_directory, &self.mods)?;
+        }
+        match (&self.command, &self.check_mods) {
+            (Some(_), Some(_)) => anyhow::bail!("choose either assets or --check-mods"),
+            (Some(command), None) => command.run(self)?,
+            (None, Some(path)) => check_mods(self, path.as_deref())?,
+            (None, None) => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
 impl Command {
-    pub(super) fn run(&self, args: &Args) -> Result<()> {
+    fn run(&self, args: &Args) -> Result<()> {
         match self {
             Self::Mod(ModCommand::Init { directory }) => {
                 library::check_mod_root(&args.mods_directory, directory)?;
@@ -78,6 +107,10 @@ impl Command {
                     }
                     writeln!(out, "{name}")?;
                 }
+            }
+            Self::Assets(Operation::Describe { name, field }) => {
+                let description = editable::describe(name, field.as_deref())?;
+                io::stdout().write_all(description.as_bytes())?;
             }
             Self::Assets(Operation::Patch { name }) => {
                 let asset = Asset::open(&args.assets, &args.mods, name)?;
@@ -126,10 +159,10 @@ fn save(path: &Path, base: &Path, asset: &Asset) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check_mods(args: &Args, requested: Option<&str>) -> Result<()> {
+fn check_mods(args: &Args, requested: Option<&str>) -> Result<()> {
     let mut reported = false;
     let mut report = |library: &Library| -> Result<()> {
-        resonance_game::menu::script::check(library)?;
+        resonance_game::check_library(library)?;
         if !reported {
             for (index, (root, package)) in args.mods.iter().zip(library.manifests()).enumerate() {
                 eprintln!(
@@ -186,14 +219,14 @@ pub(super) fn check_mods(args: &Args, requested: Option<&str>) -> Result<()> {
     }
     asset.verify()?;
     eprintln!("Save in mod   {}", asset.replacement);
-    for consumer in &asset.consumers {
-        eprintln!("Referenced by {consumer}");
-    }
     for (property, source) in library
         .property_sources(path)
         .filter(|(key, _)| *key != "$")
     {
         eprintln!("  {property} from {source}");
+    }
+    for consumer in &asset.consumers {
+        eprintln!("Referenced by {consumer}");
     }
     if let Some(bytes) = asset.document_bytes() {
         println!("{}", std::str::from_utf8(bytes)?);

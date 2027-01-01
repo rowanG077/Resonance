@@ -7,8 +7,6 @@ use resonance_content::random::Random;
 use resonance_events::Animation;
 use resonance_game::battle::encounter::{AccessoryStyle, ModelAccessory};
 
-// Authored-frame delay and opacity, beginning with the current pose.
-const WING_LAYERS: [(f32, u8); 3] = [(0., 111), (5., 191), (10., 111)];
 const COLOR_SCROLL_PER_TICK: f32 = 0.01;
 const LAYER_COLOR_OFFSET: f32 = 0.15;
 
@@ -17,8 +15,14 @@ const SPARKLE_LIFETIME: u32 = 32;
 const SPARKLE_PALETTE_TICKS: u32 = 4;
 const SPARKLE_PALETTE_CYCLE: [u8; 8] = [27, 28, 29, 30, 31, 30, 29, 28];
 const MAX_SPARKLES: usize = 256;
+// Keep in step with emit: speed, roll and three jitter coordinates.
+const DRAWS_PER_SPARKLE: u64 = 5;
+// An emission checks capacity before aging its particles. At most this many
+// earlier bursts can still occupy slots at the next emission.
+const LIVE_BURSTS: usize = ((SPARKLE_LIFETIME - 1) / SPARKLE_INTERVAL) as usize;
 
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) struct Sparkle {
     pub id: u64,
     pub opacity: f32,
@@ -47,37 +51,73 @@ struct Sparkles {
 }
 
 impl Sparkles {
-    fn step(&mut self, tick: u32, wing: Option<&Frame>) {
-        if tick.is_multiple_of(SPARKLE_INTERVAL)
-            && let Some(wing) = wing
-        {
-            let world = Mat4::from_cols_array_2d(&wing.world);
-            for bone in wing.bones.iter().skip(1 - self.parity).step_by(2) {
-                if self.particles.len() == MAX_SPARKLES {
-                    break;
+    /// Seek past idle emissions without sampling old bones or drawing their
+    /// particles. Return the slots they still occupy at the next burst.
+    fn seek_idle(&mut self, tick: u32, joints: usize) -> [usize; LIVE_BURSTS] {
+        let bursts = tick / SPARKLE_INTERVAL;
+        let mut occupied = [0; LIVE_BURSTS];
+        let mut seen = std::collections::BTreeMap::new();
+        let mut total = 0u64;
+        let mut index = 0;
+        while index < bursts {
+            // Alternating bone sets and the live particle cap determine the
+            // entire next burst. Skip complete cycles of that finite state.
+            let parity = (index % 2) as usize;
+            if let Some((prior, count)) = seen.insert((parity, occupied), (index, total)) {
+                let period = index - prior;
+                let repeats = (bursts - index) / period;
+                if repeats != 0 {
+                    index += period * repeats;
+                    total += (total - count) * u64::from(repeats);
+                    continue;
                 }
-                let position =
-                    (world * Mat4::from_cols_array_2d(bone)).transform_point3(Vec3::ZERO);
-                let fall_speed = 0.2 + 0.1 * (self.random.next_u32() % 3) as f32;
-                let roll = (self.random.next_u32() % 360) as f32;
-                let jitter = Vec3::from_array(
-                    [30, 15, 30].map(|range| (self.random.next_u32() as i32 % range) as f32),
-                );
-                self.next_id = self
-                    .next_id
-                    .checked_add(1)
-                    .expect("battle sparkle ID exhausted");
-                self.particles.push(Sparkle {
-                    id: self.next_id,
-                    opacity: 1.,
-                    position: position + jitter,
-                    roll,
-                    fall_speed,
-                    remaining: SPARKLE_LIFETIME,
-                });
             }
-            self.parity ^= 1;
+            let available = MAX_SPARKLES - occupied.iter().sum::<usize>();
+            let emitted = ((joints + parity) / 2).min(available);
+            occupied.rotate_left(1);
+            occupied[LIVE_BURSTS - 1] = emitted;
+            total += emitted as u64;
+            index += 1;
         }
+        self.particles.clear();
+        self.parity = (bursts % 2) as usize;
+        self.next_id = total;
+        self.random = Random::default();
+        self.random.advance(DRAWS_PER_SPARKLE * total);
+        occupied
+    }
+
+    fn emit(&mut self, world: Mat4, bones: &pose::Palette, reserved: usize) {
+        let available = MAX_SPARKLES - reserved - self.particles.len();
+        for bone in bones
+            .iter()
+            .skip(1 - self.parity)
+            .step_by(2)
+            .take(available)
+        {
+            let position = (world * Mat4::from_cols_array_2d(bone)).transform_point3(Vec3::ZERO);
+            let fall_speed = 0.2 + 0.1 * (self.random.next_u32() % 3) as f32;
+            let roll = (self.random.next_u32() % 360) as f32;
+            let jitter = Vec3::from_array(
+                [30, 15, 30].map(|range| (self.random.next_u32() as i32 % range) as f32),
+            );
+            self.next_id = self
+                .next_id
+                .checked_add(1)
+                .expect("battle sparkle ID exhausted");
+            self.particles.push(Sparkle {
+                id: self.next_id,
+                opacity: 1.,
+                position: position + jitter,
+                roll,
+                fall_speed,
+                remaining: SPARKLE_LIFETIME,
+            });
+        }
+        self.parity ^= 1;
+    }
+
+    fn step(&mut self) {
         for particle in &mut self.particles {
             particle.position.y -= particle.fall_speed;
             particle.remaining -= 1;
@@ -90,10 +130,9 @@ impl Sparkles {
 pub(super) struct State {
     pub source: std::sync::Arc<ModelAccessory>,
     animation: Option<Animation>,
-    update: Option<u64>,
+    update: u64,
     age: u32,
     sparkles: Sparkles,
-    sparkles_visible: bool,
 }
 
 #[derive(Clone)]
@@ -142,7 +181,9 @@ impl State {
                         .any(|to| super::interpolation::continuous_model(from, to))
                 });
         let mut future = self.clone();
-        let frames = future.sample(if continuous { next } else { source })?;
+        let endpoint = if continuous { next } else { source };
+        future.advance(endpoint)?;
+        let frames = future.sample(endpoint)?;
         Ok((future, frames))
     }
 
@@ -162,61 +203,106 @@ impl State {
         Self {
             source: std::sync::Arc::new(source),
             animation,
-            update: None,
+            update: 0,
             age: 0,
             sparkles: Sparkles::default(),
-            sparkles_visible: false,
         }
     }
 
-    /// The preview can start partway through an action or loop back to its first pose.
-    pub fn sample_menu(&mut self, frame: &BattleFrame) -> Result<Vec<Frame>> {
-        if self.update.is_none_or(|last| last > frame.update) {
-            self.update = Some(0);
-            self.age = 0;
-            self.sparkles = Sparkles::default();
-        }
-        self.sample(frame)
-    }
-
-    /// Idle previews have a menu clock and a sampled body, but no battle.
-    pub fn sample_idle(&mut self, body: &ModelFrame, tick: u32) -> Result<Vec<Frame>> {
-        if tick < self.age {
-            self.age = 0;
-            self.sparkles = Sparkles::default();
-        }
-        // A reserve member can be off screen for most of a menu session.
-        let previous_age = self.age.max(tick.saturating_sub(SPARKLE_LIFETIME));
-        self.age = tick;
-        self.layers(Some(body), previous_age)
-    }
-
-    pub fn sample(&mut self, frame: &BattleFrame) -> Result<Vec<Frame>> {
+    fn owner<'a>(&self, frame: &'a BattleFrame) -> Option<&'a ModelFrame> {
         let owner = self.source.owner;
-        let body = frame.models.iter().find(|model| model.actor == owner);
-        let previous_age = self.age;
-        // Hidden wings retain the encounter's animation phase.
-        if let Some(previous) = self.update.replace(frame.update)
-            && !frame.clock.feedback_paused()
-            && !frame.paused_actors.contains(&owner)
-        {
-            self.age = self
-                .age
-                .saturating_add(frame.update.saturating_sub(previous) as u32);
+        if !self.source.visible || !super::actor_visible(frame, owner) {
+            return None;
         }
-        self.layers(
-            body.filter(|_| super::actor_visible(frame, owner)),
-            previous_age,
+        frame.models.iter().find(|m| m.actor == owner && m.visible)
+    }
+
+    pub fn attached_key(&self, pass: u8) -> super::Key {
+        super::Key::Accessory(self.source.owner, pass, !self.source.style.is_wing())
+    }
+
+    /// The battle host and arte preview both deliver each committed game tick.
+    /// Drawing a pose never advances its clock or consumes sparkle randomness.
+    pub fn advance(&mut self, frame: &BattleFrame) -> Result<()> {
+        if frame.update < self.update {
+            self.update = 0;
+            self.age = 0;
+            self.sparkles = Sparkles::default();
+        }
+        let elapsed = frame.update - self.update;
+        self.update = frame.update;
+        if elapsed == 0
+            || frame.clock.feedback_paused()
+            || frame.paused_actors.contains(self.source.owner)
+        {
+            return Ok(());
+        }
+        self.advance_to(
+            self.owner(frame),
+            self.age.saturating_add(elapsed as u32),
+            0,
         )
     }
 
-    fn layers(&mut self, body: Option<&ModelFrame>, previous_age: u32) -> Result<Vec<Frame>> {
-        self.sparkles_visible = self.source.visible && body.is_some_and(|body| body.visible);
-        if !self.sparkles_visible {
-            return Ok(vec![]);
+    fn advance_to(&mut self, body: Option<&ModelFrame>, tick: u32, reserved: usize) -> Result<()> {
+        let previous = self.age;
+        self.age = tick;
+        if self.source.sparkle_texture().is_none() {
+            return Ok(());
         }
-        let body = body.unwrap();
-        let world = placement(&self.source, Some(body))?;
+        // A hidden owner stops emitting. Existing particles still age with
+        // the attachment and must not reappear after their lifetime.
+        for age in previous..tick {
+            let age = age + 1;
+            if age.is_multiple_of(SPARKLE_INTERVAL)
+                && let Some(body) = body
+            {
+                // Sparkles originate on the trailing echo at the birth pose.
+                let delay = self.source.style.layers().last().unwrap().0;
+                let pose = self.pose(age, delay)?;
+                self.sparkles
+                    .emit(placement(&self.source, Some(body))?, &pose, reserved);
+            }
+            self.sparkles.step();
+        }
+        Ok(())
+    }
+
+    /// Idle portraits have no battle clock. A reserve member can be off
+    /// screen for most of a menu session. Only seek live sparkle births.
+    pub fn sample_idle(
+        &mut self,
+        body: &ModelFrame,
+        tick: u32,
+        mut seek: impl FnMut(u32) -> Result<ModelFrame>,
+    ) -> Result<Vec<Frame>> {
+        let owner = (body.visible && self.source.visible).then_some(body);
+        let mut occupied = [0; LIVE_BURSTS];
+        if tick < self.age || tick - self.age > SPARKLE_LIFETIME {
+            self.age = tick.saturating_sub(SPARKLE_LIFETIME);
+            occupied = self
+                .sparkles
+                .seek_idle(self.age, self.source.skeleton.bones.len());
+        }
+        if owner.is_some() && self.source.sparkle_texture().is_some() {
+            for age in self.age.saturating_add(1)..tick {
+                if age.is_multiple_of(SPARKLE_INTERVAL) {
+                    self.advance_to(Some(&seek(age)?), age, occupied.iter().sum())?;
+                    occupied.rotate_left(1);
+                    occupied[LIVE_BURSTS - 1] = 0;
+                }
+            }
+        }
+        // Skipped particles have all expired by the requested idle pose.
+        self.advance_to(owner, tick, 0)?;
+        self.layers(owner)
+    }
+
+    pub fn sample(&self, frame: &BattleFrame) -> Result<Vec<Frame>> {
+        self.layers(self.owner(frame))
+    }
+
+    fn pose(&self, age: u32, delay: f32) -> Result<pose::Palette> {
         let duration = self
             .source
             .motion
@@ -224,50 +310,48 @@ impl State {
             .map_or(0., |motion| motion.duration_frames);
         let time = self.animation.as_ref().map_or(0., |animation| {
             animation.sample(
-                self.age,
+                age,
                 0,
                 duration * resonance_content::ANIMATION_HZ / resonance_content::animation::FRAME_HZ,
             ) * resonance_content::animation::FRAME_HZ
                 / resonance_content::ANIMATION_HZ
         });
-        let ordinary = matches!(self.source.style, AccessoryStyle::Ordinary);
-        let layers: &[(f32, u8)] = if ordinary { &[(0., 255)] } else { &WING_LAYERS };
-        let layers = layers
+        let mut sample = time - delay;
+        if duration > 0. && (sample < 0. || sample > duration) {
+            let phase = sample.rem_euclid(duration);
+            sample = if phase == 0. && sample > 0. {
+                duration
+            } else {
+                phase
+            };
+        }
+        let skeleton = &self.source.skeleton;
+        if let Some(motion) = &self.source.motion {
+            pose::Palette::sample(skeleton, motion, sample)
+        } else {
+            pose::Palette::bind(skeleton)
+        }
+    }
+
+    fn layers(&self, body: Option<&ModelFrame>) -> Result<Vec<Frame>> {
+        let Some(body) = body else {
+            return Ok(Vec::new());
+        };
+        let world = placement(&self.source, Some(body))?;
+        self.source
+            .style
+            .layers()
             .iter()
             .copied()
             .enumerate()
             .map(|(pass, (delay, alpha))| {
-                let mut sample = time - delay;
-                if duration > 0. && (sample < 0. || sample > duration) {
-                    let phase = sample.rem_euclid(duration);
-                    sample = if phase == 0. && sample > 0. {
-                        duration
-                    } else {
-                        phase
-                    };
-                }
-                let local = if let Some(motion) = &self.source.motion {
-                    pose::sample(&self.source.skeleton, motion, sample)?
-                } else {
-                    self.source
-                        .skeleton
-                        .bones
-                        .iter()
-                        .map(|bone| pose::sample_bone(bone.bind, None, 0.))
-                        .collect::<Result<Vec<_>>>()?
-                };
-                let hidden = pose::hidden_joints(&local);
-                let bones = pose::Palette::new(
-                    &self.source.skeleton,
-                    local.into_iter().map(|bone| bone.value()).collect(),
-                )?
-                .with_hidden(hidden);
+                let bones = self.pose(self.age, delay)?;
                 let mut tint = if self.source.inherit_tint {
                     body.tint
                 } else {
                     [64, 64, 64, 255]
                 };
-                if !ordinary {
+                if self.source.style.is_wing() {
                     tint[3] = if pass == 0 && self.age == 0 {
                         255
                     } else {
@@ -296,20 +380,14 @@ impl State {
                     },
                 })
             })
-            .collect::<Result<Vec<_>>>()?;
-        if self.source.sparkle_texture().is_some() {
-            for tick in previous_age..self.age {
-                self.sparkles.step(tick + 1, layers.last());
-            }
-        }
-        Ok(layers)
+            .collect()
     }
 
-    pub fn sparkles(&self) -> &[Sparkle] {
-        if self.sparkles_visible {
-            &self.sparkles.particles
-        } else {
+    pub fn sparkles(&self, layers: &[Frame]) -> &[Sparkle] {
+        if layers.is_empty() {
             &[]
+        } else {
+            &self.sparkles.particles
         }
     }
 }
@@ -317,53 +395,32 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_battle::{
-        Actor, ActorId, BattleClock, Control, EquipmentAttributes, ModelFrame, PreparedBattle,
-        ResourceId, Side,
-    };
+    use crate::battle::fixtures::actor_id;
+    use resonance_battle::{BattleClock, Control, ModelFrame, ResourceId, Side};
     use resonance_content::animation::{
-        Bone, Channel, Interpolation, Motion, Skeleton, Track, Transform,
+        Interpolation::Linear,
+        Motion, NodeTrack, Skeleton, Transform,
+        fixture::{clip, keys},
     };
-    use std::sync::Arc;
+    use resonance_content::observe;
 
     fn fixture() -> Result<(BattleFrame, ModelAccessory)> {
-        let owner = ActorId::from_index(0)?;
-        let actor = Actor::new(
-            Side::Party,
-            Control::Manual,
-            EquipmentAttributes::new(100, 50, Default::default()),
-        );
-        let core = PreparedBattle::new(vec![(actor, Default::default())], Default::default(), 1)?
-            .finish()?;
-        let mut frame = core.snapshot();
+        let owner = actor_id(0);
+        let mut actor = crate::test_support::actor(Side::Party, 100, 50);
+        actor.control = Control::Manual;
+        let mut frame = crate::test_support::prepare_battle([actor])?
+            .finish()?
+            .snapshot();
         frame.models.push(ModelFrame {
-            actor: owner,
-            visible: true,
-            depth_write: true,
             tint: [32, 48, 64, 100],
-            material: resonance_battle::ModelMaterial::Normal,
-            texture_layers: [0; 4],
-            texture_tick: 0,
-            light: None,
-            shadow: None,
-            resource: ResourceId(1),
-            clip: 0,
-            frame: 0.,
-            blend_weight: 1.,
-            root_translation: [0.; 3],
             world: Mat4::from_scale_rotation_translation(
                 Vec3::splat(3.),
                 Default::default(),
                 Vec3::X * 100.,
             )
             .to_cols_array_2d(),
-            particle_world: Mat4::IDENTITY.to_cols_array_2d(),
-            sole_points: None,
-            sole_lift: 0.,
-            grounded_host: None,
-            bones: Arc::new(resonance_content::animation::pose::Palette::independent(
-                vec![Mat4::from_translation(Vec3::X * 2.).to_cols_array_2d()],
-            )),
+            bones: crate::battle_view::fixtures::bones([Mat4::from_translation(Vec3::X * 2.)]),
+            ..crate::battle::fixtures::model(owner)
         });
         let source = ModelAccessory {
             owner,
@@ -374,15 +431,7 @@ mod tests {
                 scale: [2.; 3],
                 ..Default::default()
             },
-            skeleton: Skeleton {
-                bones: vec![Bone {
-                    name: "root".into(),
-                    parent: None,
-                    parent_transform: None,
-                    shadow_bounds: true,
-                    bind: Transform::default(),
-                }],
-            },
+            skeleton: Skeleton::single("root"),
             motion: None,
             style: AccessoryStyle::Ordinary,
             visible: true,
@@ -392,36 +441,27 @@ mod tests {
         Ok((frame, source))
     }
 
+    fn step(state: &mut State, frame: &BattleFrame) -> Result<Vec<Frame>> {
+        state.advance(frame)?;
+        state.sample(frame)
+    }
+
     fn motion() -> Motion {
-        Motion {
-            duration_frames: 30.,
-            tracks: vec![Track {
-                bone: 0,
-                nodes: vec![std::sync::Arc::new(
-                    resonance_content::animation::NodeTrack {
-                        visibility: None,
-                        bind: resonance_content::animation::Transform::default(),
-                        translation: Some(Channel {
-                            times: (vec![0., 30.])
-                                .into_iter()
-                                .map(|frame| frame / 30.)
-                                .collect(),
-                            interpolation: Interpolation::Linear,
-                            values: vec![[0.; 3], [30., 0., 0.]],
-                        }),
-                        rotation: None,
-                        scale: None,
-                    },
-                )],
+        let translation = keys(Linear, [0., 1.], [[0.; 3], [30., 0., 0.]]);
+        clip(
+            30.,
+            [NodeTrack {
+                translation: Some(translation),
+                ..Default::default()
             }],
-        }
+        )
     }
 
     #[test]
     fn predicted_attachments_hold_owner_teleports_and_replacements() -> Result<()> {
         let (from, source) = fixture()?;
         let mut state = State::new(source);
-        let current = state.sample(&from)?;
+        let current = step(&mut state, &from)?;
         for replace in [false, true] {
             let mut next = from.clone();
             next.update += 1;
@@ -430,15 +470,17 @@ mod tests {
                 next.models[0].resource = ResourceId(99);
             }
             let (_, predicted) = state.predict(&from, &next)?;
-            assert_eq!(predicted[0].world, current[0].world);
-            assert_eq!(predicted[0].bones, current[0].bones);
+            observe!(format_args!("owner cut replacement={replace}");
+                predicted[0].world => current[0].world;
+                predicted[0].bones => current[0].bones;
+            );
         }
         let mut next = from.clone();
         next.update += 1;
         next.models[0].world[3][0] += 10.;
         let (_, predicted) = state.predict(&from, &next)?;
         assert_eq!(predicted[0].world[3][0], current[0].world[3][0] + 10.);
-        assert_eq!(state.sample(&from)?[0].world, current[0].world);
+        assert_eq!(step(&mut state, &from)?[0].world, current[0].world);
         Ok(())
     }
 
@@ -446,7 +488,7 @@ mod tests {
     fn ordinary_attachment_keeps_bind_pose_tint_and_record_scale() -> Result<()> {
         let (mut frame, source) = fixture()?;
         let mut state = State::new(source);
-        let poses = state.sample(&frame)?;
+        let poses = step(&mut state, &frame)?;
         assert_eq!(poses.len(), 1);
         assert_eq!(poses[0].tint, frame.models[0].tint);
         assert!(poses[0].depth_write && poses[0].uv.is_none());
@@ -472,10 +514,10 @@ mod tests {
             assert!(placement(&state.source, Some(&frame.models[0]))?.abs_diff_eq(expected, 1e-5));
         }
         frame.models[0].visible = false;
-        assert!(state.sample(&frame)?.is_empty());
+        assert!(step(&mut state, &frame)?.is_empty());
         frame.models[0].visible = true;
         std::sync::Arc::get_mut(&mut state.source).unwrap().visible = false;
-        assert!(state.sample(&frame)?.is_empty());
+        assert!(step(&mut state, &frame)?.is_empty());
         Ok(())
     }
 
@@ -485,23 +527,22 @@ mod tests {
         source.attachment = None;
         source.motion = Some(motion());
         let mut state = State::new(source);
-        let initial = state.sample(&frame)?.remove(0);
+        let initial = step(&mut state, &frame)?.remove(0);
         frame.update += 2;
-        let moved = state.sample(&frame)?.remove(0);
+        let moved = step(&mut state, &frame)?.remove(0);
         assert_ne!(moved.bones, initial.bones);
-        assert_eq!(moved.world, initial.world);
-        assert_eq!(moved.world[3][0], 1.);
+        observe!(moved.world => initial.world, moved.world[3][0] => 1.);
         frame.update += 10;
         frame.clock = BattleClock::Held;
         frame.models[0].world = Mat4::from_translation(Vec3::Y * 700.).to_cols_array_2d();
-        assert_eq!(state.sample(&frame)?[0].bones, moved.bones);
+        assert_eq!(step(&mut state, &frame)?[0].bones, moved.bones);
         frame.update += 1;
         frame.clock = BattleClock::Running;
-        frame.paused_actors.push(state.source.owner);
-        assert_eq!(state.sample(&frame)?[0].bones, moved.bones);
+        frame.paused_actors.insert(state.source.owner);
+        assert_eq!(step(&mut state, &frame)?[0].bones, moved.bones);
         frame.update += 1;
         frame.paused_actors.clear();
-        assert_ne!(state.sample(&frame)?[0].bones, moved.bones);
+        assert_ne!(step(&mut state, &frame)?[0].bones, moved.bones);
         Ok(())
     }
 
@@ -514,21 +555,21 @@ mod tests {
                 source.attachment = None;
             }
             let mut state = State::new(source);
-            state.sample(&frame)?;
+            step(&mut state, &frame)?;
             frame.update += 2;
-            let before = state.sample(&frame)?.remove(0);
+            let before = step(&mut state, &frame)?.remove(0);
             frame.models[0].tint[3] = 17;
-            assert_eq!(state.sample(&frame)?[0].tint[3], 17);
+            assert_eq!(step(&mut state, &frame)?[0].tint[3], 17);
             frame.models[0].visible = false;
             frame.update += 2;
-            assert!(state.sample(&frame)?.is_empty());
+            assert!(step(&mut state, &frame)?.is_empty());
             frame.models[0].visible = true;
             frame.update += 2;
-            let resumed = state.sample(&frame)?.remove(0);
+            let resumed = step(&mut state, &frame)?.remove(0);
             assert_ne!(resumed.bones, before.bones);
             frame.models.clear();
             assert!(
-                state.sample(&frame)?.is_empty(),
+                step(&mut state, &frame)?.is_empty(),
                 "retired owners leave no attachment"
             );
         }
@@ -543,16 +584,15 @@ mod tests {
         source.inherit_tint = false;
         source.depth_write = false;
         let mut state = State::new(source);
-        assert_eq!(state.sample(&frame)?[0].tint[3], 255);
+        assert_eq!(step(&mut state, &frame)?[0].tint[3], 255);
         frame.models[0].material = resonance_battle::ModelMaterial::RedChannel;
         frame.update += 24;
-        let poses = state.sample(&frame)?;
-        assert_eq!(poses.len(), 3);
-        assert_eq!(
-            poses.iter().map(|pose| pose.tint[3]).collect::<Vec<_>>(),
-            [111, 191, 111]
+        let poses = step(&mut state, &frame)?;
+        observe!(
+            poses.len() => 3,
+            poses.iter().map(|pose| pose.tint[3]).collect::<Vec<_>>() => [111, 191, 111],
+            poses.windows(2).all(|pair| pair[0].bones != pair[1].bones),
         );
-        assert!(poses.windows(2).all(|pair| pair[0].bones != pair[1].bones));
         assert!(poses.iter().all(|pose| {
             pose.material == resonance_battle::ModelMaterial::RedChannel
                 && pose.tint[..3] == [64, 64, 64]
@@ -567,7 +607,112 @@ mod tests {
 
     #[test]
     fn menu_wings_follow_idle_and_arte_clocks() -> Result<()> {
-        let (mut frame, mut source) = fixture()?;
+        let (mut frame, mut state) = colette()?;
+        let mut idle = state.clone();
+        let start = frame.models[0].clone();
+        let body_at = |tick: u32| {
+            let mut body = start.clone();
+            body.world[3][0] += tick as f32 * 10.;
+            Ok(body)
+        };
+        // Seek the moving portrait directly, then compare the same
+        // update reached through the arte player's per-frame visitor.
+        for tick in 1..=12 {
+            frame.update = tick.into();
+            frame.models[0] = body_at(tick)?;
+            state.advance(&frame)?;
+        }
+        let poses = state.sample(&frame)?;
+        assert_eq!(poses.len(), 3);
+        let position = state.sparkles(&poses)[0].position;
+        let body = &frame.models[0];
+        let idle_poses = idle.sample_idle(body, 12, body_at)?;
+        assert_eq!(idle_poses[0].bones, poses[0].bones);
+        assert_eq!(idle.sparkles(&idle_poses)[0].position, position);
+        assert_ne!(
+            idle.sample_idle(&body_at(24)?, 24, body_at)?[0].bones,
+            poses[0].bones
+        );
+        let repeated = step(&mut state, &frame)?;
+        assert_eq!(repeated[0].bones, poses[0].bones);
+        assert_eq!(state.sparkles(&repeated)[0].position, position);
+        for tick in 1..=12 {
+            frame.update = tick.into();
+            frame.models[0] = body_at(tick)?;
+            let replay = step(&mut state, &frame)?;
+            if tick == 1 {
+                assert_ne!(replay[0].bones, poses[0].bones);
+                assert!(state.sparkles(&replay).is_empty());
+            } else if tick == 12 {
+                assert_eq!(replay[0].uv, poses[0].uv);
+                assert_eq!(state.sparkles(&replay)[0].position, position);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn long_idle_seeks_reproduce_visible_bursts_without_sampling_the_whole_menu() -> Result<()> {
+        // A custom rig with 75 joints fills the live particle pool.
+        for joints in [1, 75] {
+            let (mut frame, mut live) = colette()?;
+            let bones = std::sync::Arc::get_mut(&mut live.source)
+                .unwrap()
+                .skeleton
+                .bones_mut();
+            bones.resize(joints, bones[0].clone());
+            let mut sought = live.clone();
+            let tick = 415u32;
+            for update in 1..=tick {
+                frame.update = update.into();
+                live.advance(&frame)?;
+            }
+            let body = &frame.models[0];
+            let mut samples = 0;
+            sought.sample_idle(body, tick, |_| {
+                samples += 1;
+                Ok(body.clone())
+            })?;
+            assert!(samples <= LIVE_BURSTS + 1);
+            assert_eq!(sought.sparkles.particles, live.sparkles.particles);
+            sought.sample_idle(body, tick, |_| unreachable!("repeated tick"))?;
+            assert_eq!(sought.sparkles.random, live.sparkles.random);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn skipped_draws_respect_holds_and_expire_hidden_sparkles() -> Result<()> {
+        let (mut frame, mut state) = colette()?;
+        for tick in 1..=12 {
+            frame.update = tick;
+            frame.clock = if tick == 11 {
+                BattleClock::Held
+            } else {
+                BattleClock::Running
+            };
+            state.advance(&frame)?;
+        }
+        let visible = state.sample(&frame)?;
+        observe!(
+            visible[0].uv => Some((0, [11. * COLOR_SCROLL_PER_TICK, 0.])),
+            state.sparkles(&visible)[0].remaining => SPARKLE_LIFETIME - 2,
+        );
+        frame.models[0].visible = false;
+        for _ in 0..SPARKLE_LIFETIME {
+            frame.update += 1;
+            state.advance(&frame)?;
+        }
+        frame.models[0].visible = true;
+        frame.update += 1;
+        let resumed = step(&mut state, &frame)?;
+        assert_eq!(resumed.len(), 3);
+        assert!(state.sparkles(&resumed).is_empty());
+        Ok(())
+    }
+
+    fn colette() -> Result<(BattleFrame, State)> {
+        let (frame, mut source) = fixture()?;
         source.motion = Some(motion());
         source.style = AccessoryStyle::Colette {
             sparkle_texture: resonance_content::battle_effect::EffectTexture {
@@ -576,58 +721,35 @@ mod tests {
                 palette_sets: vec![],
             },
         };
-        let mut state = State::new(source);
-        let mut idle = state.clone();
-        frame.update = 12;
-        let poses = state.sample_menu(&frame)?;
-        assert_eq!(poses.len(), 3);
-        let position = state.sparkles()[0].position;
-        let body = &frame.models[0];
-        assert_eq!(idle.sample_idle(body, 12)?[0].bones, poses[0].bones);
-        assert_eq!(idle.sparkles()[0].position, position);
-        assert_ne!(idle.sample_idle(body, 24)?[0].bones, poses[0].bones);
-        assert_eq!(state.sample_menu(&frame)?[0].bones, poses[0].bones);
-        assert_eq!(state.sparkles()[0].position, position);
-        frame.update = 1;
-        assert_ne!(state.sample_menu(&frame)?[0].bones, poses[0].bones);
-        assert!(state.sparkles().is_empty());
-        frame.update = 12;
-        assert_eq!(state.sample_menu(&frame)?[0].uv, poses[0].uv);
-        assert_eq!(state.sparkles()[0].position, position);
-        Ok(())
+        Ok((frame, State::new(source)))
     }
 
     #[test]
     fn wing_sparkles_alternate_bones_and_expire_without_new_births() {
-        let identity = Mat4::IDENTITY.to_cols_array_2d();
-        let wing = Frame {
-            pass: 2,
-            world: identity,
-            bones: pose::Palette::independent(
-                (0..4)
-                    .map(|i| Mat4::from_translation(Vec3::X * i as f32 * 100.).to_cols_array_2d())
-                    .collect(),
-            ),
-            tint: [64, 64, 64, 255],
-            depth_write: false,
-            material: resonance_battle::ModelMaterial::Normal,
-            uv: Some((0, [0.; 2])),
-        };
+        let bones = pose::Palette::independent(
+            (0..4)
+                .map(|i| Mat4::from_translation(Vec3::X * i as f32 * 100.).to_cols_array_2d())
+                .collect(),
+        );
         let mut particles = Sparkles::default();
-        particles.step(5, Some(&wing));
+        particles.emit(Mat4::IDENTITY, &bones, 0);
+        particles.step();
         assert_eq!(particles.particles.len(), 2);
         assert!((71. ..130.).contains(&particles.particles[0].position.x));
         assert!((271. ..330.).contains(&particles.particles[1].position.x));
         assert_eq!(particles.particles[0].palette(), 27);
         assert_eq!(particles.particles[0].alpha(), 124. / 255.);
-        for tick in 6..=10 {
-            particles.step(tick, Some(&wing));
+        for tick in 6..=10_u32 {
+            if tick.is_multiple_of(SPARKLE_INTERVAL) {
+                particles.emit(Mat4::IDENTITY, &bones, 0);
+            }
+            particles.step();
         }
         assert_eq!(particles.particles.len(), 4);
         assert!((-30. ..30.).contains(&particles.particles[2].position.x));
         assert!((170. ..230.).contains(&particles.particles[3].position.x));
-        for tick in 11..=42 {
-            particles.step(tick, None);
+        for _ in 11..=42 {
+            particles.step();
         }
         assert!(particles.particles.is_empty());
     }

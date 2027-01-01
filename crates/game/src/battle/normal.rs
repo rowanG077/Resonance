@@ -1,166 +1,190 @@
 //! Bind authored normal attacks to the actor's model and encounter resources.
 use super::voice::Sound;
-use anyhow::{Context, Result};
+use crate::prelude::*;
 use resonance_battle::{
-    AttackEvent, PreparedAttack, VoicePriority, WeaponSlot, WeaponTrailDuration,
+    AttackEvent, AttackPose, HitRule, PreparedAttack, VoicePriority, WeaponSlot,
+    WeaponTrailDuration,
 };
+use resonance_content::battle_action::Command as Op;
 use resonance_content::{
-    battle_action::MeleeContact,
+    battle_action::{ActionPose, MeleeContact},
     battle_normal::{Attack, Event, WeaponFlight},
     battle_voice::Choice,
 };
-use std::{collections::BTreeSet, sync::Arc};
 
-/// Prepared actor inputs shared by encounter and focused action preparation.
-pub struct Resources<'a> {
-    pub voices_enabled: bool,
+/// Actor-specific bindings for every ordinary attack track. The same emitter
+/// handles contacts, poses, movement and voices regardless of resource spelling.
+pub(super) struct Track<'a> {
     pub model: Option<&'a resonance_battle::ModelDefinition>,
-    pub null_motions: &'a BTreeSet<u16>,
-    pub common: &'a super::EffectResource,
-    pub tints: Option<&'a resonance_content::battle_effect::Tints>,
-    pub recoil: &'a super::recoil::Parameters,
+    pub manual_trails: bool,
+    pub voices: bool,
+    pub empty: &'a dyn Fn(ActionPose) -> bool,
 }
 
-impl super::encounter::resources::Resources<'_> {
-    /// A battle form can also use its neutral attack to open Unison.
-    pub(super) fn prepare_normal(
-        &mut self,
-        source: &super::model::ModelSource,
-        track: &Attack,
-        model: Option<&resonance_battle::ModelDefinition>,
-        null_motions: &BTreeSet<u16>,
-    ) -> Result<PreparedAttack> {
-        prepare(
-            &Resources {
-                voices_enabled: self.voices.available_voices(source)?.is_some(),
-                model,
-                null_motions,
-                recoil: self.recoil,
-                common: &self.common,
-                tints: self.tints,
-            },
-            track,
-            &mut self.prepared,
-            &mut self.sound,
-        )
-    }
-}
-
-pub fn prepare(
-    actor: &Resources<'_>,
-    attack: &Attack,
-    resources: &mut super::ActionResources,
-    sound: &mut impl FnMut(Sound) -> Result<Option<resonance_battle::Sound>>,
-) -> Result<PreparedAttack> {
-    let mut events = Vec::new();
-    let bind_pose = |pose| {
-        let Some(model) = actor.model else {
+impl Track<'_> {
+    pub fn pose(&self, pose: ActionPose) -> Result<Option<AttackPose>> {
+        let Some(model) = self.model else {
             return Ok(None);
         };
-        super::model::action_pose_or_hold(model, pose, actor.null_motions.contains(&pose.clip))
-    };
-    if attack
-        .events
-        .iter()
-        .any(|(_, event)| matches!(event, Event::WeaponVisibility { .. }))
-    {
-        let model = actor.model.context("missing normal attack model")?;
-        events.push((
-            0,
-            AttackEvent::WeaponVisibility(
-                model
-                    .weapons
-                    .iter()
-                    .map(|weapon| (weapon.slot, true))
-                    .collect(),
-            ),
-        ));
+        super::model::action_pose_or_hold(model, pose, (self.empty)(pose))
     }
-    for (at, event) in &attack.events {
-        let event = match event {
-            Event::Pose(source) => {
-                let Some(pose) = bind_pose(*source)? else {
-                    continue;
+
+    pub fn push<H, E, S, V, P, F, R>(
+        &self,
+        context: &mut R,
+        events: &mut Vec<(u16, AttackEvent)>,
+        (at, command): (u16, &Event<H, E, S, V, P, F>),
+        hit: impl FnOnce(&mut R, &H) -> Result<HitRule>,
+        mut audio: impl FnMut(&mut R, Audio<'_, S, V>) -> Result<Option<Sound>>,
+        launch: impl FnOnce(&mut R) -> Result<AttackEvent>,
+    ) -> Result<()> {
+        let event = match command {
+            Event::Pose(value) => {
+                let Some(pose) = self.pose(*value)? else {
+                    return Ok(());
                 };
                 AttackEvent::Pose(pose)
             }
             Event::Contact(contact) => {
-                if let Some(trail) = contact_trail(contact, false)? {
-                    events.push((*at, trail));
+                if let Some(trail) = contact_trail(contact, self.manual_trails)? {
+                    events.push((at, trail));
                 }
-                let hit =
-                    resources.native_hit(&contact.hit, actor.recoil, sound, Some(actor.common))?;
-                contact_event(contact, actor.model, hit)?
-            }
-            Event::Projectile { .. } | Event::EmitProjectile { .. } => {
-                anyhow::bail!("normal projectile recipe is not prepared")
+                let hit = hit(context, &contact.hit)?;
+                let volume = super::hit::volume(contact, |attachments| {
+                    self.model
+                        .context("attached contact requires its owner model")?
+                        .contact_anchors(attachments)
+                })?;
+                AttackEvent::Contact(super::hit::contact(contact, volume, hit))
             }
             Event::Throw {
                 slot,
                 flight: profile,
                 radius,
-                hit,
-            } => {
-                let hit = resources.native_hit(hit, actor.recoil, sound, Some(actor.common))?;
-                AttackEvent::Throw(Arc::new(flight(*slot, *profile, *radius, hit)))
+                hit: source,
+            } => AttackEvent::Throw(Arc::new(flight(
+                *slot,
+                *profile,
+                *radius,
+                hit(context, source)?,
+            ))),
+            Event::Effect(_) | Event::Projectile { .. } | Event::EmitProjectile { .. } => {
+                launch(context)?
             }
-            Event::Sound { cue, priority } => AttackEvent::Sound {
-                sound: sound(Sound::Cue(*cue))?,
-                priority: *priority,
-            },
-            Event::Effect(member) => {
-                let appearance = resources.effect_member(actor.common, *member)?;
-                AttackEvent::Effect {
-                    centered: false,
-                    appearance,
-                    tints: std::array::from_fn(|element| {
-                        actor
-                            .tints
-                            .and_then(|tints| tints.effect(element))
-                            .unwrap_or_default()
-                    }),
-                }
-            }
+            Event::Command(op) => AttackEvent::Command(op.clone()),
             other => {
-                let voice = actor.voices_enabled.then_some(|line: &Sound| sound(*line));
-                let Some(event) = voice_or_movement(other, voice)? else {
-                    continue;
+                let Some(event) = feedback(other, self.voices, |line| audio(context, line))? else {
+                    return Ok(());
                 };
                 event
             }
         };
-        events.push((*at, event));
+        events.push((at, event));
+        Ok(())
+    }
+}
+
+impl super::encounter::resources::Resources<'_> {
+    /// Directional normals and form openers both accept an independent local action.
+    pub(super) fn normal(
+        &mut self,
+        actor: &super::model::ModelSource,
+        key: &resonance_content::action::Key,
+        model: Option<&resonance_battle::ModelDefinition>,
+        empty: &BTreeSet<u16>,
+    ) -> Result<PreparedAttack> {
+        use resonance_content::action::Execution;
+        let attack = match &self.actions.get(key)?.execution {
+            Execution::Normal { track } => track,
+            Execution::Martial(track) => return self.local_attack(actor, key, track, model),
+            _ => anyhow::bail!("directional normal requires a martial action"),
+        };
+        let track = Track {
+            model,
+            empty: &|pose| empty.contains(&pose.clip),
+            manual_trails: false,
+            voices: self.voices.available_voices(actor)?.is_some(),
+        };
+        prepare(
+            &track,
+            attack,
+            &mut self.prepared,
+            self.sound,
+            self.common,
+            &self.rules.recoil,
+            self.feedback.tints.as_deref(),
+        )
+    }
+}
+
+pub(super) fn prepare(
+    actor: &Track<'_>,
+    attack: &Attack,
+    banks: &mut super::EffectBanks,
+    sound: &mut dyn FnMut(Sound) -> Result<Option<Sound>>,
+    common: resonance_battle::ResourceId,
+    recoil: &resonance_content::battle_recoil::Table,
+    tints: Option<&resonance_content::battle_effect::Tints>,
+) -> Result<PreparedAttack> {
+    let mut events = Vec::new();
+    if attack
+        .events
+        .iter()
+        .any(|(_, event)| matches!(event, Event::Command(Op::WeaponVisibility(_))))
+    {
+        let model = actor.model.context("missing normal attack model")?;
+        let visible = model
+            .weapons
+            .iter()
+            .map(|weapon| (weapon.slot, true))
+            .collect();
+        events.push((0, AttackEvent::Command(Op::WeaponVisibility(visible))));
+    }
+    let mut media = (banks, sound);
+    for (at, event) in &attack.events {
+        actor.push(
+            &mut media,
+            &mut events,
+            (*at, event),
+            |(banks, sound), hit| banks.native_hit(hit, recoil, sound, Some(common)),
+            |(_, sound), line| {
+                sound(match line {
+                    Audio::Effect(cue) => Sound::Cue(*cue),
+                    Audio::Voice(line) => *line,
+                })
+            },
+            |(banks, _)| {
+                let Event::Effect(member) = event else {
+                    anyhow::bail!("normal projectile recipe is not prepared")
+                };
+                Ok(AttackEvent::Effect {
+                    appearance: banks.effect_member(common, *member)?,
+                    centered: false,
+                    tints: std::array::from_fn(|element| {
+                        tints.and_then(|t| t.effect(element)).unwrap_or_default()
+                    }),
+                })
+            },
+        )?;
     }
     events.sort_by_key(|(at, _)| *at);
     Ok(PreparedAttack {
         events,
         chain_at: attack.chain_at,
         combo_input_until: attack.combo_input_until,
-        recovery_pose: attack.recovery_pose.map(bind_pose).transpose()?.flatten(),
+        recovery_pose: attack
+            .recovery_pose
+            .map(|p| actor.pose(p))
+            .transpose()?
+            .flatten(),
         recovery: attack.recovery,
         ..PreparedAttack::new(attack.duration)
     })
 }
 
-pub(super) fn contact_event<H>(
-    contact: &MeleeContact<H>,
-    model: Option<&resonance_battle::ModelDefinition>,
-    hit: resonance_battle::HitRule,
-) -> Result<AttackEvent> {
-    let volume = super::hit::volume(contact, |attachments| {
-        model
-            .context("attached contact requires its owner model")?
-            .contact_anchors(attachments)
-    })?;
-    Ok(super::hit::contact(contact.duration, volume, hit))
-}
-
 /// Activate the first carried slot's ribbon for four updates per authored
 /// contact tick (the cooked duration includes its last tick).
-pub(super) fn contact_trail(
-    contact: &MeleeContact,
-    manual_trails: bool,
-) -> Result<Option<AttackEvent>> {
+fn contact_trail<H>(contact: &MeleeContact<H>, manual_trails: bool) -> Result<Option<AttackEvent>> {
     if manual_trails {
         return Ok(None);
     }
@@ -176,13 +200,13 @@ pub(super) fn contact_trail(
         .checked_sub(1)
         .and_then(|ticks| ticks.checked_mul(4))
         .context("contact ribbon duration exceeds limit")?;
-    Ok(Some(AttackEvent::Trail {
+    Ok(Some(AttackEvent::Command(Op::Trail {
         slot: WeaponSlot(slot),
         duration: WeaponTrailDuration::AtLeast(duration),
-    }))
+    })))
 }
 
-pub(super) fn flight(
+fn flight(
     slot: WeaponSlot,
     profile: WeaponFlight,
     radius: f32,
@@ -202,13 +226,25 @@ pub(super) fn flight(
     }
 }
 
-/// Bind each take now, leaving the choice and its timing to the battle.
-pub(super) fn voice_or_movement<H, E, S, V, P, F>(
-    event: &Event<H, E, S, V, P, F>,
-    voice: Option<impl FnMut(&V) -> Result<Option<Sound>>>,
+/// Normal attacks use cue numbers and original voice lines. Named tracks
+/// use two roles of the sound family. The scheduling rules are shared.
+pub(super) enum Audio<'a, S, V> {
+    Effect(&'a S),
+    Voice(&'a V),
+}
+
+pub(super) fn feedback<'a, H, E, S, V, P, F>(
+    event: &'a Event<H, E, S, V, P, F>,
+    voices: bool,
+    mut bind: impl FnMut(Audio<'a, S, V>) -> Result<Option<Sound>>,
 ) -> Result<Option<AttackEvent>> {
-    Ok(Some(match (event, voice) {
-        (Event::Voice(Some(line)), Some(mut resolve)) => {
+    let mut resolve = |line: &'a V| bind(Audio::Voice(line));
+    Ok(Some(match event {
+        Event::Sound { cue, priority } => AttackEvent::Sound {
+            sound: bind(Audio::Effect(cue))?,
+            priority: *priority,
+        },
+        Event::Voice(Some(line)) if voices => {
             let Some(sound) = resolve(line)? else {
                 return Ok(None);
             };
@@ -217,7 +253,7 @@ pub(super) fn voice_or_movement<H, E, S, V, P, F>(
                 priority: VoicePriority::Action,
             }
         }
-        (Event::WeightedVoice(choice), Some(mut resolve)) => {
+        Event::WeightedVoice(choice) if voices => {
             choice.validate()?;
             let mut sounds = [None; 2];
             for (take, line) in sounds.iter_mut().zip(&choice.sounds) {
@@ -231,15 +267,12 @@ pub(super) fn voice_or_movement<H, E, S, V, P, F>(
                 priority: VoicePriority::Action,
             }
         }
-        (
-            Event::VoiceChoice {
-                options,
-                elemental_change,
-                short_if_delayed,
-            },
-            Some(mut resolve),
-        ) => {
-            anyhow::ensure!(!options.is_empty(), "attack voice has no options");
+        Event::VoiceChoice {
+            options,
+            elemental_change,
+            short_if_delayed,
+        } if voices => {
+            (!options.is_empty()).require("attack voice has no options")?;
             let options = options
                 .iter()
                 .filter_map(|line| resolve(line).transpose())
@@ -257,106 +290,28 @@ pub(super) fn voice_or_movement<H, E, S, V, P, F>(
                     .flatten(),
             }
         }
-        (Event::Voice(_) | Event::WeightedVoice(_) | Event::VoiceChoice { .. }, _) => {
+        Event::Voice(_) | Event::WeightedVoice(_) | Event::VoiceChoice { .. } => {
             return Ok(None);
         }
-        (other, _) => movement_event(other)?,
+        _ => anyhow::bail!("expected an audio event"),
     }))
 }
 
-/// Movement and visibility commands have the same meaning for normal attacks,
-/// martial artes, and combined Unison attacks.
-pub(super) fn movement_event<H, E, S, V, P, F, M>(
-    event: &Event<H, E, S, V, P, F, M>,
-) -> Result<AttackEvent> {
-    Ok(match event {
-        Event::Braking(value) => AttackEvent::Braking(*value),
-        Event::Gravity(value) => AttackEvent::Gravity(*value),
-        Event::AnimationRate(value) => AttackEvent::AnimationRate(*value),
-        Event::CameraShot(shot) => AttackEvent::CameraShot(std::sync::Arc::new(shot.clone())),
-        Event::CameraDistance {
-            distance,
-            duration,
-            focus_offset,
-        } => AttackEvent::CameraDistance {
-            distance: *distance,
-            duration: *duration,
-            focus_offset: *focus_offset,
-        },
-        Event::Turn(value) => AttackEvent::Turn(*value),
-        Event::TraverseTarget {
-            duration,
-            clearance,
-            max_distance,
-        } => AttackEvent::TraverseTarget {
-            duration: *duration,
-            clearance: *clearance,
-            max_distance: *max_distance,
-        },
-        Event::ReactionArmor(duration) => AttackEvent::ReactionArmor(*duration),
-        Event::TransitionProtection(duration) => AttackEvent::TransitionProtection(*duration),
-        Event::ActionScene { party_protection } => AttackEvent::ActionScene {
-            party_protection: *party_protection,
-        },
-        Event::HealOtherAllies {
-            radius,
-            percent,
-            tint,
-        } => AttackEvent::HealOtherAllies {
-            radius: *radius,
-            percent: *percent,
-            tint: *tint,
-        },
-        Event::HealSelf(percent) => AttackEvent::HealSelf(*percent),
-        Event::DefenseUp(amount) => AttackEvent::StatUp {
-            condition: resonance_battle::conditions::Condition::DefenseUp,
-            amount: *amount,
-        },
-        Event::SecondaryWind { enabled, duration } => AttackEvent::SecondaryWind {
-            enabled: *enabled,
-            duration: *duration,
-        },
-        Event::PassThrough(value) => AttackEvent::PassThrough {
-            enabled: *value,
-            duration: 0,
-        },
-        Event::Forward(value) => AttackEvent::Move {
-            forward: Some(*value),
-            vertical: None,
-        },
-        Event::Vertical(value) => AttackEvent::Move {
-            forward: None,
-            vertical: Some(*value),
-        },
-        Event::WeaponVisibility { slot, visible } => {
-            AttackEvent::WeaponVisibility(vec![(Some(*slot), *visible)])
-        }
-        Event::ActionWeaponVisibility { slot, visible } => {
-            AttackEvent::ActionWeaponVisibility(vec![(Some(*slot), *visible)])
-        }
-        Event::Trail { slot, duration } => AttackEvent::Trail {
-            slot: *slot,
-            duration: WeaponTrailDuration::Set(*duration),
-        },
-        Event::Pose(_)
-        | Event::Contact(_)
-        | Event::Projectile { .. }
-        | Event::EmitProjectile { .. }
-        | Event::Throw { .. }
-        | Event::Sound { .. }
-        | Event::Voice(_)
-        | Event::WeightedVoice(_)
-        | Event::VoiceChoice { .. }
-        | Event::Effect(_) => {
-            anyhow::bail!("attack event requires actor resources")
-        }
-    })
+/// Compare the entire sequence, including equal-tick ordering.
+#[cfg(test)]
+macro_rules! timeline {
+    ($events:expr; $($tick:pat => $event:pat),+ $(,)?) => {{
+        let actual = ($events).as_slice();
+        assert!(matches!(actual, [$(($tick, $event)),+]), "{}: {actual:?}", stringify!($events));
+    }};
 }
+#[cfg(test)]
+pub(super) use timeline;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::battle::{ActionResources, EffectResource, recoil};
+    use crate::battle::EffectBanks;
 
     #[test]
     fn voice_choices_keep_repeated_takes_and_the_delayed_line() -> Result<()> {
@@ -365,25 +320,26 @@ mod tests {
             elemental_change: Some(false),
             short_if_delayed: Some(Sound::Cue(3)),
         };
-        let resolve = |line: &Sound| {
-            let Sound::Cue(id) = line else { panic!() };
+        let resolve = |line: Audio<'_, u16, Sound>| {
+            let Audio::Voice(Sound::Cue(id)) = line else {
+                panic!()
+            };
             Ok(Some(Sound::Named(u32::from(*id))))
         };
         let Some(AttackEvent::VoiceChoice {
             options,
             elemental_change,
             short_if_delayed,
-        }) = voice_or_movement(&event, Some(resolve))?
+        }) = feedback(&event, true, resolve)?
         else {
             panic!("expected a prepared voice choice")
         };
-        assert_eq!(
-            &*options,
-            &[Sound::Named(1), Sound::Named(2), Sound::Named(1)]
+        observe!("voice options";
+            &*options => &[Sound::Named(1), Sound::Named(2), Sound::Named(1)];
+            elemental_change => Some(false);
+            short_if_delayed => Some(Sound::Named(3));
+            feedback(&event, true, |_| Ok(None))?.is_none();
         );
-        assert_eq!(elemental_change, Some(false));
-        assert_eq!(short_if_delayed, Some(Sound::Named(3)));
-        assert!(voice_or_movement(&event, Some(|_: &Sound| Ok(None)))?.is_none());
         Ok(())
     }
 
@@ -398,40 +354,40 @@ mod tests {
                 "hit": {"kind": "slash", "power": "normal", "sound": 9, "effect": 7}
             }}]]
         }))?;
-        let actor = Resources {
-            voices_enabled: false,
+        let actor = Track {
+            voices: false,
+            manual_trails: false,
             model: None,
-            null_motions: &BTreeSet::new(),
-            common: &EffectResource::empty(10),
-            tints: None,
-            recoil: &recoil::Parameters::from_table(resonance_content::battle_recoil::Table {
-                impulses: vec![[0., 0.]; 2],
-                suppression_distance: 400.,
-                guard_speed: 0.75,
-                light_vertical_scale: 1.15,
-                heavy_vertical_scale: 0.75,
-                guard_recovery: Default::default(),
-                default_guard_recovery_bonuses: Default::default(),
-            }),
+            empty: &|_| false,
         };
-        let mut resources = ActionResources::default();
-        let attack = prepare(&actor, &track, &mut resources, &mut |cue| {
-            assert_eq!(cue, Sound::Cue(9));
-            Ok(Some(Sound::Named(3)))
-        })?;
+        let common = resonance_battle::ResourceId(10);
+        let recoil = resonance_content::battle_recoil::Table {
+            impulses: vec![[0., 0.]; 2],
+            suppression_distance: 400.,
+            guard_speed: 0.75,
+            light_vertical_scale: 1.15,
+            heavy_vertical_scale: 0.75,
+            guard_recovery: Default::default(),
+            default_guard_recovery_bonuses: Default::default(),
+        };
+        let mut resources = EffectBanks::mock([10]);
+        let attack = prepare(
+            &actor,
+            &track,
+            &mut resources,
+            &mut |cue| {
+                assert_eq!(cue, Sound::Cue(9));
+                Ok(Some(Sound::Named(3)))
+            },
+            common,
+            &recoil,
+            None,
+        )?;
         assert!(attack.recovery_pose.is_none());
-        let [
-            (
-                4,
-                AttackEvent::Contact {
-                    definition,
-                    duration: 3,
-                },
-            ),
-        ] = attack.events.as_slice()
-        else {
+        let [(4, AttackEvent::Contact(definition))] = attack.events.as_slice() else {
             panic!()
         };
+        assert_eq!(definition.duration, 3);
         assert_eq!(definition.hit.sound, Some(Sound::Named(3)));
         assert_eq!(definition.hit.effect.unwrap().member, 7);
         assert!(definition.hit.overlimit_pause);
@@ -447,13 +403,13 @@ mod tests {
             definition.hit,
         );
         assert!(!thrown.hit.overlimit_pause);
-        assert_eq!(resources.effects[&actor.common.resource].members, [7]);
+        assert_eq!(resources.members(common), [7]);
         Ok(())
     }
 
     #[test]
     fn contact_ribbons_support_higher_carried_slots() -> Result<()> {
-        let contact = serde_json::from_value(serde_json::json!({
+        let contact: MeleeContact = serde_json::from_value(serde_json::json!({
             "duration": 11,
             "groups": [4, 0],
             "shape": { "kind": "box" },
@@ -462,7 +418,9 @@ mod tests {
             "hit": { "kind": "slash", "power": "normal" }
         }))?;
         assert!(contact_trail(&contact, true)?.is_none());
-        let Some(AttackEvent::Trail { slot, duration }) = contact_trail(&contact, false)? else {
+        let Some(AttackEvent::Command(Op::Trail { slot, duration })) =
+            contact_trail(&contact, false)?
+        else {
             panic!("carried contact must request a ribbon");
         };
         assert_eq!(slot, WeaponSlot(4));

@@ -5,38 +5,33 @@ use resonance_game::game_over::{Assets as Prepared, Screen};
 #[derive(Clone)]
 pub(crate) struct Artwork {
     pub(super) data: Prepared,
-    images: Vec<Handle<Image>>,
-    surfaces: Vec<Handle<Surface>>,
-    pub(super) layers: Vec<Layer>,
+    pub(super) surfaces: [Surface; 3],
+    canvas: Option<DrawList>,
 }
 impl Artwork {
     pub(super) fn background_image(&self) -> &Handle<Image> {
-        &self.images[0]
+        &self.surfaces[0].source
     }
 
     pub(super) fn font_image(&self) -> &Handle<Image> {
-        &self.images[1]
+        &self.surfaces[1].source
     }
 
     fn black() -> Image {
-        use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-        Image::new_fill(
-            Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            TextureDimension::D2,
-            &[0, 0, 0, 255],
-            TextureFormat::Rgba8Unorm,
-            RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+        pixel([0, 0, 0, 255])
+    }
+    pub(super) fn font(data: &Prepared, formats: CompressedImageFormats) -> Result<Image> {
+        let font = &data.font;
+        ui_image(
+            &font.texture,
+            [font.width, font.height],
+            false,
+            formats,
+            &|path| Ok(data.files.read(path)?.to_vec()),
         )
     }
 
-    pub(super) fn background(
-        data: &Prepared,
-        formats: bevy::image::CompressedImageFormats,
-    ) -> Result<Image> {
+    pub(super) fn background(data: &Prepared, formats: CompressedImageFormats) -> Result<Image> {
         let background = &data.art.background;
         Ok(data
             .files
@@ -56,51 +51,25 @@ impl Artwork {
 
     pub fn load(
         data: &Prepared,
-        materials: &mut Assets<Surface>,
         image_assets: &mut Assets<Image>,
-        formats: bevy::image::CompressedImageFormats,
+        formats: CompressedImageFormats,
     ) -> Result<Self> {
-        let font = image_assets.add(ui_image(
-            &data.font.texture,
-            [data.font.width, data.font.height],
-            false,
-            formats,
-            &|path| Ok(data.files.read(path)?.to_vec()),
-        )?);
+        let font = image_assets.add(Self::font(data, formats)?);
         // The backdrop can change with the language, even after a black fallback.
         // Always give the fade layer its own image.
         let black = image_assets.add(Self::black());
         let background = image_assets.add(Self::background(data, formats)?);
-        let images = vec![background, font, black];
-        let surfaces = images
-            .iter()
-            .map(|image| {
-                materials.add(Surface {
-                    source: image.clone(),
-                    sampling: image.clone(),
-                    frame_mask: image.clone(),
-                    color_mask: image.clone(),
-                    coverage: Coverage::default(),
-                    interpolation: UiInterpolation::Center,
-                    additive: false,
-                    texture_effect: Default::default(),
-                    opaque: false,
-                })
-            })
-            .collect();
         Ok(Self {
             data: data.clone(),
-            images,
-            surfaces,
-            layers: Vec::new(),
+            surfaces: [
+                Surface::plain(background),
+                Surface::new(font, [data.font.width, data.font.height]),
+                Surface::plain(black),
+            ],
+            canvas: None,
         })
     }
-    pub fn load_menu(
-        &self,
-        server: &AssetServer,
-        materials: &mut Assets<Surface>,
-        resident: &Resident,
-    ) -> Result<MenuOverlay> {
+    pub fn load_menu(&self, server: &AssetServer, resident: &Resident) -> Result<MenuOverlay> {
         MenuOverlay::load_with(
             |path| Ok(self.data.files.read(path)?.to_vec()),
             self.data
@@ -108,28 +77,23 @@ impl Artwork {
                 .library()
                 .context("game-over menu needs a captured library")?,
             server,
-            materials,
             self.data.files.diagnostics(),
             resident,
         )
     }
     pub fn prepare(&mut self, commands: &mut Commands) {
-        if !self.layers.is_empty() {
-            return;
-        }
-        for (index, material) in self.surfaces.iter().enumerate() {
-            self.layers.push(Layer::new(
-                material.clone(),
-                super::battle_ui::game_over_depth() + index as f32,
-                commands,
-            ));
-        }
+        self.canvas
+            .get_or_insert_with(|| DrawList::new(commands, default()));
     }
     pub fn entities(&self) -> impl Iterator<Item = Entity> + '_ {
-        self.layers.iter().map(|l| l.entity)
+        self.canvas.iter().map(|pass| pass.entity)
     }
     pub fn ready(&self, images: &Assets<Image>) -> bool {
-        self.layers.len() == 3 && self.images.iter().all(|i| images.contains(i))
+        self.canvas.is_some()
+            && self
+                .surfaces
+                .iter()
+                .all(|surface| surface.images_ready(images))
     }
     pub fn render(
         &mut self,
@@ -137,50 +101,44 @@ impl Artwork {
         fraction: f32,
         commands: &mut Commands,
     ) -> Result<()> {
-        anyhow::ensure!(self.layers.len() == 3, "game-over artwork was not prepared");
-        let mut image = Batch::default();
-        image.quad([0., 0., 640., 480.], [0., 0., 1., 1.], [1.; 4]);
-        self.layers[0].update(image, [1, 1]);
+        let canvas = self
+            .canvas
+            .as_ref()
+            .context("game-over artwork was not prepared")?;
+        let font = &self.data.font;
         let mut text = Batch::default();
-        centered(
-            &mut text,
-            &self.data.font,
-            &self.data.art.caption,
-            13.,
-            416.,
-            255,
-        )?;
+        centered(&mut text, font, &self.data.art.caption, 13., 416., 255)?;
         for (i, caption) in self.data.art.choices.iter().enumerate() {
             centered(
                 &mut text,
-                &self.data.font,
+                font,
                 caption,
                 17.,
                 240. + i as f32 * 50.,
                 if screen.selected == i { 255 } else { 64 },
             )?;
         }
-        self.layers[1].update(text, [self.data.font.width, self.data.font.height]);
-        let mut fade = Batch::default();
-        fade.quad(
-            [0., 0., 640., 480.],
-            [0., 0., 1., 1.],
-            [1., 1., 1., screen.fade_alpha(fraction) / 255.],
-        );
-        self.layers[2].update(fade, [1, 1]);
-        for layer in &mut self.layers {
-            layer.show(true, commands);
-        }
+        let [background, letters, fade] = &self.surfaces;
+        let depth = super::battle_ui::game_over_depth();
+        canvas.paint(commands, |draw| {
+            draw(depth, background, &Batch::screen(1.));
+            draw(depth + 1., letters, &text);
+            draw(
+                depth + 2.,
+                fade,
+                &Batch::screen(screen.fade_alpha(fraction) / 255.),
+            );
+        });
         Ok(())
     }
     pub fn hide(&mut self, commands: &mut Commands) {
-        for layer in &mut self.layers {
-            layer.show(false, commands);
+        if let Some(pass) = &self.canvas {
+            pass.clear(commands);
         }
     }
     pub fn despawn(self, world: &mut World) {
-        for layer in self.layers {
-            resident::retire(world, layer.entity);
+        for entity in self.entities() {
+            resident::retire(world, entity);
         }
     }
 }
@@ -193,14 +151,10 @@ fn centered(
     y: f32,
     intensity: u8,
 ) -> Result<()> {
-    let start = batch.positions.len();
+    let start = batch.len();
     let mut x = 0.;
-    let color = [
-        f32::from(intensity) / 255.,
-        f32::from(intensity) / 255.,
-        f32::from(intensity) / 255.,
-        1.,
-    ];
+    let rgb = f32::from(intensity) / 255.;
+    let color = [rgb, rgb, rgb, 1.];
     for character in text.chars() {
         let glyph = font
             .glyphs
@@ -208,18 +162,13 @@ fn centered(
             .context("uncooked game-over glyph")?;
         let single = resonance_content::font::is_single_byte(character);
         let drawn = if single { single_width } else { 25. };
-        let [u, v, w, h] = glyph.rect.map(|v| v as f32);
-        batch.quad([x, y, x + drawn, y + 25.], [u, v, u + w, v + h], color);
+        batch.quad(bounds([x, y, drawn, 25.]), glyph_uv(glyph.rect), color);
         x += (if single { single_width / 17. } else { 1. }) * glyph.advance as f32;
     }
-    let vertices = &mut batch.positions[start..];
-    if !vertices.is_empty() {
-        let left = vertices.iter().map(|v| v[0]).fold(f32::INFINITY, f32::min);
-        let right = vertices
-            .iter()
-            .map(|v| v[0])
-            .fold(f32::NEG_INFINITY, f32::max);
-        for vertex in vertices {
+    let glyphs = &mut batch[start..];
+    if !glyphs.is_empty() {
+        let (left, right) = horizontal_extent(glyphs);
+        for vertex in positions_mut(glyphs) {
             vertex[0] -= (left + right) / 2.;
         }
     }
@@ -229,54 +178,22 @@ fn centered(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn font() -> BitmapFont {
-        BitmapFont {
-            texture: String::new(),
-            width: 64,
-            height: 64,
-            line_height: 24,
-            glyphs: [('A', 20), ('B', 10), (' ', 6)]
-                .map(|(c, advance)| {
-                    (
-                        c,
-                        resonance_content::font::Glyph {
-                            rect: [1, 1, 24, 24],
-                            advance,
-                        },
-                    )
-                })
-                .into(),
-        }
-    }
-
     #[test]
     fn centered_text_uses_the_bounds_of_its_rendered_glyphs() -> Result<()> {
-        let font = font();
+        let font = fixture::font(64, [1, 1, 24, 24], [('A', 20), ('B', 10), (' ', 6)]);
         for text in ["A", "AB", "BA", ""] {
             let mut batch = Batch::default();
             centered(&mut batch, &font, text, 17., 240., 64)?;
-            assert_eq!(batch.positions.len(), text.len() * 4);
+            assert_eq!(batch.len(), text.len());
             if !text.is_empty() {
-                let left = batch
-                    .positions
-                    .iter()
-                    .map(|v| v[0])
-                    .fold(f32::INFINITY, f32::min);
-                let right = batch
-                    .positions
-                    .iter()
-                    .map(|v| v[0])
-                    .fold(f32::NEG_INFINITY, f32::max);
+                let (left, right) = horizontal_extent(&batch);
                 assert!((left + right).abs() < 0.001, "{text} was not centered");
                 assert!(
                     batch
-                        .positions
-                        .as_chunks::<4>()
-                        .0
                         .iter()
-                        .all(|quad| (quad[1][0] - quad[0][0] - 17.).abs() < 0.001)
+                        .all(|q| (q.positions[1][0] - q.positions[0][0] - 17.).abs() < 0.001)
                 );
-                assert_eq!(batch.colors[0], [64. / 255., 64. / 255., 64. / 255., 1.]);
+                assert_eq!(batch[0].colors[0], [64. / 255., 64. / 255., 64. / 255., 1.]);
             }
         }
         Ok(())

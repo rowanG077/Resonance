@@ -1,13 +1,9 @@
-//! Compact palette choices at the editable boundary. Runtime/native preparation
-//! uses explicit selector tables; missing entries are never filled with image 0.
-use super::EffectTexture;
-use crate::{font::UiTexture, texture::Sampler};
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+//! Effect images and palette selection shared by native import, mods and playback.
+use crate::{Required, font::UiTexture, texture::Sampler};
+use anyhow::{Context, Result};
 
 /// A palette page. Its authored UV space is independent of the stored pixels.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq, Eq)]
 pub struct EffectImage {
     #[serde(rename = "image")]
     #[asset_schema(as = "crate::media::links::Sprite")]
@@ -35,23 +31,19 @@ impl From<UiTexture> for EffectImage {
 impl EffectImage {
     pub fn validate(&self) -> Result<()> {
         crate::media::validate_reference(&self.path)?;
-        ensure!(
-            self.size.iter().all(|n| (1..=4096).contains(n)),
-            "invalid effect image size"
-        );
-        Ok(())
+        self.size
+            .iter()
+            .all(|n| (1..=4096).contains(n))
+            .require("invalid effect image size")
     }
 
     pub(super) fn prepare(&mut self, read: &mut impl crate::media::Reader) -> Result<()> {
         use crate::media::Selector;
-        use resonance_asset_writer::texture;
+        use resonance_formats::texture;
         let selected = read.resolve(&self.path)?;
-        ensure!(
-            selected.extension() == "ktx2"
-                && matches!(selected.selector, Selector::Whole | Selector::Region(_)),
-            "expected KTX2 sprite {}",
-            self.path
-        );
+        (selected.extension() == "ktx2"
+            && matches!(selected.selector, Selector::Whole | Selector::Region(_)))
+        .require_with(|| format!("expected KTX2 sprite {}", self.path))?;
         let bytes = read
             .read(&self.path)
             .with_context(|| format!("effect image {}", self.path))?;
@@ -69,109 +61,85 @@ impl EffectImage {
     }
 }
 
-#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Definition {
-    images: Vec<EffectImage>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
-    sampler: Sampler,
-    /// Without overrides, palette selectors follow image order.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    palette_sets: Option<Vec<Palette>>,
+/// Without explicit palette sets, set zero follows image order. Use an empty
+/// choices array to reserve a set without binding any selector.
+#[symphonia_script::asset(sparse, checked, strict, PartialEq)]
+pub struct EffectTexture {
+    #[required]
+    pub images: Vec<EffectImage>,
+    pub sampler: Sampler,
+    pub palette_sets: Vec<Palette>,
 }
 
-#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 #[serde(untagged)]
-enum Palette {
-    /// Every selector uses the same image (an unindexed texture).
+pub enum Palette {
+    /// An unindexed texture uses the same page for every selector.
     Constant(usize),
-    /// Omitted trailing entries and explicit nulls are unavailable choices.
+    /// Missing entries and explicit nulls are unavailable choices.
     Choices(Vec<Option<usize>>),
 }
 
-impl From<EffectTexture> for Definition {
-    fn from(texture: EffectTexture) -> Self {
-        let identity = (0..256)
-            .map(|i| (i < texture.images.len()).then_some(i))
-            .collect::<Vec<_>>();
-        let mut sets = texture.palette_sets;
-        for set in &mut sets {
-            while set.last() == Some(&None) {
-                set.pop();
+impl Palette {
+    /// Override a selector during atlas import, leaving all other bindings intact.
+    pub fn bind(&mut self, selector: u8, image: usize) {
+        let pages = match self {
+            Self::Choices(pages) => pages,
+            Self::Constant(page) => {
+                let mut pages = vec![Some(*page); 256];
+                pages[usize::from(selector)] = Some(image);
+                *self = Self::Choices(pages);
+                return;
             }
-        }
-        let mut default = identity;
-        while default.last() == Some(&None) {
-            default.pop();
-        }
-        let palette_sets = if sets.len() == 1 && sets[0] == default {
-            None
-        } else {
-            Some(
-                sets.into_iter()
-                    .map(|set| {
-                        if set.len() == 256
-                            && let Some(image) = set[0]
-                            && set.iter().all(|value| *value == Some(image))
-                        {
-                            Palette::Constant(image)
-                        } else {
-                            Palette::Choices(set)
-                        }
-                    })
-                    .collect(),
-            )
         };
-        Self {
-            images: texture.images,
-            sampler: texture.sampler,
-            palette_sets,
+        let index = usize::from(selector);
+        if pages.len() <= index {
+            pages.resize(index + 1, None);
         }
+        pages[index] = Some(image);
+    }
+
+    /// Native tables may contain a long run of absent high selectors.
+    pub fn choices(mut pages: Vec<Option<usize>>) -> Self {
+        while pages.last() == Some(&None) {
+            pages.pop();
+        }
+        Self::Choices(pages)
     }
 }
 
-impl TryFrom<Definition> for EffectTexture {
-    type Error = anyhow::Error;
-
-    fn try_from(definition: Definition) -> Result<Self> {
-        ensure!(!definition.images.is_empty(), "empty effect texture");
-        for image in &definition.images {
+impl EffectTexture {
+    fn validate(&self) -> Result<()> {
+        (!self.images.is_empty()).require("empty effect texture")?;
+        for image in &self.images {
             crate::media::validate_reference(&image.path)?;
         }
-        definition.sampler.validate()?;
-        let palette_sets = match definition.palette_sets {
-            None => vec![
-                (0..256)
-                    .map(|i| (i < definition.images.len()).then_some(i))
-                    .collect(),
-            ],
-            Some(sets) => {
-                ensure!(sets.len() <= 256, "too many effect palette sets");
-                sets.into_iter()
-                    .map(|set| {
-                        let mut choices = match set {
-                            Palette::Constant(image) => vec![Some(image); 256],
-                            Palette::Choices(choices) => choices,
-                        };
-                        ensure!(choices.len() <= 256, "too many effect palette choices");
-                        ensure!(
-                            choices
-                                .iter()
-                                .flatten()
-                                .all(|&i| i < definition.images.len()),
-                            "effect palette image is missing"
-                        );
-                        choices.resize(256, None);
-                        Ok(choices)
-                    })
-                    .collect::<Result<_>>()?
-            }
-        };
-        Ok(Self {
-            images: definition.images,
-            sampler: definition.sampler,
-            palette_sets,
-        })
+        self.sampler.validate()?;
+        (self.palette_sets.len() <= 256).require("too many effect palette sets")?;
+        for set in &self.palette_sets {
+            let present = match set {
+                Palette::Constant(page) => *page < self.images.len(),
+                Palette::Choices(pages) => {
+                    (pages.len() <= 256).require("too many effect palette choices")?;
+                    pages.iter().flatten().all(|&page| page < self.images.len())
+                }
+            };
+            present.require("effect palette image is missing")?;
+        }
+        Ok(())
+    }
+
+    pub fn palette_image(&self, set: u8, selector: u8) -> Result<usize> {
+        let index = usize::from(selector);
+        let page = match self.palette_sets.get(usize::from(set)) {
+            Some(Palette::Constant(page)) => Some(*page),
+            Some(Palette::Choices(pages)) => pages.get(index).copied().flatten(),
+            None if set == 0 => (index < self.images.len()).then_some(index),
+            None => None,
+        }
+        .context("effect palette selector is not prepared")?;
+        (page < self.images.len()).require("effect palette image is missing")?;
+        Ok(page)
     }
 }
 
@@ -204,7 +172,7 @@ mod tests {
         // A consumer cannot pin a rectangle that belongs to a different layer.
         let mut pinned = default;
         pinned["images"][0]["region"] = json!([0, 0, 16, 16]);
-        assert!(serde_json::from_value::<EffectTexture>(pinned).is_err());
+        crate::check::unreadable::<EffectTexture>(&pinned);
 
         for palettes in [
             json!([[2]]),
@@ -212,11 +180,8 @@ mod tests {
             json!([vec![0; 257]]),
             json!(vec![0; 257]),
         ] {
-            assert!(
-                serde_json::from_value::<EffectTexture>(
-                    json!({"images":images,"palette_sets":palettes})
-                )
-                .is_err()
+            crate::check::unreadable::<EffectTexture>(
+                &json!({"images":images,"palette_sets":palettes}),
             );
         }
         Ok(())

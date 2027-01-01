@@ -1,73 +1,86 @@
 //! Candidate-level reward effect extraction. These fixtures exercise the
 //! prepared party and live actor namespaces separately from reward arithmetic.
-use super::item_tests::{PreparedFixture, native_battle};
-use super::test_support::{native_key, native_session};
-use super::{Character, CharacterKey, ItemKey, ResultNotice, Selection};
-use crate::battle::party::projection_tests::{effect, skill};
-use anyhow::Result;
-use resonance_battle::{BattleResult, Side};
-use resonance_content::{
-    menu_data::{MenuData, ex_effect as ex},
-    session::SessionData,
-};
-use resonance_events::party::Party;
-use std::sync::Arc;
+use super::{test_support::*, *};
+use resonance_battle::Side;
+use resonance_content::menu_data::EquipmentProperties;
+use resonance_content::menu_data::ExEffect as Ex;
 
 fn item(id: u32) -> ItemKey {
     ItemKey::new(format!("items/reward-{id}")).unwrap()
 }
+use crate::menu_fixture::rules_mut as rules;
+
+fn properties(menus: &mut MenuData, id: u32) -> &mut EquipmentProperties {
+    &mut menus.items.get_mut(&item(id)).unwrap().properties
+}
 fn character(role: Character) -> CharacterKey {
     native_key(native_session(), u32::from(u8::from(role))).unwrap()
-}
-fn equipped(ids: [u16; 4]) -> [Option<resonance_content::ex_skills::Key>; 4] {
-    ids.map(|id| (id != 0).then(|| skill(id)))
 }
 fn gear(ids: [u32; 6]) -> [Option<ItemKey>; 6] {
     ids.map(|id| (id != 0).then(|| item(id)))
 }
 
-fn local_fixture(
-    formation: &[u8],
-    configure: impl FnOnce(&mut Party, &SessionData, &mut MenuData) -> Result<()>,
-) -> Result<PreparedFixture> {
-    super::item_tests::native_fixture(
-        formation,
-        |field, session, menus| {
-            menus
-                .items
-                .get_mut(&item(1))
-                .unwrap()
-                .properties
-                .gald_one_and_a_half = true;
-            menus
-                .items
-                .get_mut(&item(2))
-                .unwrap()
-                .properties
-                .gald_double = true;
-            for member in &mut field.members {
-                member.ex_gems = [5; 4];
-            }
-            configure(field, session, menus)
-        },
-        |mut actors, _| {
-            for actor in &mut actors {
-                if actor.side == Side::Enemy {
-                    actor.hp = 0;
-                }
-            }
-            native_battle(actors)
-        },
-    )
+fn reward_fixture(formation: &[u8]) -> Result<Native> {
+    let mut native = Native::new(formation)?;
+    properties(&mut native.menus, 1).gald_one_and_a_half = true;
+    properties(&mut native.menus, 2).gald_double = true;
+    for member in &mut native.party.members {
+        member.training.ex_gems = [5; 4];
+    }
+    Ok(native)
 }
 
-fn enter_controlled_victory(fixture: &mut PreparedFixture) -> Result<()> {
-    assert_eq!(
-        fixture.battle.recognize_result(),
-        Some(BattleResult::Victory)
+impl Native {
+    fn with_defeated_enemies(self) -> Result<Scenario> {
+        self.stage(|actors, _| {
+            for enemy in actors.iter_mut().filter(|actor| actor.side == Side::Enemy) {
+                enemy.hp = 0;
+            }
+        })
+    }
+}
+
+impl Scenario {
+    fn modifiers(&self) -> Result<super::RewardModifiers> {
+        self.live().setup.reward_modifiers(
+            &self.snapshot()?,
+            &self.live().session,
+            self.battle.actors(),
+        )
+    }
+}
+
+fn forget_compounds(fixture: &mut Scenario, index: usize) {
+    let member = &mut fixture.lifecycle.live_mut().party.members[index];
+    member.training.compound_ex_skills.clear();
+    member.training.recent_compound_ex_skills.clear();
+}
+
+fn grade_fixture(enemy_grade: i16, formations: usize, increased: bool) -> Result<Scenario> {
+    let mut native = reward_fixture(&[1])?;
+    if increased {
+        native
+            .party
+            .new_game_plus
+            .benefits
+            .insert(resonance_content::grade::Benefit::IncreasedGrade);
+    }
+    let mut fixture = native.with_defeated_enemies()?;
+    let setup = Arc::get_mut(&mut fixture.lifecycle.live_mut().setup).unwrap();
+    setup.formation_count = formations;
+    setup.enemies[0].grade = enemy_grade;
+    fixture.lifecycle.live_mut().party.grade_hundredths = 100_000;
+    Ok(fixture)
+}
+
+#[track_caller]
+fn assert_grade(fixture: &Scenario, expected: i32) {
+    let candidate = fixture.live();
+    observe!("grade settlement";
+        candidate.results.as_ref().unwrap().grade => expected;
+        candidate.party.battles.grade => expected;
+        candidate.party.grade_hundredths => (100_000 + expected) as u32;
     );
-    fixture.battle.retire_combat()?;
-    Ok(())
 }
 
 #[test]
@@ -76,30 +89,12 @@ fn grade_shop_doubles_signed_grade_in_results_records_and_balance() -> Result<()
         for formations in [1, 2, 3] {
             let mut ordinary = None;
             for enabled in [false, true] {
-                let mut fixture = local_fixture(&[1], |party, _, _| {
-                    if enabled {
-                        party
-                            .new_game_plus
-                            .benefits
-                            .insert(resonance_content::grade::Benefit::IncreasedGrade);
-                    }
-                    Ok(())
-                })?;
-                Arc::get_mut(&mut fixture.candidate.setup)
-                    .unwrap()
-                    .formation_count = formations;
-                Arc::get_mut(&mut fixture.candidate.setup).unwrap().enemies[0].grade = enemy_grade;
-                fixture.candidate.party.grade_hundredths = 100_000;
-                enter_controlled_victory(&mut fixture)?;
-                construct_result(&mut fixture)?;
-                let grade = fixture.candidate.results.as_ref().unwrap().grade;
+                let mut fixture = grade_fixture(enemy_grade, formations, enabled)?;
+                fixture.victory()?;
+                fixture.award()?;
+                let grade = fixture.live().results.as_ref().unwrap().grade;
                 let expected = *ordinary.get_or_insert(grade) * if enabled { 2 } else { 1 };
-                assert_eq!(grade, expected);
-                assert_eq!(fixture.candidate.party.battles.grade, expected);
-                assert_eq!(
-                    fixture.candidate.party.grade_hundredths,
-                    (100_000 + expected) as u32
-                );
+                assert_grade(&fixture, expected);
             }
         }
     }
@@ -113,40 +108,30 @@ fn combined_bonus_reaches_results_and_party_including_signed_grade() -> Result<(
         for (formation_count, experience, gald) in
             [(1, 19, 101), (2, 28, 151), (3, 38, 202), (128, 1225, 6514)]
         {
-            let mut fixture = local_fixture(&[1], |_, _, _| Ok(()))?;
-            Arc::get_mut(&mut fixture.candidate.setup)
+            let mut fixture = grade_fixture(enemy_grade, formation_count, false)?;
+            let reward = &mut Arc::get_mut(&mut fixture.lifecycle.live_mut().setup)
                 .unwrap()
-                .formation_count = formation_count;
-            Arc::get_mut(&mut fixture.candidate.setup).unwrap().enemies[0].grade = enemy_grade;
-            Arc::get_mut(&mut fixture.candidate.setup).unwrap().enemies[0]
-                .reward
-                .experience = 19;
-            Arc::get_mut(&mut fixture.candidate.setup).unwrap().enemies[0]
-                .reward
-                .gald = 101;
-            fixture.candidate.party.grade_hundredths = 100_000;
-            let before_experience = fixture.candidate.party.members[0].experience;
-            let before_gald = fixture.candidate.party.gald;
-            enter_controlled_victory(&mut fixture)?;
-            construct_result(&mut fixture)?;
-            let results = fixture.candidate.results.as_ref().unwrap();
+                .enemies[0]
+                .reward;
+            reward.experience = 19;
+            reward.gald = 101;
+            let before_experience = fixture.live().party.members[0].experience;
+            let before_gald = fixture.live().party.gald;
+            fixture.victory()?;
+            fixture.award()?;
+            let results = fixture.live().results.as_ref().unwrap();
             assert_eq!(
                 (results.rewards.experience, results.rewards.gald),
                 (experience, gald)
             );
             assert_eq!(
-                fixture.candidate.party.members[0].experience,
+                fixture.live().party.members[0].experience,
                 before_experience + experience + results.rewards.combo_experience
             );
-            assert_eq!(fixture.candidate.party.gald, before_gald + gald);
+            assert_eq!(fixture.live().party.gald, before_gald + gald);
             let grade =
                 *ordinary_grade.get_or_insert(results.grade) * (formation_count as i32 + 1) / 2;
-            assert_eq!(results.grade, grade);
-            assert_eq!(fixture.candidate.party.battles.grade, grade);
-            assert_eq!(
-                fixture.candidate.party.grade_hundredths,
-                (100_000 + grade) as u32
-            );
+            assert_grade(&fixture, grade);
         }
     }
     Ok(())
@@ -155,24 +140,16 @@ fn combined_bonus_reaches_results_and_party_including_signed_grade() -> Result<(
 #[test]
 fn field_handoff_preserves_battle_duration_and_formation_count() -> Result<()> {
     for formations in [1, 2, 3, 5] {
-        let mut fixture = super::item_tests::native_fixture(
-            &[1],
-            |_, _, _| Ok(()),
-            |actors, setup| {
-                setup.formation_count = formations;
-                native_battle(actors)
-            },
-        )?;
+        let mut fixture =
+            Native::new(&[1])?.stage(|_, setup| setup.formation_count = formations)?;
         for _ in 0..1201 {
-            fixture.candidate.world_update(
+            fixture.lifecycle.live_mut().world_update(
                 &mut fixture.battle,
                 resonance_battle::BattleInput::default(),
             )?;
         }
-        let outcome = super::item_tests::escape(&mut fixture.candidate, &mut fixture.battle)?;
+        let saved = fixture.escape_save()?;
         assert_eq!(fixture.battle.ledger().combat_ticks, 1201);
-        let completed = fixture.candidate.finish(&fixture.battle, &outcome)?;
-        let saved: Party = serde_json::from_slice(&serde_json::to_vec(&completed.party)?)?;
         assert_eq!(saved.battles.combat_ticks, 1201);
         assert_eq!(saved.battles.formation_count, formations as u32);
     }
@@ -189,25 +166,19 @@ fn equipment_and_floor_reward_modifiers_compose_independently_of_skills() -> Res
         (0, [1, 6, 0, 0], false, (0, false, false, true)),
         (2, [1, 6, 0, 0], true, (0, false, true, false)),
     ] {
-        let mut fixture = local_fixture(&[2, 1], |party, _, _| {
-            party.battle_rules.modifiers = resonance_events::battle::Rules::EXPERIENCE_DOUBLE
-                | resonance_events::battle::Rules::GALD_DOUBLE
-                | resonance_events::battle::Rules::ITEM_DROP_BONUS;
-            let member = &mut party.members[1];
-            member.equipment[3] = (item != 0).then(|| self::item(item));
-            member.ex_skills = equipped(skills);
-            if fallen {
-                member.hp = 0;
-            }
-            Ok(())
-        })?;
-        fixture.candidate.party.members[1]
-            .compound_ex_skills
-            .clear();
-        fixture.candidate.party.members[1]
-            .recent_compound_ex_skills
-            .clear();
-        let modifiers = fixture.candidate.reward_modifiers(&fixture.battle)?;
+        let mut native = reward_fixture(&[2, 1])?;
+        native.party.battle_rules.modifiers = resonance_events::battle::Rules::EXPERIENCE_DOUBLE
+            | resonance_events::battle::Rules::GALD_DOUBLE
+            | resonance_events::battle::Rules::ITEM_DROP_BONUS;
+        let member = &mut native.party.members[1];
+        member.equipment[3] = (item != 0).then(|| self::item(item));
+        member.training.ex_skills = equipped(skills);
+        if fallen {
+            member.hp = 0;
+        }
+        let mut fixture = native.with_defeated_enemies()?;
+        forget_compounds(&mut fixture, 1);
+        let modifiers = fixture.modifiers()?;
         assert!(modifiers.floor_experience_double);
         assert!(modifiers.floor_gald_double);
         assert_eq!(
@@ -227,44 +198,41 @@ fn equipment_and_floor_reward_modifiers_compose_independently_of_skills() -> Res
 #[test]
 fn happiness_keeps_inactive_owner_separate_from_active_reward_traits() -> Result<()> {
     for active in [false, true] {
-        let mut fixture = local_fixture(if active { &[4, 1] } else { &[1] }, |party, _, _| {
-            party.members[3].ex_skills[0] = Some(effect(ex::HAPPINESS));
-            party.members[0].ex_skills = equipped([1, 2, 6, 0]);
-            Ok(())
-        })?;
-        fixture.candidate.party.members[0]
-            .compound_ex_skills
-            .clear();
-        fixture.candidate.party.members[0]
-            .recent_compound_ex_skills
-            .clear();
+        let mut native = reward_fixture(if active { &[4, 1] } else { &[1] })?;
+        native.party.members[3].training.ex_skills[0] = Some(effect(Ex::Happiness));
+        native.party.members[0].training.ex_skills = equipped([1, 2, 6, 0]);
+        let mut fixture = native.with_defeated_enemies()?;
+        forget_compounds(&mut fixture, 0);
         if !active {
-            let member = &fixture.candidate.party.members[3];
+            let active = fixture.lifecycle.live_mut();
+            let member = &active.party.members[3];
             let alternate = resonance_content::costumes::Key::new("costumes/reward-inactive-alt")?;
             assert_ne!(alternate, member.costume);
             assert_eq!(
-                fixture
-                    .candidate
+                active
                     .session
                     .catalogue::<resonance_content::costumes::Entry>()?
                     .get(&alternate)?
                     .character,
                 member.character
             );
-            Arc::make_mut(&mut fixture.candidate.menus)
+            rules(&mut active.session)
                 .titles
                 .get_mut(&member.title)
                 .unwrap()
                 .costume = Some(alternate);
         }
-        let modifiers = fixture.candidate.reward_modifiers(&fixture.battle)?;
-        assert_eq!(modifiers.happiness_luck.is_some(), active);
-        assert!(modifiers.happiness_recipient_luck.is_some());
-        assert_eq!(
-            modifiers.maximum_vital_growth[&character(Character::Lloyd)],
-            [true; 2]
+        let modifiers = fixture.modifiers()?;
+        observe!("Happiness availability";
+            modifiers.happiness_luck.is_some() => active;
+            modifiers.happiness_recipient_luck.is_some();
+            modifiers.members[&character(Character::Lloyd)].vital_growth => [true; 2];
         );
-        let unavailable = fixture.candidate.reward_modifiers_with(|_| (false, 0, 1))?;
+        let unavailable = fixture.live().setup.reward_modifiers(
+            &fixture.snapshot()?,
+            &fixture.live().session,
+            &[],
+        )?;
         assert!(unavailable.happiness_luck.is_none());
         assert!(unavailable.happiness_recipient_luck.is_some());
     }
@@ -274,248 +242,154 @@ fn happiness_keeps_inactive_owner_separate_from_active_reward_traits() -> Result
 #[test]
 fn invalid_reward_resources_do_not_publish_party_randomness_or_results() -> Result<()> {
     for invalid_drop in [false, true] {
-        let mut fixture = local_fixture(&[1, 4], |party, session, _| {
-            let member = &mut party.members[0];
-            member.experience = session.experience[usize::from(member.level) + 1] - 1;
-            Ok(())
-        })?;
-        enter_controlled_victory(&mut fixture)?;
-        Arc::get_mut(&mut fixture.candidate.setup).unwrap().enemies[0]
+        let mut native = reward_fixture(&[1, 4])?;
+        let member = &mut native.party.members[0];
+        member.experience = native_session().experience[usize::from(member.level) + 1] - 1;
+        let mut fixture = native.with_defeated_enemies()?;
+        fixture.victory()?;
+        Arc::get_mut(&mut fixture.lifecycle.live_mut().setup)
+            .unwrap()
+            .enemies[0]
             .reward
             .experience = 100;
-        let before = serde_json::to_value(&fixture.candidate.party)?;
-        let random = fixture.candidate.gameplay_random;
-        let battle_random = fixture.battle.random_state();
-        let actors = fixture.battle.actors().to_vec();
         if invalid_drop {
-            Arc::make_mut(&mut fixture.candidate.setup).enemies[0]
-                .reward
-                .drops[0] = Some(ItemKey::new("items/missing")?);
-            Arc::make_mut(&mut fixture.candidate.setup).enemies[0]
-                .reward
-                .drop_chances[0] = 100;
+            let reward =
+                &mut Arc::make_mut(&mut fixture.lifecycle.live_mut().setup).enemies[0].reward;
+            reward.drops[0] = Some(resonance_content::monster::ItemDrop {
+                item: ItemKey::new("items/missing")?,
+                chance: 100,
+            });
         } else {
-            Arc::make_mut(&mut fixture.candidate.menus)
+            let title = fixture.live().party.members[0].title.clone();
+            rules(&mut fixture.lifecycle.live_mut().session)
                 .titles
-                .retain(|_, title| title.character != character(Character::Lloyd));
+                .remove(&title);
         }
-        let error = construct_result(&mut fixture).unwrap_err();
-        assert!(
-            error.to_string().contains(if invalid_drop {
-                "missing awarded item"
-            } else {
-                "missing or foreign party title"
-            }),
-            "{error:#}"
-        );
-        assert_eq!(serde_json::to_value(&fixture.candidate.party)?, before);
-        assert_eq!(fixture.candidate.gameplay_random, random);
-        assert_eq!(fixture.battle.random_state(), battle_random);
-        assert_eq!(fixture.battle.actors(), actors);
-        assert!(fixture.candidate.results.is_none());
+        let error = preserves!(fixture.award();
+            fixture.party_value()?, fixture.live().gameplay_random,
+            fixture.battle.random_state(), fixture.battle.actors()
+        )
+        .unwrap_err();
+        let expected = if invalid_drop {
+            "missing awarded item"
+        } else {
+            "missing or foreign party title"
+        };
+        assert!(error.to_string().contains(expected), "{error:#}");
+        assert!(fixture.live().results.is_none());
     }
     Ok(())
 }
 
 #[test]
 fn reward_transaction_recovers_tp_once_using_active_skills() -> Result<()> {
-    for (active_skill, nearly_full) in [(true, false), (false, false), (true, true)] {
-        let mut fixture = local_fixture(&[5, 1], |party, _, _| {
-            for index in [4, 0] {
-                party.members[index].base_stats[1] = 250;
-                party.members[index].tp = if nearly_full { 249 } else { 0 };
-            }
-            party.members[4]
-                .compound_ex_skills
-                .insert(effect(ex::SPIRIT_HEALER));
-            if active_skill {
-                party.members[4].ex_skills = equipped([1, 2, 0, 0]);
-            }
-            Ok(())
-        })?;
-        enter_controlled_victory(&mut fixture)?;
-        if active_skill {
-            fixture.candidate.party.members[4]
-                .compound_ex_skills
-                .clear();
-            fixture.candidate.party.members[4]
-                .recent_compound_ex_skills
-                .clear();
-        }
-        construct_result(&mut fixture)?;
-        let sheena = actor_for(&fixture, Character::Sheena);
-        let notices = &fixture.candidate.results.as_ref().unwrap().notices;
-        assert!(notices.contains(&ResultNotice::TpRecovery {
-            character: character(Character::Sheena),
-            amount: if nearly_full {
-                1
-            } else if active_skill {
-                32
-            } else {
-                20
-            }
-        }));
-        assert!(notices.contains(&ResultNotice::TpRecovery {
-            character: character(Character::Lloyd),
-            amount: if nearly_full { 1 } else { 20 }
-        }));
-        assert_eq!(
-            fixture.battle.actors()[sheena.index()].equipment.max_tp,
-            250
-        );
-        assert_eq!(
-            fixture.battle.actors()[sheena.index()].tp,
-            if nearly_full {
-                250
-            } else if active_skill {
-                32
-            } else {
-                20
-            }
-        );
-        let balances: Vec<_> = fixture
-            .battle
+    let balances = |battle: &Battle| {
+        battle
             .actors()
             .iter()
             .map(|actor| actor.tp)
-            .collect();
-        let party = serde_json::to_value(&fixture.candidate.party)?;
-        assert!(construct_result(&mut fixture).is_err());
-        assert_eq!(serde_json::to_value(&fixture.candidate.party)?, party);
-        assert_eq!(
-            fixture
-                .battle
-                .actors()
-                .iter()
-                .map(|actor| actor.tp)
-                .collect::<Vec<_>>(),
-            balances
-        );
-        assert_eq!(
-            fixture.candidate.party.members[4].tp,
-            fixture.battle.actors()[sheena.index()].tp
+            .collect::<Vec<_>>()
+    };
+    for (active_skill, initial, sheena_gain, lloyd_gain) in
+        [(true, 0, 32, 20), (false, 0, 20, 20), (true, 249, 1, 1)]
+    {
+        let mut native = reward_fixture(&[5, 1])?;
+        for index in [4, 0] {
+            native.party.members[index].base_stats[1] = 250;
+            native.party.members[index].tp = initial;
+        }
+        native.party.members[4]
+            .training
+            .compound_ex_skills
+            .insert(effect(Ex::SpiritHealer));
+        if active_skill {
+            native.party.members[4].training.ex_skills = equipped([1, 2, 0, 0]);
+        }
+        let mut fixture = native.with_defeated_enemies()?;
+        fixture.victory()?;
+        if active_skill {
+            forget_compounds(&mut fixture, 4);
+        }
+        fixture.award()?;
+        let sheena = fixture.live().actor_for(Character::Sheena.raw().into())?;
+        let notices = &fixture.live().results.as_ref().unwrap().notices;
+        for (role, amount) in [
+            (Character::Sheena, sheena_gain),
+            (Character::Lloyd, lloyd_gain),
+        ] {
+            assert!(notices.contains(&ResultNotice::TpRecovery {
+                character: character(role),
+                amount
+            }));
+        }
+        let actor = fixture.actor(sheena);
+        observe!("post-growth vitals";
+            actor.equipment.max_tp => 250;
+            actor.tp => initial + sheena_gain;
+            preserves!(fixture.award(); fixture.party_value()?, balances(&fixture.battle)).is_err();
+            fixture.live().party.members[4].tp => fixture.actor(sheena).tp;
         );
     }
     Ok(())
 }
 
-fn actor_for(fixture: &PreparedFixture, character: Character) -> resonance_battle::ActorId {
-    fixture
-        .candidate
-        .setup
-        .actors
-        .iter()
-        .find(|(_, id)| *id == self::character(character))
-        .map(|&(actor, _)| actor)
-        .expect("prepared actor")
-}
-
-fn construct_result(fixture: &mut PreparedFixture) -> Result<()> {
-    let (actor, character) = fixture.candidate.setup.actors[0].clone();
-    fixture.candidate.selection = Some(Selection {
-        actor,
-        character,
-        pose: Some(0),
-        group: None,
-        voice: None,
-    });
-    fixture.candidate.construct_rewards(&mut fixture.battle)
-}
-
 #[test]
 fn result_advancement_stages_level_up_recipients_and_times_their_feedback() -> Result<()> {
     use crate::battle::lifecycle::Input;
-    use resonance_battle::{BattleInput, BattlePhase, Cue};
-    let mut fixture = super::item_tests::native_fixture(
-        &[1, 2, 3],
-        |_, _, _| Ok(()),
-        |mut actors, _| {
-            actors[2].availability = resonance_battle::ActorAvailability::Absent;
-            actors.last_mut().unwrap().hp = 0;
-            native_battle(actors)
-        },
-    )?;
-    let mut display = super::item_tests::Display;
+    use resonance_battle::{BattlePhase, Cue};
+    use resonance_content::{assert_member, matching_values};
+    let mut fixture = Native::new(&[1, 2, 3])?.stage(|actors, _| {
+        actors[2].availability = resonance_battle::ActorAvailability::Absent;
+        actors.last_mut().unwrap().hp = 0;
+    })?;
+    let mut display = Display;
     for _ in 0..50 {
-        fixture.lifecycle.step(
-            &mut fixture.battle,
-            Input::default(),
-            &mut fixture.candidate,
-            &mut display,
-        )?;
-        if fixture.candidate.pending_results().is_some() {
+        fixture.visit(Input::default(), &mut display)?;
+        if fixture.lifecycle.pending_results().is_some() {
             break;
         }
     }
     assert_eq!(fixture.battle.phase(), BattlePhase::Results);
-    fixture.candidate.results.as_mut().unwrap().notices = vec![
-        ResultNotice::Level {
-            character: character(Character::Lloyd),
-            level: 2,
-        },
-        ResultNotice::Level {
-            character: character(Character::Colette),
-            level: 2,
-        },
-        ResultNotice::Level {
-            character: character(Character::Genis),
-            level: 2,
-        },
-        ResultNotice::CompoundEx {
-            character: character(Character::Genis),
-        },
-        ResultNotice::CompoundEx {
-            character: character(Character::Colette),
-        },
+    let level = |role| ResultNotice::Level {
+        character: character(role),
+        level: 2,
+    };
+    let compound = |role| ResultNotice::CompoundEx {
+        character: character(role),
+    };
+    fixture
+        .lifecycle
+        .live_mut()
+        .results
+        .as_mut()
+        .unwrap()
+        .notices = vec![
+        level(Character::Lloyd),
+        level(Character::Colette),
+        level(Character::Genis),
+        compound(Character::Genis),
+        compound(Character::Colette),
     ];
-    let lloyd = actor_for(&fixture, Character::Lloyd);
-    let colette = actor_for(&fixture, Character::Colette);
+    let lloyd = fixture.live().actor_for(Character::Lloyd.raw().into())?;
+    let colette = fixture.live().actor_for(Character::Colette.raw().into())?;
     let winner = Selection {
         actor: colette,
         character: character(Character::Colette),
-        ..*fixture.candidate.selection().unwrap()
+        ..*fixture.live().selection().unwrap()
     };
     assert_eq!(
-        fixture
-            .candidate
-            .result_foreground(&fixture.battle, &winner)?,
+        fixture.live().result_foreground(&fixture.battle, &winner)?,
         [colette, lloyd]
     );
     for age in 0..=181 {
         if age == 100 {
-            let paused = fixture.lifecycle.step(
-                &mut fixture.battle,
-                Input {
-                    battle: BattleInput {
-                        paused: true,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-                &mut fixture.candidate,
-                &mut display,
-            )?;
-            assert!(
-                !paused
-                    .cues
-                    .iter()
-                    .any(|cue| matches!(cue, Cue::ResultAdvancement { .. }))
-            );
+            let paused = fixture.visit(Input::with_pause(true), &mut display)?;
+            assert_member!(not paused.cues, Cue::ResultAdvancement { .. });
         }
-        let frame = fixture.lifecycle.step(
-            &mut fixture.battle,
-            Input::default(),
-            &mut fixture.candidate,
-            &mut display,
-        )?;
-        let batches: Vec<_> = frame
-            .cues
-            .iter()
-            .filter_map(|cue| match cue {
-                Cue::ResultAdvancement { actors, .. } => Some(actors.clone()),
-                _ => None,
-            })
-            .collect();
+        let frame = fixture.visit(Input::default(), &mut display)?;
+        let batches: Vec<_> =
+            matching_values!(frame.cues, Cue::ResultAdvancement { actors, .. } => actors.clone())
+                .collect();
         assert_eq!(
             batches,
             match age {
@@ -532,26 +406,21 @@ fn result_advancement_stages_level_up_recipients_and_times_their_feedback() -> R
 #[test]
 fn zelos_and_kratos_increase_recipes_apply_only_to_the_active_recipient() -> Result<()> {
     for character in [6, 9] {
-        let mut fixture = local_fixture(&[character, 1, 2, 3, 5], |party, _, _| {
-            party.members[usize::from(character - 1)].ex_skills = equipped([1, 2, 0, 0]);
-            Ok(())
-        })?;
+        let mut native = reward_fixture(&[character, 1, 2, 3, 5])?;
+        native.party.members[usize::from(character - 1)]
+            .training
+            .ex_skills = equipped([1, 2, 0, 0]);
+        let mut fixture = native.with_defeated_enemies()?;
         let index = usize::from(character - 1);
-        fixture.candidate.party.members[index]
-            .compound_ex_skills
-            .clear();
-        fixture.candidate.party.members[index]
-            .recent_compound_ex_skills
-            .clear();
-        let modifiers = fixture.candidate.reward_modifiers(&fixture.battle)?;
+        forget_compounds(&mut fixture, index);
+        let modifiers = fixture.modifiers()?;
         let mut expected = [0; 9];
         expected[index] = 10;
         let actual: [u8; 9] = std::array::from_fn(|index| {
             modifiers
-                .experience_bonus_percent
-                .get(&fixture.candidate.party.members[index].character)
-                .copied()
-                .unwrap_or(0)
+                .members
+                .get(&fixture.live().party.members[index].character)
+                .map_or(0, |bonus| bonus.skill_percent)
         });
         assert_eq!(actual, expected);
     }
@@ -560,22 +429,18 @@ fn zelos_and_kratos_increase_recipes_apply_only_to_the_active_recipient() -> Res
 
 #[test]
 fn presea_tough_recipe_reads_live_hp_bands() -> Result<()> {
-    let mut fixture = local_fixture(&[7, 1], |party, _, _| {
-        party.members[6].ex_skills = equipped([1, 2, 0, 0]);
-        Ok(())
-    })?;
-    let presea = actor_for(&fixture, Character::Presea);
+    let mut native = reward_fixture(&[7, 1])?;
+    native.party.members[6].base_stats[0] = 1000;
+    native.party.members[6].training.ex_skills = equipped([1, 2, 0, 0]);
+    let mut fixture = native.with_defeated_enemies()?;
+    let presea = fixture.live().actor_for(Character::Presea.raw().into())?;
 
     for (hp, expected) in [(249, 15), (250, 10), (500, 5), (750, 0), (1000, 0)] {
         fixture.battle.set_actor_vitals(presea, hp, 1000, 0, 100)?;
-        let modifiers = fixture.candidate.reward_modifiers(&fixture.battle)?;
-        assert_eq!(
-            modifiers.experience_bonus_percent[&character(Character::Presea)],
-            expected
-        );
-        assert_eq!(
-            modifiers.experience_bonus_percent[&character(Character::Lloyd)],
-            0
+        let modifiers = fixture.modifiers()?;
+        observe!("local experience percentages";
+            modifiers.members[&character(Character::Presea)].skill_percent => expected;
+            modifiers.members[&character(Character::Lloyd)].skill_percent => 0;
         );
     }
     Ok(())
@@ -583,41 +448,109 @@ fn presea_tough_recipe_reads_live_hp_bands() -> Result<()> {
 
 #[test]
 fn reward_modifiers_follow_committed_equipment() -> Result<()> {
-    let mut fixture = local_fixture(&[1], |party, _, menus| {
-        party.members[0].equipment[3] = Some(item(1));
-        menus
-            .items
-            .get_mut(&item(1))
-            .unwrap()
-            .properties
-            .experience_percent = 50;
-        menus
-            .items
-            .get_mut(&item(2))
-            .unwrap()
-            .properties
-            .experience_percent = 100;
-        Ok(())
-    })?;
-    let before = fixture.candidate.reward_modifiers(&fixture.battle)?;
-    assert_eq!(
-        before.equipment_experience_percent[&character(Character::Lloyd)],
-        50
+    let mut native = reward_fixture(&[1])?;
+    native.party.members[0].equipment[3] = Some(item(1));
+    properties(&mut native.menus, 1).experience_percent = 50;
+    properties(&mut native.menus, 2).experience_percent = 100;
+    let mut fixture = native.with_defeated_enemies()?;
+    let before = fixture.modifiers()?;
+    observe!("before loadout replacement";
+        before.members[&character(Character::Lloyd)].equipment_percent => 50;
+        before.gald_one_and_a_half && !before.gald_double;
     );
-    assert!(before.gald_one_and_a_half && !before.gald_double);
-    let mut next = fixture.candidate.party.clone();
+    let mut next = fixture.live().party.clone();
     next.members[0].equipment[3] = Some(item(2));
-    assert_eq!(fixture.candidate.reward_modifiers(&fixture.battle)?, before);
+    assert_eq!(fixture.modifiers()?, before);
     fixture
-        .candidate
+        .lifecycle
+        .live_mut()
         .commit_equipment(&mut fixture.battle, next)?;
-    let after = fixture.candidate.reward_modifiers(&fixture.battle)?;
-    assert_eq!(
-        after.equipment_experience_percent[&character(Character::Lloyd)],
-        100
+    let after = fixture.modifiers()?;
+    observe!("after loadout replacement";
+        after.members[&character(Character::Lloyd)].equipment_percent => 100;
+        !after.gald_one_and_a_half && after.gald_double;
+        fixture.field.members[0].equipment[3] => Some(item(1));
     );
-    assert!(!after.gald_one_and_a_half && after.gald_double);
-    assert_eq!(fixture.field.members[0].equipment[3], Some(item(1)));
+    Ok(())
+}
+
+#[test]
+fn consumed_rescue_gear_settles_before_strategy_victory_and_escape() -> Result<()> {
+    use resonance_battle::RescueEquipment;
+    use resonance_content::menu_data::{EquipmentRescue, ExStat, ExStatBonus};
+    for (page, escape) in [
+        (None, false),
+        (Some(Page::Strategy), false),
+        (Some(Page::Equip), false),
+        (None, true),
+    ] {
+        let mut native = reward_fixture(&[7])?;
+        let member = &mut native.party.members[6];
+        // A level increase has its own vitals clamp and would mask a failed settlement.
+        member.level = native_session().max_level();
+        member.experience = native_session().experience[usize::from(member.level)];
+        member.equipment[3] = Some(item(2));
+        member.training.ex_skills = equipped([1, 2, 0, 0]);
+        member.hp = 75;
+        member.base_stats[1] = 80;
+        member.tp = 100;
+        let doll = properties(&mut native.menus, 2);
+        doll.rescue = Some(EquipmentRescue::Consumable);
+        doll.experience_percent = 50;
+        for stat in [ExStat::MaxHp, ExStat::MaxTp] {
+            doll.stat_bonuses.push(ExStatBonus { stat, percent: 50 });
+        }
+        let mut f = native.stage(|actors, setup| {
+            // A lethal rescue consumes the slot but leaves combat's old maxima.
+            actors[0].equipment.rescue[1] = Some(RescueEquipment::Consumed(3));
+            if !escape {
+                defeat(actors, Side::Enemy);
+            }
+            setup.enemies[0].reward.experience = 20;
+            setup.enemies[0].reward.gald = 101;
+        })?;
+        let session = f.live().session.clone();
+        let check = |party: &Party| -> Result<()> {
+            let member = &party.members[6];
+            assert!(member.equipment[3].is_none());
+            assert_eq!([member.hp, member.tp], [75, 80]);
+            assert_eq!(member.maximum_vitals(), [100, 80]);
+            party.validate(&session)
+        };
+        if let Some(page) = page {
+            f.open(page, 0)?;
+            check(f.draft())?;
+            cancel_editor(f.lifecycle.live_mut(), &mut f.battle)?;
+            f.lifecycle.live_mut().leave_editor();
+        }
+        let actor = f.actor(f.leader());
+        assert_eq!((actor.hp, actor.equipment.max_hp), (75, 150));
+        assert_eq!((actor.tp, actor.equipment.max_tp), (100, 120));
+        let completed = if escape {
+            f.settle_escape()?
+        } else {
+            for _ in 0..400 {
+                if f.visit(lifecycle::Input::with_confirm(true), &mut Display)?
+                    .outcome
+                    .is_some()
+                {
+                    break;
+                }
+            }
+            f.lifecycle.take_completed().context("missing victory")?
+        };
+        let party = &completed.party;
+        check(party)?;
+        // Tough Experience grants nothing at 75/100 HP. Grade measures the
+        // original combat state, where neither vital was full.
+        let experience = party.members[6].experience - f.field.members[6].experience;
+        let gald = party.gald - f.field.gald;
+        let grade = party.battles.grade - f.field.battles.grade;
+        assert_eq!(
+            (experience, gald, grade),
+            if escape { (0, 0, 0) } else { (20, 101, 200) }
+        );
+    }
     Ok(())
 }
 
@@ -625,53 +558,50 @@ fn reward_modifiers_follow_committed_equipment() -> Result<()> {
 fn consumed_rescue_slots_snapshot_once_and_equipment_replacement_keeps_new_gear() -> Result<()> {
     use resonance_battle::{EquipmentReplacement, RescueEquipment};
     use resonance_content::menu_data::EquipmentRescue;
-    let mut f = local_fixture(&[1], |party, _, _| {
-        party.members[0].equipment = gear([3, 4, 5, 1, 1, 6]);
-        Ok(())
-    })?;
-    let menus = Arc::make_mut(&mut f.candidate.menus);
-    menus.items.get_mut(&item(1)).unwrap().properties.rescue = Some(EquipmentRescue::Consumable);
-    menus.items.get_mut(&item(2)).unwrap().properties.rescue = Some(EquipmentRescue::Chance);
-    let id = f.candidate.setup.actors[0].0;
-    let live = &f.battle.actors()[id.index()];
-    let mut attributes = live.equipment.clone();
-    attributes.recovery.lethal.equipment = [
-        Some(RescueEquipment::Consumed(3)),
-        Some(RescueEquipment::Consumable(4)),
-        None,
-    ];
-    f.battle
-        .replace_equipment_batch(vec![EquipmentReplacement {
+    let mut native = reward_fixture(&[1])?;
+    native.party.members[0].equipment = gear([3, 4, 5, 1, 1, 6]);
+    let mut f = native.with_defeated_enemies()?;
+    let menus = rules(&mut f.lifecycle.live_mut().session);
+    properties(menus, 1).rescue = Some(EquipmentRescue::Consumable);
+    properties(menus, 2).rescue = Some(EquipmentRescue::Chance);
+    let id = f.leader();
+    let set_rescue = |battle: &mut Battle, equipment| {
+        let live = &battle.actors()[id];
+        let mut attributes = live.equipment.clone();
+        attributes.rescue = equipment;
+        battle.replace_equipment_batch(vec![EquipmentReplacement {
             actor: id,
             attributes,
             conditions: live.conditions.clone(),
             equipment: None,
-        }])?;
-    let first = f.candidate.snapshot_party(&f.battle)?;
+        }])
+    };
+    set_rescue(
+        &mut f.battle,
+        [
+            Some(RescueEquipment::Consumed(3)),
+            Some(RescueEquipment::Consumable(4)),
+            None,
+        ],
+    )?;
+    let first = f.snapshot()?;
     assert_eq!(first.members[0].equipment, gear([3, 4, 5, 0, 1, 6]));
     assert_eq!(
-        serde_json::to_value(f.candidate.snapshot_party(&f.battle)?)?,
+        serde_json::to_value(f.snapshot()?)?,
         serde_json::to_value(&first)?
     );
     let mut next = first;
     next.members[0].equipment[3] = Some(item(2));
-    f.candidate.commit_equipment(&mut f.battle, next)?;
-    assert_eq!(
-        f.candidate.snapshot_party(&f.battle)?.members[0].equipment,
-        gear([3, 4, 5, 2, 1, 6])
-    );
-    let live = &f.battle.actors()[id.index()];
-    let mut attributes = live.equipment.clone();
-    attributes.recovery.lethal.equipment = [Some(RescueEquipment::Consumed(u8::MAX)), None, None];
-    f.battle
-        .replace_equipment_batch(vec![EquipmentReplacement {
-            actor: id,
-            attributes,
-            conditions: live.conditions.clone(),
-            equipment: None,
-        }])?;
-    let before = serde_json::to_value(&f.candidate.party)?;
-    assert!(f.candidate.sync_party(&f.battle).is_err());
-    assert_eq!(serde_json::to_value(&f.candidate.party)?, before);
+    f.lifecycle
+        .live_mut()
+        .commit_equipment(&mut f.battle, next)?;
+    assert_eq!(f.snapshot()?.members[0].equipment, gear([3, 4, 5, 2, 1, 6]));
+    set_rescue(
+        &mut f.battle,
+        [Some(RescueEquipment::Consumed(u8::MAX)), None, None],
+    )?;
+    let before = serde_json::to_value(&f.live().party)?;
+    assert!(f.lifecycle.live_mut().sync_party(&f.battle).is_err());
+    assert_eq!(serde_json::to_value(&f.live().party)?, before);
     Ok(())
 }

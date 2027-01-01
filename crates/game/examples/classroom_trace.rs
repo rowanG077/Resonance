@@ -1,25 +1,12 @@
 //! Device-free development probe of the original classroom event entry.
 use anyhow::Result;
-use std::{path::Path, sync::Arc};
+use resonance_content::Required;
+mod trace;
+
 fn main() -> Result<()> {
-    let root = Path::new("local/cooked");
-    let library = resonance_content::library::Library::open(root, &[])?;
-    let mut snapshot = library.snapshot();
-    let key = library.native_key::<resonance_content::field::document::Definition>(340)?;
-    let (_, field) =
-        resonance_content::field::document::capture_scene(&mut snapshot, &key, || false)?;
-    resonance_content::preparation::gameplay(
-        &mut snapshot,
-        &resonance_content::diagnostics::Diagnostics::new(true),
-        &|| false,
-    )?;
-    let files = Arc::new(resonance_content::prepared::Files::from_snapshot(
-        snapshot,
-        || false,
-        resonance_content::diagnostics::Diagnostics::new(true),
-    )?);
-    let program = resonance_content::scenario::program(&files, &field.script)?;
+    let (probe, _) = trace::Probe::open(None, &[])?;
     if let Some(pc) = std::env::args().nth(1).filter(|a| !a.starts_with("--")) {
+        let program = resonance_content::scenario::program(&probe.files, &probe.assets.script)?;
         let start = u32::from_str_radix(pc.trim_start_matches("0x"), 16)?;
         for pc in start..start + 200 {
             if let Some((op, _)) = program.instruction(pc) {
@@ -28,25 +15,8 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    let data = Arc::new(resonance_content::session::SessionData::load(&files)?);
-    let mut events = resonance_game::field::FieldSession::enter_prepared(
-        &resonance_game::field::PreparedProgram::new((*program).clone()),
-        &field,
-        resonance_game::field::FieldEntry {
-            persistent: resonance_events::PersistentState {
-                party: Some(resonance_events::party::Party::new(
-                    &data,
-                    Default::default(),
-                )?),
-                ..Default::default()
-            },
-            data: Some(data),
-            menu_files: files,
-            available_fields: library.catalogue()?.clone(),
-            ..Default::default()
-        },
-    )?
-    .events;
+    let data = resonance_content::session::SessionData::load(&probe.files)?;
+    let mut events = probe.start(data.into(), None)?.live.events;
     let automatic = std::env::args().any(|a| a == "--auto");
     let interaction = std::env::args().any(|a| a == "--interact");
     let mut interacted = false;
@@ -93,7 +63,9 @@ fn main() -> Result<()> {
             }
             if events.world.input_enabled {
                 if interaction && !interacted {
-                    anyhow::ensure!(events.interact(305)?, "interaction was not started");
+                    events
+                        .interact(305)?
+                        .require("interaction was not started")?;
                     interacted = true;
                     println!("probe starts NPC 305 interaction without movement");
                     events.step()?;

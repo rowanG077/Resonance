@@ -3,23 +3,19 @@
 mod enemies;
 mod sprites;
 
+use crate::prelude::*;
 use crate::{
-    authoring::read_json,
-    battle_effect_media,
-    battle_effect_recipes::{self, NativeBank},
+    battle_effects::{DiscAtlas, NativeBank},
     battle_scene_package::{self as scene, member},
-    compression, dol, native_archive, output,
+    compression, native_archive,
     rel::Rel,
     world_texture,
 };
-use anyhow::{Context, Result, ensure};
-use resonance_asset_writer::texture;
 use resonance_content::battle_effect::{
-    EffectOperation, ScheduledEvent, declaration::Declaration, document::Definition,
-    visual::ParticleTexture,
+    EffectOperation, ScheduledEvent, document::Definition, visual::ParticleTexture,
 };
 use resonance_content::battle_model::document::Model;
-use std::{collections::BTreeSet, path::Path};
+use resonance_formats::texture;
 use symphonia_constants::{ArenaId, BattleSequenceId, BattleSkillId, FIRST_SPELL_ACTION};
 
 // These shared scenes have denser disc emitters or missing sprite frames
@@ -49,7 +45,11 @@ const PARTICLES: &[BattleSequenceId] = {
     ]
 };
 
-pub(super) fn install(source: &mut super::Disc, assets: &Path, output: &Path) -> Result<usize> {
+pub(super) fn install(
+    source: &mut super::Disc,
+    assets: output::Inputs<'_>,
+    output: &Path,
+) -> Result<usize> {
     let module = Rel::read(source.read("US_r_Top2Btl.rel")?)?;
     let directory = module.slice(5, 0xfe0, 0x1e4)?;
     let magic = source.read("BTL/BTLmagic.dat")?;
@@ -65,12 +65,9 @@ pub(super) fn install(source: &mut super::Disc, assets: &Path, output: &Path) ->
     let grand_fall = package(&skills, module.slice(5, 0x11c4, 16)?, 2)?;
     let body = member(grand_fall, 12)?.context("missing Grand Fall model")?;
     let name = BattleSkillId::GrandFall.resource_name().unwrap();
-    let bank: Definition = read_json(assets, &format!("battle/skills/{name}/effects.jsonc"))?;
-    let art = bank.artwork.context("missing Grand Fall artwork")?;
-    let model = art
-        .models
-        .get(&0)
-        .context("missing Grand Fall effect model")?;
+    let bank: Definition = assets.load(&format!("battle/skills/{name}/effects.jsonc"))?;
+    let art = bank.art.context("missing Grand Fall artwork")?;
+    let model = lookup!(art.models[&0] => "missing Grand Fall effect model")?;
     count += model_textures(assets, output, body, model)?;
 
     let arena = ArenaId::TetheallaSnowfield;
@@ -86,10 +83,10 @@ pub(super) fn install(source: &mut super::Disc, assets: &Path, output: &Path) ->
     };
     let owner = format!("battle/arenas/{}", arena.resource_name().unwrap());
     let path = format!("{owner}/effects.jsonc");
-    let mut snow = read_json(assets, &path)?;
+    let mut snow = assets.load(&path)?;
     let files = particles(&mut snow, section(9)?, section(10)?, &owner, 9)?;
-    output::write_files(output, files)?;
-    output::json(&output.join(path), &snow)?;
+    output.write_files(files)?;
+    write_effects(assets, output, &path, &snow)?;
     Ok(count + 1 + enemies::install(source, assets, output)?)
 }
 
@@ -102,20 +99,64 @@ fn package<'a>(archive: &'a [u8], directory: &[u8], slot: usize) -> Result<&'a [
         .map(|&bytes| u32::from_be_bytes(bytes) as usize)
         .find(|&offset| offset > start)
         .context("missing battle package end")?;
-    archive
-        .get(start..end)
-        .context("battle package exceeds archive")
+    lookup!(archive[start..end] => "battle package exceeds archive")
 }
 
-fn write_effects(assets: &Path, output: &Path, path: &str, bank: &Definition) -> Result<()> {
-    output::json(&output.join(path), bank)?;
-    output::copy_localizations(assets, output, path)
+fn write_effects(
+    assets: output::Inputs<'_>,
+    output: &Path,
+    path: &str,
+    bank: &Definition,
+) -> Result<()> {
+    output.save(path, bank)?;
+    // A document replacement also replaces its translations. Retain the game's text.
+    resonance_content::library::validate_path(path)?;
+    for language in Language::ALL {
+        let name = resonance_content::localization::path(language, path);
+        if let Some(bytes) = assets.optional_bytes(&name)? {
+            output.save_bytes(name, &bytes)?;
+        }
+    }
+    Ok(())
 }
 
-fn spell(assets: &Path, output: &Path, id: BattleSequenceId, package: &[u8]) -> Result<usize> {
+#[test]
+fn effect_replacement_keeps_translations_in_custom_collections() -> Result<()> {
+    use resonance_content::library::{Library, init_mod};
+    use serde_json::json;
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().join("assets");
+    let layer = temp.path().join("augmentation");
+    let effects = "battle/scenes/indignation/effects.jsonc";
+    let french = resonance_content::localization::path(Language::French, effects);
+    crate::descriptor::cook(&base)?;
+    base.save(
+        "custom.collection.jsonc",
+        &json!({
+            effects: {}, french: {"": {"programs":[[]]}}
+        }),
+    )?;
+    let members = Library::open(&base, &[])?.base_members();
+    let inputs = output::Inputs {
+        root: &base,
+        members: Some(&members),
+    };
+    init_mod(&layer)?;
+    write_effects(inputs, &layer, effects, &inputs.load(effects)?)?;
+    let installed = Library::open_paths_with_languages(&base, &[layer], "french", "english")?;
+    assert_eq!(installed.document::<Definition>(effects)?.programs.len(), 1);
+    Ok(())
+}
+
+fn spell(
+    assets: output::Inputs<'_>,
+    output: &Path,
+    id: BattleSequenceId,
+    package: &[u8],
+) -> Result<usize> {
     let owner = format!("battle/scenes/{}", id.resource_name().unwrap());
     let path = format!("{owner}/effects.jsonc");
-    let mut bank: Definition = read_json(assets, &path)?;
+    let mut bank: Definition = assets.load(&path)?;
     let mut files = Vec::new();
     let mut changed = false;
     let mut textures = 0;
@@ -135,7 +176,7 @@ fn spell(assets: &Path, output: &Path, id: BattleSequenceId, package: &[u8]) -> 
         )?;
         textures += 1;
     }
-    let art = bank.artwork.as_mut().context("missing spell artwork")?;
+    let art = bank.art.as_mut().context("missing spell artwork")?;
     for (&slot, model) in &mut art.models {
         let slot = usize::from(slot);
         if slot >= 10 {
@@ -156,7 +197,7 @@ fn spell(assets: &Path, output: &Path, id: BattleSequenceId, package: &[u8]) -> 
             changed = true;
         }
     }
-    output::write_files(output, files)?;
+    output.write_files(files)?;
     if changed {
         write_effects(assets, output, &path, &bank)?;
     }
@@ -165,7 +206,12 @@ fn spell(assets: &Path, output: &Path, id: BattleSequenceId, package: &[u8]) -> 
 
 /// Matching model slots share texture order. Keep Steam's smaller mip levels
 /// and skip repacked art and differently sized placeholders.
-fn model_textures(assets: &Path, output: &Path, body: &[u8], model: &Model) -> Result<usize> {
+fn model_textures(
+    assets: output::Inputs<'_>,
+    output: &Path,
+    body: &[u8],
+    model: &Model,
+) -> Result<usize> {
     let tpl = world_texture::model_palette(body)?;
     let textures = &model
         .layers
@@ -176,22 +222,17 @@ fn model_textures(assets: &Path, output: &Path, body: &[u8], model: &Model) -> R
     if dol::u32(tpl, 4)? as usize != textures.len() {
         return Ok(0);
     }
-    let table = dol::u32(tpl, 8)? as usize;
     let mut count = 0;
     for (index, path) in textures.iter().enumerate() {
-        let header = dol::u32(tpl, table + index * 8)? as usize;
-        let bytes = crate::authoring::read_document(assets, path)?;
+        let texture = world_texture::Texture::read(tpl, index)?;
+        let bytes = assets.bytes(path)?;
         let [width, height] = texture::dimensions(&bytes)?;
-        let size = [
-            u32::from(dol::u16(tpl, header + 2)?),
-            u32::from(dol::u16(tpl, header)?),
-        ];
-        let larger = size == [width * 2, height * 2];
-        let check_coverage = size == [width, height] && dol::u32(tpl, header + 4)? == 5;
+        let larger = texture.size == [width * 2, height * 2];
+        let check_coverage = texture.size == [width, height] && texture.format == 5;
         if !larger && !check_coverage {
             continue;
         }
-        let top = world_texture::tpl_base_image(tpl, index)?;
+        let top = texture.base()?;
         let mut levels = texture::ktx2(&bytes)?;
         if larger {
             levels.insert(0, top);
@@ -200,7 +241,7 @@ fn model_textures(assets: &Path, output: &Path, body: &[u8], model: &Model) -> R
         } else {
             continue;
         }
-        output::write(&output.join(path), &battle_effect_media::texture(&levels)?)?;
+        output.save_bytes(path, &crate::texture::lossless(&levels)?)?;
         count += 1;
     }
     Ok(count)
@@ -247,10 +288,10 @@ fn particles(
     owner: &str,
     slot: u8,
 ) -> Result<output::AssetFiles> {
-    let native = NativeBank::read(source)?;
+    let native = NativeBank::disc(source)?;
     let mut programs = Vec::new();
     for (index, steam) in bank.programs.iter_mut().enumerate() {
-        let mut disc = native.simple_program(index)?;
+        let mut disc = native.program(index, None)?;
         // Some summons have a richer Steam opening and richer disc impacts.
         // SetMotion addresses a spawn ordinal, so keep each visual list intact.
         if spawns(&disc) >= spawns(steam) {
@@ -262,24 +303,17 @@ fn particles(
         }
     }
 
-    let art = bank.artwork.as_mut().context("missing effect artwork")?;
+    let art = bank.art.as_mut().context("missing effect artwork")?;
     let mixed = bank.programs.iter().flatten().any(visual);
     let target = if mixed {
         // Keep the original atlas for the remaining Steam emitters.
         7
     } else {
-        bank.templates.clear();
+        bank.actors.clear();
         bank.template_names.clear();
         art.textures.clear();
         slot
     };
-    let mut strides = BTreeSet::new();
-    let mut requested = BTreeSet::new();
-    for ((source_slot, stride), selectors) in native.palette_requests(&programs)? {
-        ensure!(source_slot == slot, "nonlocal effect atlas");
-        strides.insert(stride);
-        requested.extend(selectors.into_iter().map(|selector| (stride, selector)));
-    }
     let unpacked;
     let tpl = if atlas.starts_with(&[0, 0x20, 0xaf, 0x30]) {
         atlas
@@ -287,34 +321,11 @@ fn particles(
         unpacked = compression::decode(atlas)?;
         &unpacked
     };
-    let (textures, palettes, files) = scene::atlas(tpl, owner, target, &strides, &requested)?;
-    art.textures.insert(target, textures);
-    let (names, templates) =
-        battle_effect_recipes::name_programs(&native, &mut programs, &[], |actor, declaration| {
-            if let Declaration::Particle { visual, .. } = declaration
-                && let ParticleTexture::Atlas {
-                    slot, palette_set, ..
-                } = &mut visual.texture
-            {
-                *slot = target;
-                *palette_set = palettes[&native.actor(actor)?[6]];
-            }
-            Ok(())
-        })?;
-    let first = bank.templates.len();
-    bank.templates.extend(templates);
-    for name in names {
-        bank.template_names
-            .push(if mixed { format!("disc-{name}") } else { name });
-    }
-    for (steam, mut disc) in bank.programs.iter_mut().zip(programs) {
-        for event in &mut disc {
-            if let EffectOperation::Spawn { particle, .. } = &mut event.operation {
-                *particle = u8::try_from(first + usize::from(*particle))?;
-            }
-        }
-        steam.extend(disc);
-        steam.sort_by_key(|event| event.at);
-    }
-    Ok(files)
+    let atlas = DiscAtlas {
+        tpl,
+        owner,
+        source: slot,
+        target,
+    };
+    native.emit(bank, programs, &[], Some(atlas))
 }

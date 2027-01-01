@@ -1,7 +1,7 @@
-use crate::{
-    ActorId, Affinity, Cue, DefenderVoice, ElementalVoice, GuardResult, HitResult, Side, Sound,
-};
-use anyhow::{Result, ensure};
+use crate::prelude::*;
+use crate::{Affinity, DefenderVoice, ElementalVoice, GuardResult, HitResult};
+#[cfg(test)]
+use resonance_content::observe;
 
 /// When the recording should become audible after the actor reserves its channel.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +52,40 @@ impl ContactState {
     }
 }
 
+impl Cue {
+    /// A positional sound owned by the actor that produced it.
+    pub fn sound(actor: ActorId, sound: Sound, position: [f32; 3], priority: u8) -> Self {
+        Self::Sound {
+            actor,
+            sound,
+            position,
+            priority,
+        }
+    }
+}
+
+impl crate::Actor {
+    /// Speech uses the speaker's position at the requesting event.
+    pub fn voice(
+        &self,
+        actor: ActorId,
+        sound: Sound,
+        priority: VoicePriority,
+        action: Option<crate::ActionId>,
+        centered: bool,
+        timing: VoiceTiming,
+    ) -> Cue {
+        Cue::Voice {
+            actor,
+            action,
+            sound,
+            priority,
+            position: self.audio_position(),
+            centered,
+            timing,
+        }
+    }
+}
 impl crate::Battle {
     pub(crate) fn contact_voices(
         &mut self,
@@ -64,7 +98,7 @@ impl crate::Battle {
     ) -> (Option<ElementalVoice>, Option<DefenderVoice>) {
         use DefenderVoice::*;
 
-        let party_attack = self.actors[owner.index()].side == Side::Party;
+        let party_attack = self.actors[owner].side == Side::Party;
         let elemental = match hit.affinity {
             Affinity::Immune | Affinity::Absorb => Some(ElementalVoice::AttackNullified),
             Affinity::Weak if hit.guard == GuardResult::None => {
@@ -73,8 +107,7 @@ impl crate::Battle {
             _ => None,
         };
         // A fresh KO takes precedence over the shared elemental announcement.
-        let kill_priority =
-            defeated && self.runtime[owner.index()].contact_voices.defeat_cooldown == 0;
+        let kill_priority = defeated && self.runtime[owner].contact_voices.defeat_cooldown == 0;
         let attacker = elemental.filter(|_| {
             if kill_priority || self.elemental_voice_used {
                 return false;
@@ -88,9 +121,9 @@ impl crate::Battle {
             return (attacker, None);
         }
 
-        let target = &self.actors[actor.index()];
+        let target = &self.actors[actor];
         let party = target.side == Side::Party;
-        let state = &mut self.runtime[actor.index()].contact_voices;
+        let state = &mut self.runtime[actor].contact_voices;
         let defender = match hit.guard {
             GuardResult::Broken if arte => party.then_some(ArteGuardBreak),
             GuardResult::Broken => Some(Critical),
@@ -115,51 +148,41 @@ impl crate::Battle {
     }
 
     pub(crate) fn request_voice(&mut self, actor: ActorId, sound: Sound, priority: VoicePriority) {
-        let cue = self.voice_cue(actor, sound, priority, None);
+        self.record_voice(actor);
+        let cue =
+            self.actors[actor].voice(actor, sound, priority, None, false, VoiceTiming::Immediate);
         self.pending_cues.push(cue);
     }
 
     /// Record the request when its gameplay event creates the cue.
-    pub(crate) fn voice_cue(
+    pub(crate) fn play_voice(
         &mut self,
         actor: ActorId,
         sound: Sound,
         priority: VoicePriority,
         action: Option<crate::ActionId>,
-    ) -> Cue {
-        let cue = Cue::Voice {
+        short: Option<Sound>,
+    ) {
+        self.record_voice(actor);
+        self.cues.push(self.actors[actor].voice(
             actor,
-            action,
             sound,
             priority,
-            position: self.actors[actor.index()].audio_position(),
-            centered: false,
-            timing: Default::default(),
-        };
-        self.record_voice_requests(std::slice::from_ref(&cue));
-        cue
+            action,
+            false,
+            short.map_or(VoiceTiming::Immediate, VoiceTiming::ShortIfDelayed),
+        ));
     }
 
-    /// Count newly resolved voice requests once, independently of audio playback.
-    /// Scene feedback supplies only the cues it added, excluding core requests.
-    pub fn record_voice_requests(&mut self, cues: &[Cue]) {
-        if self.phase() != crate::BattlePhase::Combat {
-            return;
-        }
-        for cue in cues {
-            if let Cue::Voice { actor, .. } = cue {
-                let count = &mut self.ledger.achievements[actor.index()].voices;
-                *count = count.saturating_add(1);
-            }
+    /// The request earns credit when created, even if playback must wait.
+    pub fn record_voice(&mut self, actor: ActorId) {
+        if self.phase() == crate::BattlePhase::Combat {
+            let count = &mut self.ledger.achievements[actor].voices;
+            *count = count.saturating_add(1);
         }
     }
 
-    pub(crate) fn stop_voice(
-        &mut self,
-        actor: ActorId,
-        max_priority: VoicePriority,
-        cues: &mut Vec<Cue>,
-    ) {
+    pub(crate) fn stop_voice(&mut self, actor: ActorId, max_priority: VoicePriority) {
         let keep = |cue: &Cue| match cue {
             Cue::Voice {
                 actor: owner,
@@ -169,58 +192,44 @@ impl crate::Battle {
             Cue::TechniqueQueued { actor: owner } => *owner != actor,
             _ => true,
         };
-        cues.retain(keep);
+        self.cues.retain(keep);
         self.pending_cues.retain(keep);
-        cues.push(Cue::StopVoice {
+        self.cues.push(Cue::StopVoice {
             actor,
             max_priority,
         });
     }
 
     pub fn stop_result_voices(&mut self) -> Result<Vec<Cue>> {
-        ensure!(
-            self.phase() == crate::BattlePhase::Results,
-            "result voice stop outside results"
-        );
-        let mut cues = Vec::new();
-        for index in 0..self.actors.len() {
-            if self.actors[index].side == crate::Side::Party {
-                self.stop_voice(ActorId(index as u8), VoicePriority::Conversation, &mut cues);
+        (self.phase() == crate::BattlePhase::Results)
+            .require("result voice stop outside results")?;
+        for actor in self.actor_ids() {
+            if self.actors[actor].side == crate::Side::Party {
+                self.stop_voice(actor, VoicePriority::Conversation);
             }
         }
-        Ok(cues)
+        Ok(std::mem::take(&mut self.cues))
     }
 
     pub fn request_result_sound(&mut self, actor: ActorId, sound: Sound) -> Result<()> {
-        ensure!(
-            self.phase() == crate::BattlePhase::Results,
-            "result sound outside results"
-        );
+        (self.phase() == crate::BattlePhase::Results).require("result sound outside results")?;
         let position = self.actor(actor)?.audio_position();
-        self.pending_cues.push(Cue::Sound {
-            actor,
-            sound,
-            position,
-            priority: 1,
-        });
+        self.pending_cues
+            .push(Cue::sound(actor, sound, position, 1));
         Ok(())
     }
 
     pub fn request_result_voice(&mut self, actor: ActorId, line: crate::Sound) -> Result<()> {
-        ensure!(
-            self.phase() == crate::BattlePhase::Results,
-            "result voice outside results"
-        );
-        let position = self.actor(actor)?.audio_position();
-        self.pending_cues.push(Cue::Voice {
+        (self.phase() == crate::BattlePhase::Results).require("result voice outside results")?;
+        let voice = self.actor(actor)?.voice(
             actor,
-            action: None,
-            sound: line,
-            priority: VoicePriority::Announcement,
-            position,
-            centered: false,
-            timing: VoiceTiming::Victory,
-        });
+            line,
+            VoicePriority::Announcement,
+            None,
+            false,
+            VoiceTiming::Victory,
+        );
+        self.pending_cues.push(voice);
         Ok(())
     }
 }
@@ -234,13 +243,8 @@ mod tests {
         use DefenderVoice::*;
         use ElementalVoice::*;
 
-        let mut battle = crate::tests::prepare_actors(
-            [Side::Party, Side::Party, Side::Enemy]
-                .map(crate::tests::actor)
-                .into(),
-            1,
-        )
-        .finish()?;
+        let mut battle =
+            crate::tests::prepare_actors([Side::Party, Side::Party, Side::Enemy], 1).finish()?;
         let (first, second, enemy) = (ActorId(0), ActorId(1), ActorId(2));
         let defend = |battle: &mut crate::Battle, hit, arte, casting| {
             battle
@@ -269,7 +273,7 @@ mod tests {
             (240, Guard),
         ] {
             for _ in 0..elapsed {
-                battle.advance_actor_common(first.index(), &mut vec![])?;
+                battle.advance_actor_common(first)?;
             }
             assert_eq!(defend(&mut battle, hit, true, false), Some(expected));
         }
@@ -278,8 +282,7 @@ mod tests {
             assert_eq!(defend(&mut battle, hit, arte, false), Some(expected));
         }
         hit.guard = GuardResult::None;
-        battle.actors[0].equipment.max_hp = 1000;
-        battle.actors[0].hp = 509;
+        battle.actors[0].set_test_hp(509, 1000);
         for (combo, critical, casting, expected) in [
             (4, true, true, Critical),
             (5, false, false, FifthHit),
@@ -303,9 +306,8 @@ mod tests {
                 (Some(expected), None)
             );
             battle.update += 480;
-            assert_eq!(
-                battle.contact_voices(second, enemy, hit, false, false, false),
-                (None, None)
+            observe!(
+                battle.contact_voices(second, enemy, hit, false, false, false) => (None, None),
             );
         }
         Ok(())
@@ -313,16 +315,9 @@ mod tests {
 
     #[test]
     fn core_requests_count_once_and_result_voices_do_not_count() {
-        let mut battle = crate::PreparedBattle::new(
-            [crate::Side::Party, crate::Side::Enemy]
-                .map(|side| (crate::tests::actor(side), Default::default()))
-                .into(),
-            Default::default(),
-            1,
-        )
-        .unwrap()
-        .finish()
-        .unwrap();
+        let mut battle = crate::tests::prepare_actors([crate::Side::Party, crate::Side::Enemy], 1)
+            .finish()
+            .unwrap();
         let actor = ActorId(0);
         battle.request_voice(actor, Sound::Stream(1), VoicePriority::Action);
         let frame = battle.publish(Vec::new());
@@ -335,12 +330,8 @@ mod tests {
                 .count(),
             1
         );
-        battle.actors[1].hp = 0;
-        battle.actors[1].availability = crate::ActorAvailability::Dead;
-        assert_eq!(
-            battle.recognize_result(),
-            Some(crate::BattleResult::Victory)
-        );
+        battle.actors[1].mark_dead();
+        observe!(battle.recognize_result() => Some(crate::BattleResult::Victory));
         battle.retire_combat().unwrap();
         battle
             .request_result_voice(actor, Sound::Stream(2))

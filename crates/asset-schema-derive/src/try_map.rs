@@ -121,6 +121,15 @@ fn map_result(
                 } else {
                     quote!(#value.into_iter().map(#mapped).collect::<::core::result::Result<_, __TryMapError>>())
                 }
+            } else if kind == "BTreeMap"
+                && children.len() == 2
+                && !contains(children[0], parameters)
+            {
+                // Values bind in key order. Preserve identity and ordering of the source keys.
+                let mapped = map(children[1], quote!(__try_map_entry), parameters)?;
+                quote!(#value.into_iter().map(|(__try_map_key, __try_map_entry)| {
+                    ::core::result::Result::Ok::<_, __TryMapError>((__try_map_key, #mapped))
+                }).collect::<::core::result::Result<_, __TryMapError>>())
             } else {
                 let callbacks = children
                     .into_iter()

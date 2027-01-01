@@ -1,15 +1,14 @@
 use super::*;
-use crate::{DamageTraits, HitResult};
+use crate::{DamageTraits, Ex};
 
 #[test]
 fn temporary_protection_ignores_contacts_until_expiry() -> Result<()> {
-    let owner = crate::tests::actor(Side::Party);
-    let mut target = crate::tests::actor(Side::Enemy);
-    target.body.collider = Some(crate::Collider::sphere(1.));
-    let mut battle = crate::tests::prepare_actors(vec![owner, target], 1).finish()?;
+    let owner = actor(Side::Party);
+    let target = actor_with_collider(Side::Enemy, 1.);
+    let mut battle = prepare_actors([owner, target], 1).finish()?;
     let target = &mut battle.actors[1];
     let buff = crate::conditions::Buff::Invulnerable { duration: 2 };
-    target.conditions.prepare_buff(buff, false).commit(target);
+    target.grant(buff);
     let contact = || contact_fixture(crate::tests::hit());
     // Actor clocks advance before the next update's contacts.
     for _ in 0..2 {
@@ -23,34 +22,34 @@ fn temporary_protection_ignores_contacts_until_expiry() -> Result<()> {
 
 #[test]
 fn martial_magic_ignores_cast_history_while_spell_projectiles_use_live_power() -> Result<()> {
-    let mut owner = crate::tests::actor(Side::Party);
+    let mut owner = actor(Side::Party);
     owner.equipment.stats.intelligence = 100;
     owner.attack_power = 60;
-    let mut target = crate::tests::actor(Side::Enemy);
-    target.body.collider = Some(crate::Collider::sphere(1.));
-    let mut battle = crate::tests::prepare_actors(vec![owner, target], 1).finish()?;
+    let target = actor_with_collider(Side::Enemy, 1.);
+    let mut battle = prepare_actors([owner, target], 1).finish()?;
     let hit = HitRule {
         kind: DamageKind::Magic,
         arte: true,
         ..crate::tests::hit()
     };
-    let mut shot = crate::tests::contact_projectile(false, false);
-    shot.contact.as_mut().unwrap().hit = hit;
+    let mut shot = contact_projectile(false, false);
+    shot.volume().hit = HitRule {
+        cooldown: 120,
+        ..hit
+    };
     let shot = Arc::new(shot);
-    let martial = battle.emit(shot.clone(), ActionId(10), ActorId(0), ActorId(1), [0.; 3])?;
+    let martial = tests::fire(&mut battle, shot.clone(), 10, 0, [0.; 3])?;
     let mut spell = crate::PreparedSpell::new(crate::SpellOrigin::Caster, 1);
     spell.projectiles.push(crate::SpellProjectile::new(0, shot));
-    let mut cues = vec![];
     battle.release_volley(
         Arc::new(spell),
-        ActorId(0),
-        ActorId(1),
+        OWNER,
+        TARGET,
         crate::SpellSlot::Primary,
         None,
-        &mut cues,
     )?;
     for _ in 0..2 {
-        battle.advance_volleys(&mut cues, crate::state::VolleyPass::All)?;
+        battle.advance_volleys(crate::state::VolleyPass::All)?;
     }
     assert!(battle.volleys.is_empty());
     let released = *battle.projectiles.keys().next_back().unwrap();
@@ -76,90 +75,44 @@ fn martial_magic_ignores_cast_history_while_spell_projectiles_use_live_power() -
     Ok(())
 }
 
-fn contact(kind: DamageKind, attacking: DamageTraits, defending: DamageTraits) -> HitResult {
-    let mut owner = crate::tests::actor(Side::Party);
+fn contact(
+    kind: DamageKind,
+    attacking: DamageTraits,
+    defending: DamageTraits,
+    reduction: bool,
+) -> i32 {
+    let mut owner = actor(Side::Party);
     owner.casting_state.power_percent = 100;
     owner.equipment.stats.slash = 400;
     owner.equipment.stats.intelligence = 200;
     owner.equipment.damage = attacking;
-    let mut target = crate::tests::actor(Side::Enemy);
-    target.hp = 1000;
-    target.equipment.max_hp = 1000;
+    let mut target = contact_target(Side::Enemy, 1000, 1.);
     target.equipment.damage = defending;
-    target.body.collider = Some(crate::Collider::sphere(1.));
-    let mut battle = crate::tests::prepare_actors(vec![owner, target], 1)
-        .finish()
-        .unwrap();
-    let cues = resolve_contact(
-        &mut battle,
-        Contact {
-            radius: 2.,
-            height: 2.,
-            ..contact_fixture(HitRule {
-                kind,
-                ..crate::tests::hit()
-            })
-        },
-    )
-    .unwrap();
-    let hit = hit_result(&cues);
+    target.equipment.ex.set(Ex::DamageReduction, reduction);
+    let mut battle = prepare_actors([owner, target], 1).finish().unwrap();
+    let mut rule = crate::tests::hit();
+    rule.kind = kind;
+    let hit = close_hit(&mut battle, rule);
     assert_eq!(battle.actors[1].hp, 1000 + hit.hp_change);
     assert_eq!(hit.hp_change, -hit.amount);
-    hit
+    hit.amount
 }
 
 #[test]
 fn contact_applies_attacker_and_recipient_equipment_modifiers() {
-    for (kind, attacking, defending, increased) in [
-        (
-            DamageKind::Slash,
-            DamageTraits {
-                physical_damage_boost: true,
-                ..Default::default()
-            },
-            DamageTraits::default(),
-            true,
-        ),
-        (
-            DamageKind::Slash,
-            DamageTraits::default(),
-            DamageTraits {
-                physical_damage_reduction: true,
-                ..Default::default()
-            },
-            false,
-        ),
-        (
-            DamageKind::Magic,
-            DamageTraits {
-                magic_damage_boost: true,
-                ..Default::default()
-            },
-            DamageTraits::default(),
-            true,
-        ),
-        (
-            DamageKind::Magic,
-            DamageTraits::default(),
-            DamageTraits {
-                damage_reduction: true,
-                ..Default::default()
-            },
-            false,
-        ),
-        (
-            DamageKind::Slash,
-            DamageTraits::default(),
-            DamageTraits {
-                damage_reduction: true,
-                ..Default::default()
-            },
-            false,
-        ),
-    ] {
-        let baseline = contact(kind, DamageTraits::default(), DamageTraits::default());
-        let modified = contact(kind, attacking, defending);
-        assert_ne!(modified.amount, baseline.amount);
-        assert_eq!(modified.amount > baseline.amount, increased);
-    }
+    use DamageKind::{Magic, Slash};
+    let ordinary = DamageTraits::default();
+    let mut physical_boost = ordinary;
+    physical_boost.physical_damage_boost = true;
+    let mut magic_boost = ordinary;
+    magic_boost.magic_damage_boost = true;
+    let mut physical_guard = ordinary;
+    physical_guard.physical_damage_reduction = true;
+    let physical = contact(Slash, ordinary, ordinary, false);
+    let magic = contact(Magic, ordinary, ordinary, false);
+    assert!(contact(Slash, physical_boost, ordinary, false) > physical);
+    assert!(contact(Slash, ordinary, physical_guard, false) < physical);
+    assert!(contact(Magic, magic_boost, ordinary, false) > magic);
+    assert!(contact(Magic, ordinary, ordinary, true) < magic);
+    assert!(contact(Slash, ordinary, ordinary, true) < physical);
 }

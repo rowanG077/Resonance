@@ -13,6 +13,7 @@ extern crate alloc;
 
 mod buffer;
 mod decoder;
+mod vlc;
 
 pub use decoder::{
     DecodeError, DecodeStatus, Decoder, Frame, FrameRate, PictureError, Plane, Sequence,

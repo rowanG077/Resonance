@@ -1,21 +1,16 @@
 use super::*;
-use crate::{Control, GuardResult, HitProtection, HitRule, Power, Protection, ReactionRule};
+use crate::{Control, Ex, GuardResult, HitProtection, Protection};
 
 fn prepared_controlled(enabled: bool, mode: Control) -> PreparedBattle {
     let mut prepared = super::prepared(0, true);
-    prepared.actors[0].equipment.taunt_enabled = true;
-    prepared.actors[0].equipment.taunt_cancel = enabled;
+    prepared.actors[0]
+        .equipment
+        .ex
+        .set(Ex::TauntCancel, enabled);
     prepared.actors[0].control = mode;
-    prepared.resources.unison_available = true;
-    prepared.resources.actor_setup[0].companion = Some(crate::CompanionDefinition {
-        tactics: Default::default(),
-        target_strategies: crate::TargetPolicy::PARTY,
-        positioning: crate::tests::companion_positioning(),
-        normal_selection: crate::tests::companion_normal_selection(),
-        initial_policy: [1; 3],
-        defaults: [1; 3],
-        limits: [crate::PolicyLimits::default(); 8],
-    });
+    let mut policy = crate::tests::companion_profile([1; 3], [crate::PolicyLimits::default(); 8]);
+    policy.initial_policy = [1; 3];
+    prepared.resources.actor_setup[0].companion = Some(policy);
     prepared
 }
 
@@ -24,58 +19,48 @@ fn controlled(enabled: bool, mode: Control) -> Battle {
 }
 
 pub(super) fn guard() -> BattleInput {
-    BattleInput::from(ControlInput {
-        guard: ButtonInput {
-            held: true,
-            ..Default::default()
-        },
-        ..ControlInput::neutral(ActorId(0))
-    })
+    let mut held = ControlInput::neutral(PLAYER);
+    held.guard.held = true;
+    held.into()
 }
 
 fn enter(battle: &mut Battle) {
-    battle.step(input(true, true)).unwrap();
-    assert_eq!(battle.activity(ActorId(0)), Activity::Taunting);
+    battle.step(taunt(true)).unwrap();
+    assert_eq!(battle.activity(PLAYER), Taunting);
 }
 
-fn no_award(battle: &Battle, cues: &[Cue]) {
-    assert_eq!(battle.unison_gauge(), 0);
-    assert!(!cues.iter().any(|cue| matches!(cue, Cue::UnisonReady)));
+fn no_award(b: &Battle, frame: &crate::BattleFrame) -> bool {
+    b.unison_gauge() == 0 && !frame.cues.contains(&Cue::UnisonReady)
 }
 
-#[test]
-fn taunt_cancel_activates_guard_and_advances_movement_once() {
-    for mode in [Control::Manual, Control::SemiAuto] {
-        let mut battle = controlled(true, mode);
-        battle.actors[0].equipment.taunt_guard = true;
-        enter(&mut battle);
-        let owner = &mut battle.actors[0];
-        owner.movement.direction = [0., 0., 1.];
-        owner.movement.forward = 4.;
-        let before = owner.position;
-        let frame = battle.step(guard()).unwrap();
-        no_award(&battle, &frame.cues);
-        let owner = &battle.actors[0];
-        assert_eq!(battle.activity(ActorId(0)), Activity::Guarding);
-        assert!(owner.guard.active);
-        assert_eq!(owner.reaction.protection, Protection::default());
-
-        assert_eq!(owner.position, [before[0], before[1], before[2] + 4.]);
-        assert!(owner.movement.forward < 4.);
-        battle.step(guard()).unwrap();
-        assert!(battle.actors[0].guard.active);
-        battle.step(BattleInput::default()).unwrap();
-        assert_eq!(battle.activity(ActorId(0)), Activity::Idle);
+commands! {
+    taunt_cancel_activates_guard_and_advances_movement_once(
+        b[PLAYER] = controlled(true, mode); mode in [Control::Manual, Control::SemiAuto]
+    ) {
+        {
+            b.actors[PLAYER].equip_ex([Ex::TauntGuard]);
+            enter(b);
+            let owner = &mut b.actors[PLAYER];
+            owner.movement.direction = [0., 0., 1.];
+            owner.movement.forward = 4.;
+            let before = owner.position;
+        }
+        guard() [p] -> frame => [
+            no_award(b, &frame), b.activity(PLAYER) => Guarding, p.guard.active,
+            p.reaction.protection => Protection::default(),
+            p.position => [before[0], before[1], before[2] + 4.], p.movement.forward < 4.,
+        ];
+        guard() [p] => [p.guard.active];
+        Tick => [b.activity(PLAYER) => Idle];
     }
-}
 
-#[test]
-fn taunt_cancel_uses_guard_hold_only_and_requires_live_trait() {
-    for enabled in [false, true] {
-        for held in [false, true] {
-            let mut battle = controlled(enabled, Control::Manual);
-            enter(&mut battle);
-            let tp = battle.actors[0].tp;
+    taunt_cancel_uses_guard_hold_only_and_requires_live_trait(
+        b[PLAYER] = controlled(enabled, Control::Manual);
+        (enabled, held) in [(false, false), (false, true), (true, false), (true, true)]
+    ) {
+        {
+            enter(b);
+            let tp = b.actors[PLAYER].tp;
             let mut buttons = guard();
             let input = &mut buttons.controllers[0];
             input.guard.held = held;
@@ -85,75 +70,45 @@ fn taunt_cancel_uses_guard_hold_only_and_requires_live_trait() {
             input.taunt.pressed = true;
             input.horizontal_pressed = -1;
             input.stick = [-70, 70];
-            let frame = battle.step(buttons).unwrap();
-            no_award(&battle, &frame.cues);
-            assert_eq!(
-                battle.activity(ActorId(0)),
-                if enabled && held {
-                    Activity::Guarding
-                } else {
-                    Activity::Taunting
-                }
-            );
-            assert_eq!(battle.actors[0].guard.active, enabled && held);
-            assert_eq!(battle.actors[0].tp, tp);
         }
+        buttons [p] -> frame => [
+            no_award(b, &frame), b.activity(PLAYER) => if enabled && held { Guarding } else { Taunting },
+            p.guard.active => (enabled && held), p.tp => tp,
+        ];
     }
-}
 
-#[test]
-fn taunt_cancel_blocks_contact_immediately_without_preventing_lethal_damage() {
-    for hp in [50, 1] {
-        let mut battle = controlled(true, Control::Manual);
-        battle.actors[0].equipment.taunt_guard = true;
-        enter(&mut battle);
-        battle.step(guard()).unwrap();
-        assert!(battle.actors[0].guard.active);
-        battle.actors[0].hp = hp;
-        battle.actors[0].guard.reduction = 50;
-        battle.actors[0].guard.break_pressure = 31;
-        battle.actors[0].facing_direction = [1., 0., 0.];
-        battle.actors[1].facing_direction = [-1., 0., 0.];
-        let (result, _) = contact(
-            &mut battle,
-            HitRule {
-                power: Power::Fixed(9),
-                reaction: ReactionRule {
-                    hitstun: 5,
-                    ..Default::default()
-                },
-                ..crate::tests::hit()
-            },
-        );
-        assert_eq!(result.protection, HitProtection::None);
-        assert_eq!(result.amount, 4);
-        if hp > result.amount {
-            assert!(matches!(result.guard, GuardResult::Blocked { .. }));
+    taunt_cancel_blocks_contact_immediately_without_preventing_lethal_damage(
+        b[PLAYER] = controlled(true, Control::Manual); hp in [50, 1]
+    ) {
+        {
+            b.actors[PLAYER].equip_ex([Ex::TauntGuard]);
+            enter(b);
         }
-        assert_eq!(result.hp_change, -hp.min(4));
-        assert_eq!(
-            battle.activity(ActorId(0)),
-            if hp == 1 {
-                Activity::Defeated
-            } else {
-                Activity::Guarding
-            }
-        );
-        assert_eq!(battle.unison_gauge(), 0);
+        guard() [p] => [p.guard.active];
+        {
+            b.actors[PLAYER].hp = hp;
+            b.actors[PLAYER].guard.reduction = 50;
+            b.actors[PLAYER].guard.break_pressure = 31;
+            b.actors[PLAYER].facing_direction = [1., 0., 0.];
+            b.actors[1].facing_direction = [-1., 0., 0.];
+            let mut rule = crate::tests::fixed_hit(9);
+            rule.hitstun = 5;
+            let hit = contact(b, rule);
+        } => [
+            hit.protection => HitProtection::None, hit.amount => 4,
+            hp <= hit.amount || matches!(hit.guard, GuardResult::Blocked { .. }),
+            hit.hp_change => -hp.min(4), b.unison_gauge() => 0,
+            b.activity(PLAYER) => if hp == 1 { Defeated } else { Guarding },
+        ];
     }
-}
 
-#[test]
-fn escape_cancels_taunt_without_awarding_gauge_or_entering_guard() {
-    let mut battle = controlled(true, Control::Manual);
-    enter(&mut battle);
-    battle.recognize_escape(true).unwrap();
-    assert_eq!(
-        battle.recognize_result(),
-        Some(crate::BattleResult::Escaped)
-    );
-    let frame = battle.step(guard()).unwrap();
-    no_award(&battle, &frame.cues);
-    assert_eq!(battle.activity(ActorId(0)), Activity::Escaping);
-    assert!(!battle.actors[0].guard.active);
+    escape_cancels_taunt_without_awarding_gauge_or_entering_guard(
+        b[PLAYER] = controlled(true, Control::Manual)
+    ) {
+        {
+            enter(b);
+            b.recognize_escape(true)?;
+        } => [b.recognize_result() => Some(crate::BattleResult::Escaped)];
+        guard() [p] -> frame => [no_award(b, &frame), b.activity(PLAYER) => Escaping, !p.guard.active];
+    }
 }

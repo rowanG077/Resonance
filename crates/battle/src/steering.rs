@@ -1,6 +1,10 @@
 //! Automatic obstacle detours and circular arena boundaries.
-use crate::{Actor, ActorId, Battle, BattleResult, Control, PreparedBattle, Side, distance};
-use anyhow::{Result, ensure};
+use crate::prelude::*;
+use crate::{
+    BattleResult,
+    Control::{Auto, Enemy, Manual, SemiAuto},
+    distance::{self, planar_delta, planar_direction, planar_gap},
+};
 
 mod recovery_position;
 mod recovery_return;
@@ -61,13 +65,6 @@ impl Steering {
     }
 }
 
-impl PreparedBattle {
-    pub fn with_arena_boundary(mut self) -> Self {
-        self.resources.arena_boundary = true;
-        self
-    }
-}
-
 impl Battle {
     /// Admission chooses a stable side around obstacles near the arena edge.
     pub(crate) fn begin_approach_steering(
@@ -75,13 +72,12 @@ impl Battle {
         owner: ActorId,
         target: ActorId,
     ) -> Result<()> {
-        let actor = self.actor(owner)?;
-        let target = self.actor(target)?;
-        let side = approach_side(actor, target.position);
-        if actor.control != Control::Enemy {
-            self.actors[owner.index()].movement.steering.home = self.actors[owner.index()].position;
+        let side = approach_side(self.actor(owner)?, self.actor(target)?.position);
+        let actor = &mut self.actors[owner];
+        if actor.control != Enemy {
+            actor.movement.steering.home = actor.position;
         }
-        self.actors[owner.index()].movement.steering.side = side;
+        actor.movement.steering.side = side;
         Ok(())
     }
 
@@ -102,61 +98,83 @@ impl Battle {
         target: Option<ActorId>,
     ) -> Result<[f32; 3]> {
         let actor = self.actor(owner)?;
-        ensure!(
-            destination.iter().all(|v| v.is_finite()),
-            "invalid steering destination"
-        );
-        if actor.control == Control::Manual {
-            return Ok(destination);
-        }
-        let mut destination = destination;
-        // The controller revisits the first obstructing actor in roster order.
-        // Bound cyclic detours even when successive waypoints remain obstructed.
-        for _ in 0..MAX_DETOUR_VISITS {
-            let delta = [
-                destination[0] - actor.position[0],
-                0.,
-                destination[2] - actor.position[2],
-            ];
-            let length = planar_length(delta);
-            if length <= f32::EPSILON {
-                break;
-            }
-            let direction = delta.map(|value| value / length);
+        destination
+            .iter()
+            .all(|v| v.is_finite())
+            .require("invalid steering destination")?;
+        Ok(if actor.control == Manual {
+            destination
+        } else {
+            self.route(owner, destination, target, false)
+        })
+    }
+
+    /// Revisit the first obstruction at every waypoint. Attacks visit the party
+    /// first, while recovery uses roster order and retains the movement direction
+    /// near home. Each controller has its own bound on cyclic detours.
+    fn route(
+        &self,
+        owner: ActorId,
+        mut goal: [f32; 3],
+        target: Option<ActorId>,
+        returning: bool,
+    ) -> [f32; 3] {
+        let actor = &self.actors[owner];
+        let visits = if returning {
+            self.actors.len()
+        } else {
+            MAX_DETOUR_VISITS
+        };
+        for _ in 0..visits {
+            let direction = if returning {
+                planar_direction(goal, actor.position, actor.movement.direction)
+            } else {
+                let delta = planar_delta(goal, actor.position);
+                let length = planar_length(delta);
+                if length <= f32::EPSILON {
+                    break;
+                }
+                delta.map(|v| v / length)
+            };
             let normal = [-direction[2], 0., direction[0]];
-            let detour = [Side::Party, Side::Enemy].into_iter().find_map(|side| {
-                self.actors
-                    .iter()
-                    .enumerate()
-                    .find_map(|(index, obstacle)| {
-                        if obstacle.side != side
-                            || index == owner.index()
-                            || target.is_some_and(|id| id.index() == index)
-                            || actor.control == Control::SemiAuto && actor.side == obstacle.side
-                        {
-                            return None;
-                        }
-                        detour_destination(actor, obstacle, destination, normal)
-                    })
-            });
-            let Some(detour) = detour else {
+            let detour = |side: Option<Side>| {
+                self.actor_ids().find_map(|id| {
+                    let other = &self.actors[id];
+                    if id == owner
+                        || Some(id) == target
+                        || side.is_some_and(|s| {
+                            other.side != s || actor.control == SemiAuto && actor.side == s
+                        })
+                    {
+                        return None;
+                    }
+                    detour_destination(actor, other, goal, normal)
+                })
+            };
+            let waypoint = if returning {
+                detour(None)
+            } else {
+                detour(Some(Side::Party)).or_else(|| detour(Some(Side::Enemy)))
+            };
+            let Some(next) = waypoint else {
                 break;
             };
-            destination = detour;
+            goal = next;
         }
-        Ok(destination)
+        goal
     }
 
     /// Apply floor and arena constraints. Placements without a previous
     /// position always slide when outside the arena.
-    pub(crate) fn constrain_actor(&mut self, index: usize, previous: Option<[f32; 3]>) {
-        crate::movement::floor(&mut self.actors[index]);
-        self.actors[index].movement.steering.contact = ArenaContact::None;
-        let actor = &self.actors[index];
-        if !self.prepared.arena_boundary
+    pub(crate) fn constrain_actor(&mut self, id: ActorId, previous: Option<[f32; 3]>) {
+        let actor = &mut self.actors[id];
+        crate::movement::floor(actor);
+        let steering = &mut actor.movement.steering;
+        steering.contact = ArenaContact::None;
+        if !self.settings.arena_boundary
             || self.terminal.result == Some(BattleResult::Escaped)
-            || actor.movement.steering.unrestricted_arena
-            || actor.movement.steering.leaving_arena
+            || steering.unrestricted_arena
+            || steering.leaving_arena
         {
             return;
         }
@@ -170,8 +188,8 @@ impl Battle {
         if length <= radius {
             return;
         }
-        let previous = previous.filter(|_| self.blocks_arena_slide(index));
-        let actor = &mut self.actors[index];
+        let previous = previous.filter(|_| self.blocks_arena_slide(id));
+        let actor = &mut self.actors[id];
         if let Some(previous) = previous {
             actor.position[0] = previous[0];
             actor.position[2] = previous[2];
@@ -188,8 +206,8 @@ impl Battle {
         }
     }
 
-    fn blocks_arena_slide(&self, index: usize) -> bool {
-        let actor = &self.actors[index];
+    fn blocks_arena_slide(&self, id: ActorId) -> bool {
+        let actor = &self.actors[id];
         if actor.airborne() {
             return true;
         }
@@ -199,18 +217,11 @@ impl Battle {
         let Some(target) = self.target(leader) else {
             return false;
         };
-        if target.index() == index {
-            return true;
+        if target == id || leader != id {
+            return target == id;
         }
-        if leader.index() != index {
-            return false;
-        }
-        let target = self.actors[target.index()].position;
-        let direction = distance::normalize([
-            target[0] - actor.position[0],
-            0.,
-            target[2] - actor.position[2],
-        ]);
+        let position = self.actors[target].position;
+        let direction = distance::normalize(planar_delta(position, actor.position));
         let line_distance = actor.position[0] * direction[2] - actor.position[2] * direction[0];
         line_distance.abs() < ARENA_TARGET_LINE_LIMIT
     }
@@ -230,11 +241,7 @@ fn detour_destination(
     {
         return None;
     }
-    let relative = [
-        obstacle.position[0] - actor.position[0],
-        0.,
-        obstacle.position[2] - actor.position[2],
-    ];
+    let relative = planar_delta(obstacle.position, actor.position);
     let across = distance::dot(relative, normal);
     let in_bounds = [0, 2].into_iter().all(|axis| {
         (actor.position[axis].min(destination[axis]) - DETOUR_MARGIN
@@ -272,8 +279,17 @@ fn approach_side(actor: &Actor, target: [f32; 3]) -> DetourSide {
     }
 }
 
-fn planar_length(position: [f32; 3]) -> f32 {
-    distance::length([position[0], 0., position[2]])
+fn planar_length([x, _, z]: [f32; 3]) -> f32 {
+    distance::length([x, 0., z])
+}
+fn clamp_arena([x, _, z]: [f32; 3], radius: f32) -> [f32; 3] {
+    let point = [x, 0., z];
+    let len = planar_length(point);
+    if len > radius {
+        point.map(|v| v * radius / len)
+    } else {
+        point
+    }
 }
 
 #[cfg(test)]

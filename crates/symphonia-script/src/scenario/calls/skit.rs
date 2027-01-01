@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     NativeCall, Op,
-    message::{Expression, Message, Token},
+    message::{Message, Token},
     scenario,
     semantics::NativeProcedure,
 };
@@ -17,20 +17,6 @@ pub(super) struct Effects {
     pub calls: BTreeMap<u32, Writes>,
     subroutines: BTreeMap<u32, Option<Writes>>,
     pub entries: BTreeMap<u32, Memory>,
-}
-fn pure(expression: &Expression) -> bool {
-    match expression {
-        Expression::Constant(_) | Expression::State { .. } => true,
-        Expression::Calculate {
-            operator,
-            arguments,
-        } => {
-            crate::semantics::calculator(*operator).is_some_and(|spec| !spec.writes_reference)
-                && arguments.iter().all(pure)
-        }
-        // Even a read-only host query writes the VM return cache.
-        Expression::Call { .. } => false,
-    }
 }
 fn message_effect(op: u8, args: &[Option<i32>], messages: &[Message]) -> Option<Writes> {
     let positions: &[usize] = match op {
@@ -48,7 +34,7 @@ fn message_effect(op: u8, args: &[Option<i32>], messages: &[Message]) -> Option<
                 .and_then(|id| messages.get(id))
                 .is_some_and(|message| {
                     message.tokens.iter().all(|token| match token {
-                        Token::Control { expression, .. } => pure(expression),
+                        Token::Control { expression, .. } => expression.pure(),
                         _ => true,
                     })
                 })
@@ -57,58 +43,64 @@ fn message_effect(op: u8, args: &[Option<i32>], messages: &[Message]) -> Option<
 }
 
 impl Effects {
-    pub fn read(
-        analysis: &scenario::Analysis,
-        messages: &[Message],
-        blocks: &[scenario::BasicBlock],
-    ) -> Result<Self, Error> {
-        let blocks: BTreeMap<_, _> = blocks.iter().map(|block| (block.start_pc, block)).collect();
+    pub fn read(analysis: &scenario::Analysis, messages: &[Message]) -> Result<Self, Error> {
         // No inferred memory value can establish a child target or message index.
         // Only the existing value/argument evaluator and literal expression copies do.
-        let mut arguments = BTreeMap::new();
-        for block in blocks.values() {
-            let mut state = Expressions::default();
-            for &pc in &block.instruction_pcs {
-                state.forget(None);
-                let op = analysis.instructions[&pc].operation()?;
-                if let Op::Native(opcode) = op
-                    && let Some(signature) = NativeProcedure::get(opcode)
-                    && let Some(args) = state.arguments(signature.arguments.len())
-                {
-                    arguments.insert(pc, args);
-                }
-                state.step(op);
-            }
-        }
         let mut calls = BTreeMap::new();
         let mut spawns = BTreeMap::new();
-        for &pc in analysis.instructions.keys() {
-            let Op::Native(op) = analysis.instructions[&pc].operation()? else {
-                continue;
-            };
-            if let Some(writes) = arguments
-                .get(&pc)
-                .and_then(|args| message_effect(op, args, messages))
-            {
-                calls.insert(pc, writes);
+        let mut yields = Vec::new();
+        let mut helpers = Vec::new();
+        let mut state = Expressions::default();
+        let mut active = false;
+        for instruction in analysis.instructions() {
+            let pc = instruction.pc;
+            if analysis.is_head(pc) {
+                state = Expressions::default();
+                active = true;
             }
-            if op == NativeCall::SpawnEvent as u8 {
-                spawns.insert(
-                    pc,
-                    arguments
-                        .get(&pc)
-                        .and_then(|args| args.first())
+            // Retained instructions outside the executable blocks still count
+            // as potential effects, with no established argument stack.
+            state.forget(None);
+            let op = instruction.operation()?;
+            if let Op::Call(target) = op {
+                helpers.push((pc, target));
+            }
+            if let Op::Native(opcode) = op {
+                let args = NativeProcedure::get(opcode)
+                    .filter(|_| active)
+                    .and_then(|signature| state.arguments(signature.arguments.len()));
+                if let Some(writes) = args
+                    .as_deref()
+                    .and_then(|args| message_effect(opcode, args, messages))
+                {
+                    calls.insert(pc, writes);
+                }
+                if opcode == NativeCall::YieldCommand as u8 {
+                    yields.push(pc);
+                }
+                if opcode == NativeCall::SpawnEvent as u8 {
+                    let key = args
+                        .as_ref()
+                        .and_then(|v| v.first())
                         .copied()
                         .flatten()
-                        .and_then(|key| u32::try_from(key).ok())
-                        .map(|key| {
+                        .and_then(|k| u32::try_from(k).ok());
+                    spawns.insert(
+                        pc,
+                        key.map(|key| {
                             analysis
                                 .records
                                 .iter()
-                                .find(|r| r.kind == 2 && r.key == key && r.active())
+                                .find(|r| r.kind == 2 && r.key == key)
                                 .map(|r| r.pc)
                         }),
-                );
+                    );
+                }
+            }
+            if active {
+                state.step(op);
+                active = instruction.falls_through()
+                    && analysis.instruction(instruction.end_pc()).is_some();
             }
         }
         let summarize = |entry: u32| -> Option<Writes> {
@@ -119,13 +111,14 @@ impl Effects {
                 if !visited.insert(entry) {
                     continue;
                 }
-                let block = blocks.get(&entry)?;
-                pending.extend(&block.successors);
+                let mut last = None;
                 let mut state = Expressions::default();
-                for &pc in &block.instruction_pcs {
+                for i in analysis.block(entry) {
+                    last = Some(i);
+                    let pc = i.pc;
                     // Address proofs cannot depend on values another task may change.
                     state.forget(None);
-                    let op = analysis.instructions[&pc].operation().ok()?;
+                    let op = i.operation().ok()?;
                     let empty = Writes::new();
                     let effect = match op {
                         Op::Jump(_) | Op::Call(_) | Op::BranchFalse(_) | Op::Return | Op::End => {
@@ -144,6 +137,7 @@ impl Effects {
                     };
                     state.step_with_effects(op, effect);
                 }
+                pending.extend(analysis.block_exits(last?));
                 writes.extend(state.writes()?);
             }
             Some(writes)
@@ -166,25 +160,13 @@ impl Effects {
                 None => shared = None,
             }
         }
-        let subroutines = analysis
-            .instructions
-            .keys()
-            .filter_map(|&pc| {
-                let Op::Call(target) = analysis.instructions[&pc].operation().ok()? else {
-                    return None;
-                };
-                Some((pc, summarize(target)))
-            })
+        let subroutines = helpers
+            .into_iter()
+            .map(|(pc, target)| (pc, summarize(target)))
             .collect();
         calls.extend(known);
         if shared.is_some() {
-            for &pc in analysis.instructions.keys() {
-                if analysis.instructions[&pc].operation()?
-                    == Op::Native(NativeCall::YieldCommand as u8)
-                {
-                    calls.insert(pc, Writes::new());
-                }
-            }
+            calls.extend(yields.into_iter().map(|pc| (pc, Writes::new())))
         }
         let mut result = Self {
             shared,
@@ -192,52 +174,15 @@ impl Effects {
             subroutines,
             entries: BTreeMap::new(),
         };
-        result.entries = result.memory_entries(analysis, &blocks)?;
-        Ok(result)
-    }
-
-    fn memory_entries(
-        &self,
-        analysis: &scenario::Analysis,
-        blocks: &BTreeMap<u32, &scenario::BasicBlock>,
-    ) -> Result<BTreeMap<u32, Memory>, Error> {
-        let mut outgoing = BTreeMap::<u32, Memory>::new();
-        let mut entries = BTreeMap::new();
-        let mut pending = analysis.roots.clone();
-        while let Some(pc) = pending.pop_first() {
-            let Some(block) = blocks.get(&pc) else {
-                continue;
-            };
-            let mut parents = blocks
-                .values()
-                .filter(|parent| parent.successors.contains(&pc))
-                .filter_map(|parent| outgoing.get(&parent.start_pc));
-            let mut memory = if analysis.roots.contains(&pc) {
-                BTreeMap::new() // Every event can start independently with unknown memory.
-            } else if let Some(first) = parents.next() {
-                first.clone()
-            } else {
-                continue;
-            };
-            for parent in parents {
-                memory.retain(|address, value| parent.get(address) == Some(value));
-            }
-            if entries.get(&pc) == Some(&memory) && outgoing.contains_key(&pc) {
-                continue;
-            }
-            entries.insert(pc, memory.clone());
-            // Stacks are deliberately not inferred across a control-flow edge.
+        result.entries = analysis.memory_entries(|block, memory| {
             let mut state = Expressions::with_memory(memory);
-            for &pc in &block.instruction_pcs {
-                self.step(&mut state, analysis.instructions[&pc].operation()?, pc);
+            for i in block {
+                let pc = i.pc;
+                result.step(&mut state, i.executable(), pc);
             }
-            let memory = state.memory().clone();
-            if outgoing.get(&pc) != Some(&memory) {
-                outgoing.insert(pc, memory);
-                pending.extend(&block.successors);
-            }
-        }
-        Ok(entries)
+            state.into_memory()
+        });
+        Ok(result)
     }
 
     pub fn step(&self, state: &mut Expressions, op: Op, pc: u32) {

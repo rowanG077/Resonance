@@ -1,12 +1,5 @@
 //! Battle controls reference an ordinary named font and owned artwork.
 use super::*;
-use crate::{
-    diagnostics::Diagnostics,
-    library::Snapshot,
-    preparation::{ASSET_LIMIT, JSON_LIMIT},
-};
-use anyhow::Context;
-use std::sync::Arc;
 
 pub const PATH: &str = "ui/battle/battle.jsonc";
 pub const FONT: &str = "fonts/battle/font.jsonc";
@@ -16,15 +9,15 @@ pub fn read(
     diagnostics: &Diagnostics,
 ) -> Result<Art> {
     let bytes = read(PATH)?;
-    ensure!(bytes.len() <= JSON_LIMIT, "battle UI exceeds size limit");
+    (bytes.len() <= JSON_LIMIT).require("battle UI exceeds size limit")?;
     let definition =
         Art::<String>::decode_fields(&bytes, diagnostics).with_context(|| PATH.to_owned())?;
-    crate::library::validate_path(&definition.font)?;
-    let bytes = read(&definition.font)?;
-    ensure!(bytes.len() <= JSON_LIMIT, "battle font exceeds size limit");
-    let font: BitmapFont =
-        serde_json::from_slice(&bytes).with_context(|| definition.font.clone())?;
-    let mut art = definition.with_font(font);
+    let mut art: Art = definition.try_map(|path| {
+        crate::library::validate_path(&path)?;
+        let bytes = read(&path)?;
+        (bytes.len() <= JSON_LIMIT).require("battle font exceeds size limit")?;
+        serde_json::from_slice(&bytes).with_context(|| path)
+    })?;
     let mut seen = std::collections::BTreeSet::new();
     for image in art.required_images() {
         if seen.insert(&image.path) {
@@ -61,10 +54,7 @@ pub fn capture_notice_portrait(
     image: &UiTexture,
     index: usize,
 ) -> Result<HudImage> {
-    ensure!(
-        (image.width, image.height) == (40, 32),
-        "invalid notice portrait"
-    );
+    ((image.width, image.height) == (40, 32)).require("invalid notice portrait")?;
     crate::ui_art::prepare_image(image, |path| snapshot.read(path, ASSET_LIMIT))?;
     let [x, y, width, _] = HudRegions::notice_face(index);
     Ok(HudImage {
@@ -73,22 +63,13 @@ pub fn capture_notice_portrait(
     })
 }
 
-pub fn capture(
-    snapshot: &mut Snapshot,
-    diagnostics: &Diagnostics,
-    cancelled: &impl Fn() -> bool,
-) -> Result<Art> {
-    let result = read(
-        &mut |path| {
-            ensure!(!cancelled(), "battle UI preparation cancelled");
-            snapshot.read(path, ASSET_LIMIT)
-        },
-        diagnostics,
-    );
+pub fn capture(snapshot: &mut Snapshot) -> Result<Art> {
+    let policy = snapshot.diagnostics.clone();
+    let result = read(&mut |path| snapshot.read(path, ASSET_LIMIT), &policy);
     // Optional portraits must never swallow cancellation.
-    ensure!(!cancelled(), "battle UI preparation cancelled");
+    snapshot.check()?;
     let art = result?;
     snapshot.read(&art.font.texture, ASSET_LIMIT)?;
-    ensure!(!cancelled(), "battle UI preparation cancelled");
+    snapshot.check()?;
     Ok(art)
 }
