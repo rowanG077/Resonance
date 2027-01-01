@@ -69,6 +69,8 @@ fn customize_renders_modded_labels_dropdown_and_confirmation() -> Result<()> {
     );
     menu.customize.draft.text_language = "custom".into();
     menu.customize.draft.audio_language = "japanese".into();
+    menu.customize.draft.battle_voiceover = false;
+    menu.customize.draft.event_voiceover = false;
     for row in 0..=AUDIO_LANGUAGE_OPTION {
         select(&mut menu, row, 0);
         let first = row.saturating_sub(VISIBLE_OPTIONS - 1);

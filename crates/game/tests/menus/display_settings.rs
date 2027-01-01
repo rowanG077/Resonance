@@ -175,6 +175,7 @@ fn desktop_menu_edits_restore_reset_and_exit_with_committed_choices() -> Result<
     data.defaults.audio_language = "japanese".into();
     let original = CustomizeSettings {
         resolution: [1279, 719],
+        battle_voiceover: false,
         ..Default::default()
     };
     let mut menu = Menu::title_customize(original.clone(), data.clone())?;
@@ -219,6 +220,8 @@ fn desktop_menu_edits_restore_reset_and_exit_with_committed_choices() -> Result<
         [] menu.customize.draft.audio_language => "english";
         [Down, Right] menu.customize.draft.audio_language => "japanese";
         [] menu.customize.audio_language_label() => "Japanese";
+        [] !menu.customize.draft.battle_voiceover;
+        [] menu.customize.draft.event_voiceover;
         [] menu.customize.draft.text_language => "dutch";
         [Reset(false)] menu.customize.draft => original;
         [Keep, Reset(true)] menu.customize.draft => data.validated_defaults()?;

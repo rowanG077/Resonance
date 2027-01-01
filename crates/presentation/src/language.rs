@@ -687,6 +687,12 @@ fn switch_language_preserves_active_field_and_menu() -> Result<()> {
     use resonance_game::menu::{Menu, Page};
     let root = crate::test_support::installed_assets()?;
     let custom = crate::test_support::Overlay::new()?;
+    // The village has no spoken lines. Borrow the first classroom line so
+    // the same field and the same mixer can exercise both dubs.
+    custom.write(
+        "fields/iselia-0332/field.patch.jsonc",
+        r#"{"audio":{"speech":["audio/sounds/speech/sce-001-009/line-0000"]}}"#,
+    )?;
     use crate::test_support::{TestApp, observe};
     use bevy::image::{ImageFilterMode, ImageSampler};
     use resonance_formats::ktx2::encode_rgba8;
@@ -832,9 +838,30 @@ fn switch_language_preserves_active_field_and_menu() -> Result<()> {
     });
     let data = resonance_content::session::SessionData::prepare(&library, &default())?;
     let mut saved = crate::test_support::field_checkpoint(&data)?;
-    saved.progress.party.settings.preferences.text_language = "french".into();
-    saved.progress.party.settings.preferences.audio_language = "japanese".into();
+    let settings = &mut saved.progress.party.settings.preferences;
+    settings.text_language = "french".into();
+    settings.audio_language = "japanese".into();
+    settings.volumes.music = 0;
+    settings.volumes.effects = 0;
     let mut session = Session::start(&library, Some(&saved))?;
+    let mut playback =
+        field_audio::validation::Playback::new(session.audio_assets().clone(), session.field_mut());
+    world.insert_resource(playback.control());
+    let mut spoken_line = |world: &mut World| -> Result<_> {
+        let line = symphonia_constants::VoiceArchiveReference::EventScenes001Through009.raw();
+        world
+            .resource_mut::<Session>()
+            .events
+            .world
+            .audio_commands
+            .push(resonance_events::AudioCommand::voice(line));
+        assert!(field_audio::prepare_handoff(world)?);
+        let pcm = (0..resonance_audio::SOURCE_RATE / 2)
+            .map(|_| playback.next_output_frame().context("voice mixer stopped"))
+            .collect::<Result<Vec<_>>>()?;
+        assert!(pcm.iter().flatten().any(|sample| sample.abs() > 0.01));
+        Ok(pcm)
+    };
     let files = session.files();
     world
         .resource::<loading::Resident>()
@@ -898,6 +925,7 @@ fn switch_language_preserves_active_field_and_menu() -> Result<()> {
     let service = session.events.field_scripts()?.memory_tutorial.clone();
     let owner = service.start(&mut session.events, &[])?;
     world.insert_resource(session);
+    let english_voice = spoken_line(world)?;
     crate::config::update(world);
     update(world);
     assert!(!world.contains_resource::<Pending>());
@@ -944,6 +972,7 @@ fn switch_language_preserves_active_field_and_menu() -> Result<()> {
         );
     };
     finish(&mut app);
+    assert!(english_voice != spoken_line(app.world_mut())?);
     let french = app.asset(&actor).layout();
     let selected = app.asset(&blade_handle).layout();
     assert_ne!(height(&original_blade), height(&selected));
@@ -1059,6 +1088,7 @@ fn switch_language_preserves_active_field_and_menu() -> Result<()> {
     let reverse = prepare(world, active, "english".into(), "english".into())?;
     world.insert_resource(Pending::new(reverse));
     finish(&mut app);
+    assert!(english_voice == spoken_line(app.world_mut())?);
     assert!(app.read_resource::<EquipmentCache>().is_empty());
     let restored = EquipmentCache::instantiate_blade(&mut app)?;
     assert_eq!(height(&restored), height(&original_blade));

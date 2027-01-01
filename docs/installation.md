@@ -127,7 +127,12 @@ the mod replaces its contents and leaves the Steam library and saves intact.
 
 In **Customize**, set **Text Language** for dialogue, menus and artwork
 (English, French, Spanish, German or Italian). Set **Audio Language** for
-voices and movies (English or Japanese). Close Customize to save your choices.
+voices and movies (English or Japanese). Close Customize to apply and save
+your choices. No restart is required.
+
+If voices are missing, check **Battle Voiceover** for combat and **Event
+Voiceover** for story scenes. Each switch can mute its channel even at full
+volume. Changing the audio language preserves both switches.
 
 ## Play
 

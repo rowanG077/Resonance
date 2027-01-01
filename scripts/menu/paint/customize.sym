@@ -241,6 +241,17 @@ fn level(value: i32) -> Text {
     }
     return digits;
 }
+// A voice switch can mute a channel even at maximum volume. Return the
+// corresponding Customize row so the language panel names the right switch.
+fn muted_voice(channel: i32, flags: customize::Switches) -> i32 {
+    if channel == 2 && !flags.event_voiceover {
+        return 8;
+    }
+    if channel == 4 && !flags.battle_voiceover {
+        return 7;
+    }
+    return - 1;
+}
 fn volume(audio: Options, cursor: Cursor, channel: i32, bottom: i32) -> Cursor {
     let mut at = cursor;
     for i in 0 .. Channels {
@@ -255,6 +266,9 @@ fn volume(audio: Options, cursor: Cursor, channel: i32, bottom: i32) -> Cursor {
         paint::quad(paint::Area::Rect(367.0, f32(y) + 4.5, 129.0, 9.0), paint::Brush::Solid(0.0, 0.0, 0.0, 1.0), 0.0);
         paint::quad(paint::Area::Rect(368.0, f32(y) + 5.5, f32(value), 7.0), paint::Brush::Solid(0.5, 0.5, 0.5, 1.0), 0.0);
         layout::text(level(value), 500, y, 16, 18, White);
+        if muted_voice(i, audio.flags) >= 0 {
+            layout::fitted(view::label(captions::OptionsOff), 552, y, 16, 18, 56, Gold);
+        }
     }
     let y = 310 + Channels * 20;
     let stereo = view::label(captions::OptionsStereo);
@@ -380,6 +394,17 @@ fn preview(list: Options, bottom: i32, cursor: Cursor, opacity: i32, color: [i32
         layout::fitted(help, 32, 316, 20, 24, 576, White);
     } else {
         layout::fitted(setting.description, 32, 316, 20, 24, 576, White);
+        if customize_state::option(row, list.languages) == AudioLanguage {
+            let mut y = 374;
+            for i in 0 .. Channels {
+                let id = muted_voice(i, list.flags);
+                if id >= 0 {
+                    let label = suffix(customize::option(id).name, view::label(captions::OptionsOff));
+                    layout::fitted(label, 32, y, 18, 22, 576, Gold);
+                    y += 24;
+                }
+            }
+        }
     }
     return cursor;
 }
