@@ -61,6 +61,20 @@ fn hit_recoil(b: &mut Battle, delay: u8, launch: bool) {
 }
 
 commands! {
+    breakfall_after_free_run_restores_aerial_guard(b[PLAYER] = recovery_battle(SemiAuto)) {
+        {
+            b.actors[PLAYER].equip_ex([Ex::AerialGuard]);
+            b.actors[PLAYER].guard.auto_chance = 100;
+            b.play(crate::tests::free_run(PLAYER, [0, 70]))?;
+            hit(b, 0);
+        }
+        guard(true), Tick [p] => [b.activity(PLAYER) => Jumping, p.airborne()];
+        {
+            let mut follow_up = crate::tests::fixed_hit(9);
+            follow_up.unbreakable_guard = true;
+        } => [incoming_hit(b, ActionId(100), follow_up).blocked()];
+    }
+
     fresh_guard_breakfall_preserves_impulse_pause_and_landing_recovery(
         b[PLAYER] = recovery_battle(Manual)
     ) {

@@ -2,7 +2,7 @@
 use crate::input::{ArteResolution, ArteRoster, PhysicalState, resolve_arte_bindings};
 use Action::{
     Alternate, Cancel, Confirm, Menu, Next, OrderCancel, OrderLeft, OrderRight, OrderUp, Previous,
-    Skit, Start,
+    Skit, Start, Walk,
 };
 use bevy::prelude::*;
 use resonance_battle::ControllerPort;
@@ -195,7 +195,7 @@ impl ControllerSample {
     fn actions() -> impl Iterator<Item = Action> {
         Action::BATTLE
             .into_iter()
-            .chain([OrderLeft, OrderRight, OrderCancel, OrderUp, Start])
+            .chain([OrderLeft, OrderRight, OrderCancel, OrderUp, Start, Walk])
     }
     fn physical(physical: &PhysicalState, map: &Keymap) -> Self {
         let mut sample = Self {
@@ -282,6 +282,7 @@ impl ControllerSample {
         if actor.control != Control::Auto {
             return Some(ControlInput {
                 stick: self.stick,
+                free_run: self[Walk].held,
                 horizontal_pressed: self.directions[0].pressed,
                 vertical_pressed: self.directions[1].pressed,
                 attack: self[Confirm],
@@ -609,6 +610,7 @@ impl Controls {
             Action::MoveRight,
             Action::MoveDown,
             Action::MoveUp,
+            Walk,
         ] {
             for input in map.get(action) {
                 filtered.restore_input(&physical, input);
@@ -1105,6 +1107,39 @@ mod tests {
     }
 
     #[test]
+    fn free_run_follows_the_held_walk_binding_on_the_players_port() {
+        let mut route = Routing::new([]);
+        let first = route.leader([Press(ShiftLeft), Press(KeyW)]);
+        observe!(first.free_run, first.stick => [0, 70], route.leader([]).free_run);
+        assert!(!route.leader([Release(ShiftLeft)]).free_run);
+        route.map.assign(Walk, key("KeyT"));
+        assert!(!route.leader([Press(ShiftLeft)]).free_run);
+        assert!(route.leader([Press(KeyT)]).free_run);
+        assert!(
+            route
+                .leader([Release(KeyT), Push(GamepadButton::LeftTrigger2)])
+                .free_run
+        );
+
+        let mut route = Routing::new([binding(["ShiftLeft", "KeyV"])]);
+        let cast = route.leader([Press(ShiftLeft), Press(KeyV)]);
+        observe!(cast.free_run, cast.assigned_arte => Some(TechniqueId(0)));
+        let resumed = route.leader([Release(KeyV), Press(KeyW)]);
+        observe!(resumed.free_run, resumed.stick => [0, 70], resumed.assigned_arte => None);
+
+        let mut controls = Controls::default();
+        controls.slots[1].gather(device(Vec2::NEG_Y, Vec2::ZERO, [Walk]));
+        let actors = [actor(Two, SemiAuto), actor(One, Manual), actor(Two, Auto)];
+        let routed = inputs(&controls.sample(), &actors);
+        observe!(
+            routed.len() => 2,
+            routed[0].free_run,
+            routed[0].stick => [0, -70],
+            !routed[1].free_run,
+        );
+    }
+
+    #[test]
     fn protected_single_inputs_keep_their_normal_combat_actions() {
         use Action::{MoveRight, MoveUp};
         for (key, name, action) in [
@@ -1117,6 +1152,7 @@ mod tests {
             (Home, "Home", Start),
             (KeyD, "KeyD", MoveRight),
             (KeyW, "KeyW", MoveUp),
+            (ShiftLeft, "ShiftLeft", Walk),
             (Digit1, "Digit1", OrderLeft),
             (Digit3, "Digit3", OrderRight),
             (Digit0, "Digit0", OrderCancel),
@@ -1135,6 +1171,7 @@ mod tests {
                     Start => sample.menu().0 == Some(MenuAction::Details),
                     MoveRight => sample.stick[0] > 0,
                     MoveUp => sample.stick[1] > 0,
+                    Walk => sample[Walk].held,
                     _ => sample.order().is_some(),
                 },
                 "{action:?} lost its normal behavior"

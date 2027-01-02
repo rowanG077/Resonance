@@ -4,7 +4,7 @@ use crate::prelude::*;
 use crate::{
     ControlInput,
     action_selection::{ActionCandidate, GroundMotion, InputIntent},
-    control::{Locomotion, MOVEMENT_STICK_THRESHOLD, Turn},
+    control::{Locomotion, Turn},
     mobility::Mobility,
 };
 
@@ -91,35 +91,49 @@ impl Battle {
             };
             self.set_task(actor, ActorTask::Mobility(motion));
         } else if self.actors[actor].guard.recovery == 0
-            && (!commands
-                || !input.guard.held
-                    && (guard_hold == 0
-                        || input
-                            .stick
-                            .iter()
-                            .any(|axis| axis.unsigned_abs() >= MOVEMENT_STICK_THRESHOLD)))
+            && (!commands || !input.guard.held && (guard_hold == 0 || input.stick_active()))
         {
             self.enter_idle(actor);
         }
         Ok(())
     }
 
+    /// Stop the sideways stride before turning back to the selected opponent.
+    pub(crate) fn stop_free_run(&mut self, actor: ActorId) {
+        if self.actors[actor].movement.locomotion == Locomotion::FreeRun {
+            self.apply_locomotion(actor, Locomotion::Idle);
+        }
+    }
+
+    /// Guard, item use and the Unison windup lock the current heading.
+    pub(crate) fn finish_selector_turn(&mut self, actor: ActorId) {
+        if let Some(control) = self.controller_mut(actor)
+            && std::mem::take(&mut control.selector_turn_pending)
+        {
+            let owner = &mut self.actors[actor];
+            crate::control::snap_heading(owner, owner.facing_direction);
+        }
+    }
+
     pub(crate) fn execute_ground_command(&mut self, actor: ActorId) -> Result<()> {
         let mut intent = self.actors[actor].input;
         if !self.actors[actor].needs_landing() {
             self.advance_attack_charge(actor);
-            if intent.action.is_none() {
-                if let Some(locomotion) = intent.motion.locomotion() {
-                    if locomotion == Locomotion::Stop {
-                        intent.jump = false;
-                        intent.face_target = false;
-                        self.actors[actor].input = intent;
-                    }
-                    self.apply_locomotion(actor, locomotion);
+            if let (None, Some(locomotion)) = (intent.action, intent.motion.locomotion()) {
+                if locomotion == Locomotion::Stop {
+                    intent.jump = false;
+                    intent.face_target = false;
+                    self.actors[actor].input = intent;
                 }
-                if intent.face_target {
-                    self.refresh_selector_facing(actor, self.actors[actor].opponent());
-                }
+                self.apply_locomotion(actor, locomotion);
+            } else {
+                self.stop_free_run(actor);
+            }
+            if intent.action.is_none()
+                && intent.face_target
+                && intent.motion != GroundMotion::FreeRun
+            {
+                self.refresh_selector_facing(actor, self.actors[actor].opponent());
             }
         }
         if let Some(candidate) = intent.action {
@@ -129,6 +143,7 @@ impl Battle {
                 return Ok(());
             }
         } else if intent.motion == GroundMotion::Guard && !intent.jump {
+            self.finish_selector_turn(actor);
             self.enter_player_guard(actor);
             self.runtime[actor].control.as_mut().unwrap().guard_hold =
                 crate::guard::BLOCK_RECOVERY_TICKS;
@@ -182,10 +197,7 @@ impl Battle {
         let step = self.controls_for(actor).turn_step();
         let owner = &mut self.actors[actor];
         let direction = owner.facing_direction;
-        let finished = if normal
-            || settling
-            || matches!(intent.motion, GroundMotion::Walk | GroundMotion::Run)
-        {
+        let finished = if normal || settling || intent.motion.moving() {
             Turn::Locomotion.toward(owner, direction, step)
         } else {
             Turn::Tracking.toward(owner, direction, step)

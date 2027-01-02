@@ -100,6 +100,7 @@
     "action_camera_right": "Telecamera / Anteprima destra",
     "action_camera_down": "Telecamera / Pagina successiva",
     "action_camera_up": "Telecamera / Pagina precedente",
+    "action_walk_free_run": "Cammina / Corsa libera",
     "action_perspective": "Cambia visuale",
     "action_fullscreen": "Attiva/disattiva schermo intero",
     "action_performance_overlay": "Mostra prestazioni",

@@ -1606,6 +1606,9 @@ impl Battle {
             actor.position = position;
             actor.reaction.recoil = Default::default();
             actor.movement.airborne_action = false;
+        }
+        // Leaving Free Run aims at the opponent's restored position.
+        for id in self.actor_ids() {
             self.enter_idle(id);
         }
         Ok(std::mem::take(&mut self.cues))

@@ -52,16 +52,13 @@ impl crate::Battle {
     pub(crate) fn refresh_haste_motion(&mut self, actor: crate::ActorId, previous: f32) {
         let owner = &self.actors[actor];
         let current = owner.haste.multiplier();
-        use crate::{Activity::*, Locomotion, ModelRequest::*};
+        use crate::{Activity::*, ModelRequest::*};
         if current == previous {
             return;
         }
         match self.activity(actor) {
             Approaching | Escaping => {}
-            Idle if matches!(
-                owner.movement.locomotion,
-                Locomotion::Walk | Locomotion::Run
-            ) => {}
+            Idle if owner.movement.locomotion.moving() => {}
             _ => return,
         }
         let pending = self

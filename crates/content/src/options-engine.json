@@ -114,7 +114,7 @@
     "action_camera_right": "Camera / Preview Right",
     "action_camera_down": "Camera / Page Down",
     "action_camera_up": "Camera / Page Up",
-    "action_walk": "Walk",
+    "action_walk_free_run": "Walk / Free Run",
     "action_perspective": "Change Perspective",
     "action_fullscreen": "Toggle Fullscreen",
     "action_performance_overlay": "Performance Overlay",

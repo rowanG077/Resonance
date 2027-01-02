@@ -7,8 +7,9 @@ use crate::{
     action_selection::{ActionCandidate, GroundMotion, InputIntent},
     control::{
         Locomotion, MOVEMENT_STICK_THRESHOLD, NormalAttack, RUN_FACING_MARGIN, RUN_FLICK_THRESHOLD,
-        RUN_STOP_AFTER_TICKS, WALK_FACING_MARGIN,
+        RUN_REVERSE_ANGLE, RUN_STOP_AFTER_TICKS, WALK_FACING_MARGIN,
     },
+    distance,
 };
 
 /// A stop or pursuit continues until a fresh input takes ownership of movement.
@@ -26,18 +27,31 @@ impl GroundVisit {
             || input.action.is_some()
             || input.jump
             || input.motion == GroundMotion::Guard
-            || owner.has_ex(Ex::QuickTurn)
-                && matches!(input.motion, GroundMotion::Walk | GroundMotion::Run)
+            || owner.has_ex(Ex::QuickTurn) && input.motion.moving()
     }
 }
 
 impl ControlInput {
+    pub(crate) fn stick_active(self) -> bool {
+        let [x, y] = self.stick.map(f32::from);
+        let tilt = if self.free_run {
+            x.hypot(y)
+        } else {
+            x.abs().max(y.abs())
+        };
+        tilt >= f32::from(MOVEMENT_STICK_THRESHOLD)
+    }
+
     pub(crate) fn sample_jump(
         self,
         owner: &Actor,
         controller: &mut Controller,
         restricted: bool,
     ) -> bool {
+        if self.free_run {
+            controller.jump_charge = Default::default();
+            return false;
+        }
         self.assigned_arte.is_none()
             && controller.jump_charge.sample(
                 owner.control,
@@ -106,17 +120,17 @@ impl Battle {
                     .normal_attack()
                     .is_some();
                 if normal && stopping {
-                    let toward = crate::distance::planar_direction(
+                    let toward = distance::planar_direction(
                         self.actors[target].position,
                         owner.position,
                         moving.target_direction,
                     );
-                    if crate::distance::dot(owner.facing_direction, toward) <= 0. {
+                    if distance::dot(owner.facing_direction, toward) <= 0. {
                         intent.action = None;
                     }
                 } else if !normal
                     && moving.locomotion == Locomotion::Run
-                    && crate::distance::dot(owner.facing_direction, moving.target_direction) < 0.
+                    && distance::dot(owner.facing_direction, moving.target_direction) < 0.
                 {
                     intent.motion = Stop;
                 }
@@ -124,7 +138,7 @@ impl Battle {
         } else if input.guard.held {
             intent.motion = Guard;
         } else {
-            intent.motion = self.locomotion_intent(actor, input.stick[0], stopping);
+            intent.motion = self.locomotion_intent(input, stopping);
         }
 
         let controller = self.runtime[actor].control.as_mut().unwrap();
@@ -188,16 +202,58 @@ impl Battle {
         project(self.actors[actor].opponent()) - project(actor)
     }
 
-    fn locomotion_intent(&mut self, index: ActorId, stick: i8, stopping: bool) -> GroundMotion {
+    fn free_run_direction(&self, stick: [i8; 2]) -> [f32; 3] {
+        let [right, up] = stick.map(f32::from);
+        // Use the ordinary view just like target selection. With no camera,
+        // screen right is +X and pushing up moves away from the viewer along -Z.
+        let back = [0., 0., 1.];
+        let [x, _, z] = self.camera.as_ref().map_or(back, |camera| {
+            let pose = camera.frame();
+            distance::planar_direction(pose.eye, pose.focus, back)
+        });
+        distance::normalize([z * right - x * up, 0., -x * right - z * up])
+    }
+
+    // Sharp cuts restart acceleration, including when returning to the target line.
+    // A sustained line dash must brake before reversing into a free run.
+    fn steer_run(
+        &mut self,
+        index: ActorId,
+        direction: [f32; 3],
+        motion: GroundMotion,
+    ) -> GroundMotion {
+        let owner = &mut self.actors[index];
+        if distance::dot(owner.movement.direction, direction) < RUN_REVERSE_ANGLE.to_radians().cos()
+        {
+            let control = self.runtime[index].control.as_mut().unwrap();
+            if owner.movement.locomotion == Locomotion::Run
+                && control.run_ticks > RUN_STOP_AFTER_TICKS
+            {
+                return GroundMotion::Stop;
+            }
+            control.run_ticks = 0;
+        }
+        owner.move_and_face(direction);
+        motion
+    }
+
+    fn locomotion_intent(&mut self, input: ControlInput, stopping: bool) -> GroundMotion {
         use GroundMotion::*;
+        let index = input.actor;
         let control = self.controller(index).unwrap();
         let owner = &self.actors[index];
         if stopping && !owner.has_ex(Ex::QuickTurn) {
             return Stop;
         }
+        if input.free_run && input.stick_active() {
+            let direction = self.free_run_direction(input.stick);
+            return self.steer_run(index, direction, FreeRun);
+        }
         let running = !stopping && owner.movement.locomotion == Locomotion::Run;
+        let stick = input.stick[0];
         let has_direction = stick.unsigned_abs() >= MOVEMENT_STICK_THRESHOLD;
-        if running && (!has_direction || control.running_left != (stick < 0)) {
+        let left = stick < 0;
+        if running && (!has_direction || control.running_left != left) {
             // Keep momentum for this update, before reversing after braking.
             return if control.run_ticks > RUN_STOP_AFTER_TICKS {
                 Stop
@@ -210,6 +266,13 @@ impl Battle {
         }
         let run = running || control.horizontal_delta >= RUN_FLICK_THRESHOLD;
         let delta = self.ground_screen_delta(index);
+        let sign = delta.signum() * if left { -1. } else { 1. };
+        self.runtime[index].control.as_mut().unwrap().running_left = left;
+        if owner.movement.locomotion == Locomotion::FreeRun {
+            // The cached bearing predates the last sideways stride.
+            let toward = self.direction_to(index, owner.opponent());
+            return self.steer_run(index, toward.map(|v| v * sign), Run);
+        }
         let threshold = if running {
             RUN_FACING_MARGIN
         } else {
@@ -217,11 +280,9 @@ impl Battle {
         };
         let actor = &mut self.actors[index];
         if delta.abs() > threshold {
-            let sign = delta.signum() * if stick < 0 { -1. } else { 1. };
-            actor.movement.direction = actor.movement.target_direction.map(|value| value * sign);
+            actor.movement.direction = actor.movement.target_direction.map(|v| v * sign);
         }
         actor.facing_direction = actor.movement.direction;
-        self.controller_mut(index).unwrap().running_left = stick < 0;
         if run { Run } else { Walk }
     }
 }

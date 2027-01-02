@@ -115,7 +115,6 @@ fn customize(source: &Menu<'_>, steam: &Source) -> Result<options::Document> {
         ("action_menu", "mn_custom_button_menu"),
         ("action_move_left", "mn_custom_move_left"),
         ("action_move_right", "mn_custom_move_right"),
-        ("action_walk", "mn_custom_button_walk"),
         ("display_fullscreen", "mn_custom_text_full_screen"),
     ] {
         engine.labels.insert(key.into(), caption(source)?);

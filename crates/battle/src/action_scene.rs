@@ -1,8 +1,8 @@
 //! A prepared action reserves admissions using the existing action lifetime.
 use crate::{ActionId, Activity, Actor, ActorId, Battle, Cue, Side};
 
-/// A cinematic returns actors to either the Unison plane with their saved aim
-/// or the natural floor (including hover height) facing their saved heading.
+/// A cinematic restores either the Unison plane or the natural floor (including
+/// hover height). Free runners resume facing their opponent in both cases.
 #[derive(Clone, Copy)]
 pub(crate) struct Placement {
     position: [f32; 3],
@@ -39,20 +39,27 @@ impl Battle {
     }
 
     pub(crate) fn formation(&self, unison_height: Option<f32>) -> Vec<Placement> {
-        self.actors
-            .iter()
-            .map(|actor| {
+        self.actor_ids()
+            .map(|id| {
+                let actor = &self.actors[id];
                 let [x, _, z] = actor.position;
                 let height = unison_height.unwrap_or(if actor.movement.flying {
                     actor.movement.hover_height
                 } else {
                     crate::movement::GROUND_TOLERANCE
                 });
-                Placement {
+                let mut saved = Placement {
                     position: [x, height, z],
                     heading: actor.heading,
                     aim: unison_height.map(|_| (actor.facing_direction, actor.opponent())),
+                };
+                if actor.movement.locomotion == crate::Locomotion::FreeRun {
+                    let target = actor.opponent();
+                    let facing = self.direction_to(id, target);
+                    saved.heading = facing[0].atan2(facing[2]).to_degrees();
+                    saved.aim = Some((facing, target));
                 }
+                saved
             })
             .collect()
     }
@@ -65,8 +72,7 @@ impl Battle {
         actor.movement.vertical = 0.;
         actor.movement.acceleration = 0.;
         if let Some((facing, target)) = saved.aim {
-            actor.facing_direction = facing;
-            actor.movement.direction = facing;
+            actor.move_and_face(facing);
             actor.target = Some(target);
         } else {
             actor.facing_direction = crate::direction_from_heading(saved.heading);

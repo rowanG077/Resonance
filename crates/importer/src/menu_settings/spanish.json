@@ -100,6 +100,7 @@
     "action_camera_right": "Cámara / Vista derecha",
     "action_camera_down": "Cámara / Página siguiente",
     "action_camera_up": "Cámara / Página anterior",
+    "action_walk_free_run": "Andar / Carrera libre",
     "action_perspective": "Cambiar perspectiva",
     "action_fullscreen": "Alternar pantalla completa",
     "action_performance_overlay": "Mostrar rendimiento",

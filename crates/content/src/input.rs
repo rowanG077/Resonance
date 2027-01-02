@@ -280,7 +280,7 @@ standard_actions! {
         CameraRight => "camera_right", ["BracketRight"], Axis(RightRight);
         CameraDown => "camera_down", ["PageDown"], Axis(RightDown);
         CameraUp => "camera_up", ["PageUp"], Axis(RightUp);
-        Walk => "walk", ["ShiftLeft", "ShiftRight"], Button("LeftTrigger2".into());
+        Walk => "walk_free_run", ["ShiftLeft", "ShiftRight"], Button("LeftTrigger2".into()), "Free Run";
         Perspective => "perspective", ["KeyC"], Button("RightThumb".into());
     }
     host {

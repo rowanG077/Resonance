@@ -472,7 +472,6 @@ impl Battle {
         actor.movement.acceleration = 0.;
         actor.movement.restore_gravity();
         actor.movement.braking = 0.55;
-        actor.movement.locomotion = crate::Locomotion::Idle;
         let runtime = &mut self.runtime[id];
         runtime.combo = Default::default();
         runtime.idle_timer = delay;
@@ -481,6 +480,7 @@ impl Battle {
             control.resume_ground_input();
         }
         self.set_task(id, ActorTask::None);
+        self.control_motion(id, crate::Locomotion::Idle);
         self.remember_idle_home(id);
     }
 }

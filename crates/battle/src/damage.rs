@@ -652,7 +652,12 @@ impl HitContext {
     ) -> bool {
         let element = self.element;
         let ex = target.equipment.ex;
-        let running = target.movement.locomotion == crate::Locomotion::Run;
+        // Recoil retains the interrupted locomotion until idle restores facing.
+        let running = target.movement.locomotion.running()
+            && matches!(
+                self.activity,
+                Activity::Idle | Activity::Approaching | Activity::Escaping
+            );
         let charged = target.control_ex_state.charge.charged();
         if ex.has(Ex::Stability)
             || (ex.has(Ex::RunMagicStability) && kind == DamageKind::Magic && running)

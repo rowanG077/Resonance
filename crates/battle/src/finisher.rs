@@ -1,6 +1,6 @@
 //! Hidden martial commands reuse ordinary attack execution and TP payment.
 use crate::prelude::*;
-use crate::{ActionRequest, ActorSetup, ControlInput, TechniqueId};
+use crate::{ActorSetup, ControlInput, TechniqueId};
 use resonance_content::{battle_rules::FinisherCondition, items};
 
 #[derive(Debug, Clone)]
@@ -191,18 +191,15 @@ impl Battle {
                 continue;
             }
             let action = rule.output;
-            if u32::from(owner.tp) < self.action_quote(actor, action) {
+            let request = actor.request(action, owner.opponent());
+            self.stop_free_run(actor);
+            if u32::from(self.actors[actor].tp) < self.action_quote(actor, action) {
                 self.cues.push(Cue::Rejected {
                     actor,
                     reason: crate::Rejection::InsufficientTp,
                 });
                 return Ok(true);
             }
-            let request = ActionRequest {
-                actor,
-                action,
-                target: self.actors[actor].opponent(),
-            };
             if self.activity(actor) == crate::Activity::Guarding {
                 self.reset_idle_state(actor);
             } else {

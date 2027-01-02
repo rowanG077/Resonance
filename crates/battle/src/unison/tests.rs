@@ -1,6 +1,6 @@
 use super::*;
 use crate::tests::prelude::*;
-use crate::tests::scenario::formation;
+use crate::tests::scenario::{Step::Hold, formation};
 use crate::{
     ActionDefinition, ActionRequest, AttackEntry, AttackEvent, BattleClock, BattleFrame,
     BattleInput,
@@ -1113,6 +1113,36 @@ scenarios! {
 
 scenarios! {
     setup { let mut battle = fixture(false); }
+
+    free_run_ends_before_the_unison_opener_aims {
+        battle.rules_mut().control_mut(0).turn_ticks = 8;
+        // A narrow strike in front of the fighter must land within the opener's deadline.
+        let mut strike = tests::fixed_melee(tests::fixed_hit(1), 5., 5.);
+        Arc::make_mut(&mut strike).attachments = crate::MeleeVolume::Fixed([0., 0., 60.]);
+        let opener = battle.unison.configured().members[0].opener;
+        attack_mut(&mut battle, opener).events = vec![(0, AttackEvent::strike(strike, 1))];
+        battle.play(Hold(tests::free_run(LEADER, [0, 70]), 8))?;
+        let position = battle.actors[LEADER].position;
+        opening(&mut battle);
+        let phase = battle.play(Wait(3))?.unison.map(|run| run.phase);
+    } => [
+        position[2] < 0., battle.actors[LEADER].position => position,
+        phase => Some(Selecting),
+    ];
+
+    unison_returns_a_free_running_partner_to_the_target_line {
+        battle.actors[PARTNER].control = Control::Manual;
+        battle.actors[ENEMY].set_test_hp(1000, 1000);
+        let opener = opening(&mut battle);
+        contact(&mut battle, opener);
+        battle.play(Hold(tests::free_run(PARTNER, [0, 70]), 3))?;
+        assert!(battle.actors[PARTNER].position[2] < 0.);
+        battle.step(select(1))?;
+        advance_to_phase(&mut battle, Restoring, 140);
+        battle.idle()?;
+        let toward = battle.direction_to(PARTNER, ENEMY);
+        assert_vector_close(battle.actors[PARTNER].movement.direction, toward, 0.001);
+    }
 
     a_stopped_initiator_keeps_the_gauge_until_thaw {
         battle.actors[0].time_stop = 2;

@@ -173,6 +173,13 @@ pub(crate) fn button(pressed: bool) -> ButtonInput {
     }
 }
 
+pub(crate) fn free_run(actor: ActorId, stick: [i8; 2]) -> BattleInput {
+    let mut input = ControlInput::neutral(actor);
+    input.free_run = true;
+    input.stick = stick;
+    input.into()
+}
+
 pub(crate) fn action_request(actor: u8, action: ActionKey, target: u8) -> ActionRequest {
     ActorId(actor).request(action, ActorId(target))
 }

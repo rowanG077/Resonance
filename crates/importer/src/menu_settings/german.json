@@ -100,6 +100,7 @@
     "action_camera_right": "Kamera / Vorschau rechts",
     "action_camera_down": "Kamera / Seite ab",
     "action_camera_up": "Kamera / Seite auf",
+    "action_walk_free_run": "Gehen / Freies Laufen",
     "action_perspective": "Perspektive wechseln",
     "action_fullscreen": "Vollbild umschalten",
     "action_performance_overlay": "Leistungsanzeige",
