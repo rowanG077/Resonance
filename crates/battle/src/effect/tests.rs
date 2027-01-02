@@ -2,7 +2,7 @@ use super::*;
 use crate::tests::prelude::*;
 use crate::{
     Activity::{Action, Idle},
-    BattleClock, ParticleDefinition, ResourceId,
+    BattleClock, ParticleDefinition, ParticleSource, ResourceId,
     model::tests::translated,
     tests::{
         check_steps, effect_frame as frame, effect_model, particle_definition, particle_spawn,
@@ -652,9 +652,11 @@ fn ambient_births_match_recorded_arena_clock_and_world_origin() -> Result<()> {
         translation: [-400., 0., 0.],
         yaw_degrees: 90.,
     }))?;
-    let frame = frame();
+    let mut frame = frame();
+    frame.actors[0].cast_element = Some(Element::Fire);
     ruins.advance(&frame, false)?;
     let particle = &ruins.particles.values().next().unwrap().frame;
+    assert_eq!(particle.element, None);
     assert!(particle.origin[0].abs() < 0.001);
     assert_eq!(particle.origin[2], 400.);
     assert_eq!(particle.state.offset, [2800., 200., 0.]);
@@ -670,6 +672,7 @@ fn ambient_births_match_recorded_arena_clock_and_world_origin() -> Result<()> {
         if effects.next_particle != before {
             let particle = &effects.particles[&ParticleId(before)];
             assert_eq!(particle.frame.origin, [0.; 3]);
+            assert_eq!(particle.frame.element, None);
             births.push((tick, particle.age));
         }
     }
@@ -787,6 +790,7 @@ fn action_effects_pause_births_with_the_actor_but_keep_particles_running() -> Re
         frame.cues.push(Cue::RetireActionEffects(id));
         let shown = effects.draw(&mut frame, 1)?;
         observe!(effects.emitters.is_empty(), shown[0].id => later_particle);
+        assert_eq!(shown[0].source, ParticleSource::Action);
     }
     frame.actions.clear();
     effects.advance_ticks(&frame, 10)?;
@@ -1027,17 +1031,21 @@ fn bone_particles_sample_current_pose_with_explicit_following() -> Result<()> {
 fn following_particles_can_use_a_fixed_world_origin() -> Result<()> {
     let mut effects = effects(births([0, 2]), true);
     effects.diagnostics = Diagnostics::new(true);
-    let mut frame = effect_at(0.);
+    let mut frame = frame();
+    frame
+        .cues
+        .push(Cue::Effect(request().with_element(Some(Element::Ice))));
+    frame.actors[0].cast_element = Some(Element::Fire);
     effects.tick(&mut frame)?;
+    frame.actors[0].cast_element = None;
     frame.actors[0].position = [100., 200., 300.];
     effects.advance_ticks(&frame, 2)?;
     effects.assert_count(2);
-    assert!(
-        effects
-            .frames()
-            .iter()
-            .all(|particle| particle.origin == request().origin)
-    );
+    for particle in effects.frames() {
+        assert_eq!(particle.origin, request().origin);
+        assert_eq!(particle.element, Some(Element::Ice));
+        assert_eq!(particle.source, ParticleSource::Independent);
+    }
     assert!(effects.diagnostics.entries().is_empty());
     Ok(())
 }
@@ -1295,6 +1303,7 @@ fn passive_groups_repeat_per_owner_pause_and_retire() -> Result<()> {
             Effects::new(vec![bank], None, 1, Diagnostics::new(true))?.with_passive(owners)?;
         let mut frame = frame();
         frame.actors[0].state.body.scale = 0.9;
+        frame.actors[0].cast_element = Some(Element::Fire);
         frame.actors[0].state.effect_scale = 1.;
         let mut births = [Vec::new(), Vec::new()];
         for tick in 1..=2 * u32::from(interval) + 1 {
@@ -1302,6 +1311,8 @@ fn passive_groups_repeat_per_owner_pause_and_retire() -> Result<()> {
             effects.advance(&frame, false)?;
             for id in before..effects.next_particle {
                 let particle = &effects.particles[&ParticleId(id)];
+                assert_eq!(particle.frame.element, None);
+                assert_eq!(particle.frame.source, ParticleSource::Passive);
                 let owner = particle.frame.owner.index();
                 let state = &particle.frame.state;
                 births[owner].push((tick, state.effect_group.unwrap()));
@@ -1431,7 +1442,7 @@ fn floor_bounces_emit_prepared_children_once_per_crossing() -> Result<()> {
     let bank = bank([(1, parent), (2, child)])?;
     let mut effects = strict_effects(bank)?;
     let frame = frame();
-    effects.start(&request(), &frame, None)?;
+    effects.start(&request().with_element(Some(Element::Ice)), &frame, None)?;
     effects.advance(&frame, false)?;
     assert_eq!(effects.particles.len(), 2);
     let parent_id = crate::ParticleId(1);
@@ -1439,6 +1450,7 @@ fn floor_bounces_emit_prepared_children_once_per_crossing() -> Result<()> {
     assert_eq!(parent.frame.origin[1] + parent.frame.state.offset[1], 0.);
     assert_eq!(parent.frame.state.velocity[1], 1.3);
     let child = &effects.particles[&crate::ParticleId(2)];
+    assert_eq!(child.frame.element, Some(Element::Ice));
     observe!(child.frame.origin => [1., 0., 3.], child.age => 1);
     effects.advance(&frame, true)?;
     effects.advance(&frame, false)?;

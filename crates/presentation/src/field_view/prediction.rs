@@ -111,15 +111,10 @@ pub(super) struct Scene<'w, 's> {
 
 pub(super) fn reset(
     mut prediction: ResMut<Prediction>,
-    options: Option<Res<crate::RunOptions>>,
+    graphics: crate::config::Graphics,
     fixed: Res<Time<Fixed>>,
     testing: Option<Res<crate::testing::Controls>>,
     loading: Option<Res<crate::new_game::Request>>,
-    preferences: Option<Res<crate::config::Preferences>>,
-    (session, title): (
-        Option<Res<crate::new_game::Session>>,
-        Option<Res<crate::saves::title::TitleMenu>>,
-    ),
 ) {
     // Shared enablement gate for every scene; scene systems only check readiness.
     // Readiness is rechecked by the owning scene before publishing the cache.
@@ -128,20 +123,8 @@ pub(super) fn reset(
         prediction.clear();
     }
     prediction.active = false;
-    let enabled = crate::input::active_menu(
-        session.as_ref().and_then(|session| session.menu()),
-        title.as_ref().map(|title| &title.0),
-    )
-    .and_then(|(_, menu)| menu.preferences())
-    .or_else(|| {
-        preferences
-            .as_ref()
-            .map(|preferences| &preferences.settings)
-    })
-    .is_some_and(|settings| settings.experimental_high_fps);
-    prediction.alpha = if options.is_some_and(|o| {
-        (o.speculative || enabled) && !o.headless() && o.replay.is_none() && o.capture_at.is_none()
-    }) && testing.is_none_or(|t| !t.paused && !t.skipping)
+    prediction.alpha = if graphics.speculative_smoothing()
+        && testing.is_none_or(|t| !t.paused && !t.skipping)
         && loading.is_none_or(|r| !r.starting())
         && !prediction.reported_error
     {

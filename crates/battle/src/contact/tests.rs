@@ -386,6 +386,7 @@ fn authored_contact_effect_uses_the_hit_point_and_respects_guard_permission() ->
             let mut battle = duel(actor(Enemy), target)?;
             let mut hit = rule(5);
             hit.effect = Some(effect);
+            hit.element = crate::HitElement::Element(crate::Element::Ice);
             hit.effect_on_guard = effect_on_guard;
             hit.sound = Some(crate::Sound::Cue(107));
             hit.suppress_guard_sound = effect_on_guard;
@@ -402,16 +403,11 @@ fn authored_contact_effect_uses_the_hit_point_and_respects_guard_permission() ->
                 assert_eq!(result, previous);
             }
             let requests = cue_values!(cues, Cue::DeferredEffect(request) => request);
-            let expected = (!guarded || effect_on_guard).then_some(crate::EffectRequest {
-                owner: OWNER,
-                target: TARGET,
-                appearance: effect,
-                origin: position,
-                heading: 180.,
-                follow: None,
-                scale: 1.,
-                tint: Default::default(),
-            });
+            let expected = (!guarded || effect_on_guard).then_some(
+                effect
+                    .at(OWNER, TARGET, position, 180.)
+                    .with_element(Some(crate::Element::Ice)),
+            );
             assert!(
                 requests.eq(expected.iter()),
                 "{guarded:?}/{effect_on_guard:?}: {cues:?}"

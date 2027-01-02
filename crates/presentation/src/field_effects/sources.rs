@@ -159,7 +159,9 @@ impl Collector {
                 );
                 return;
             }
-            GLOW_SPRITE if effect.operation.is_some() => {
+            // Traveling fireballs explicitly add their glow. Dust, rain and
+            // smoke share the sprite without requesting additive blending.
+            GLOW_SPRITE if effect.operation.is_some() || effect.blend == Some(Blend::Additive) => {
                 if color.x > 0.9 && color.z < 0.2 {
                     color = FIRE;
                 }
@@ -222,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn rising_fire_layers_share_one_light_and_smoke_stays_dark() {
+    fn hearths_and_fireballs_light_the_field_while_smoke_stays_dark() {
         let mut lights = Collector::new(Transform::IDENTITY, None, 1.);
         let mut rng = 1;
         for (smoke, age, expected) in [(true, 0, 0), (false, 0, 1), (false, 44, 1)] {
@@ -244,5 +246,16 @@ mod tests {
             }
             assert_eq!(lights.result.len(), expected);
         }
+
+        // A fireball leaves stationary glows along its path, even after its
+        // emitter retires. Only the explicit additive glow lights this point.
+        let mut glow = BillboardEffect::default();
+        glow.recipe = GLOW_SPRITE;
+        let quad = Quad::white(Vec3::X * 500., [100.; 2], glow.anchor);
+        lights.sprite(&glow, 0, &quad);
+        assert_eq!(lights.result.len(), 1);
+        glow.blend = Some(Blend::Additive);
+        lights.sprite(&glow, 0, &quad);
+        assert_eq!(lights.result.len(), 2);
     }
 }

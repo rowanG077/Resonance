@@ -461,6 +461,7 @@ fn moved_graphics_settings_reconcile_on_open_reset_and_cancel() -> Result<()> {
     let settings = CustomizeSettings {
         graphics_backend: Dx12,
         anti_aliasing: AntiAliasing::Msaa8,
+        enhanced_lighting: false,
         ..Default::default()
     };
     let mut menu = Menu::title_customize(settings, data)?;
@@ -476,6 +477,7 @@ fn moved_graphics_settings_reconcile_on_open_reset_and_cancel() -> Result<()> {
         [Accept, Down, Accept] menu.customize.display_preview.is_none();
         // Reset only uses modes this host can support, even with modded defaults.
         [Reset(true)] graphics(&menu) => (Automatic, SmaaUltra);
+        [] !menu.customize.draft.enhanced_lighting;
         [Row(GRAPHICS_BACKEND_OPTION), Accept, Down, Accept] graphics(&menu) => (Vulkan, SmaaUltra);
         // The top Cancel action restores the editor's original settings.
         [Reset(false)] graphics(&menu) => (Dx12, Msaa4);

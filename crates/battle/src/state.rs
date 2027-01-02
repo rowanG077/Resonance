@@ -187,6 +187,14 @@ state_record! {
 }
 
 impl Actor {
+    /// Spell effects can inherit an enemy's affinity, but never a party weapon's.
+    pub fn spell_element(&self, authored: Option<crate::Element>) -> Option<crate::Element> {
+        authored.or_else(|| match self.side {
+            Side::Enemy => self.inherited_element(),
+            Side::Party => None,
+        })
+    }
+
     pub fn has_ex(&self, effect: crate::Ex) -> bool {
         self.equipment.ex.has(effect)
     }
@@ -713,9 +721,9 @@ state_record! {
         pub normal_landing_attack: bool = sequence.is_some_and(Sequence::in_normal_landing_window),
         /// The paid spell release pose or its recovery, distinct from chanting.
         pub cast_releasing: bool = cast_releasing,
-        /// The current spell's authored element through its release and recovery.
+        /// Element of the spell still being performed by this actor.
         pub cast_element: Option<crate::Element> = sequence.and_then(|s| match &s.definition {
-            ActionDefinition::Casting(cast) => cast.threat?.element,
+            ActionDefinition::Casting(cast) => actor.spell_element(cast.release.element),
             _ => None,
         }),
         pub cast_target: Option<CastTarget> = cast_target,
@@ -2087,13 +2095,14 @@ impl Battle {
                 .extend(projectile.effects().into_iter().map(Cue::InitializedEffect));
             if let Some((target, definition)) = rebound {
                 let from_spell = projectile.from_spell;
-                let (action, owner, heading) = (
-                    projectile.action,
-                    projectile.frame.owner,
-                    projectile.frame.heading,
-                );
+                let (action, owner) = (projectile.action, projectile.frame.owner);
+                let launch = crate::projectile::Launch {
+                    heading: projectile.frame.heading,
+                    element: projectile.element,
+                    ..Default::default()
+                };
                 let child =
-                    self.emit_at(definition, action, owner, target, rebound_origin, heading)?;
+                    self.emit_at(definition, action, owner, target, rebound_origin, launch)?;
                 self.projectiles.get_mut(&child).unwrap().from_spell = from_spell;
                 self.visit_projectile(child, true)?;
             }
@@ -2977,6 +2986,7 @@ impl Battle {
     ) -> Result<ProjectileId> {
         let crate::projectile::Launch {
             heading,
+            element,
             velocity,
             aim,
             world_direction,
@@ -3006,6 +3016,7 @@ impl Battle {
             .context("battle projectile handle exhausted")?;
         let frame = ProjectileFrame::new(id, owner, target, position, heading);
         let mut projectile = Projectile::new(definition, action, frame, self.actors.len());
+        projectile.element = element;
         projectile.pending_launch = deferred;
         if let Some(velocity) = velocity {
             projectile.velocity = velocity;

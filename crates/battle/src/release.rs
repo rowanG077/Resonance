@@ -13,6 +13,8 @@ state_record! {
     pub struct PreparedSpell {
         pub fn new(origin: SpellOrigin, duration: u16) -> Self {}
 
+        /// Shared by ordinary casts and releases without a casting action.
+        pub element: Option<crate::Element>,
         pub sounds: Vec<(u16, Sound)>,
         pub voices: Vec<(u16, Sound)>,
         pub summon: Option<Arc<crate::PreparedSummon>>,
@@ -665,6 +667,8 @@ state_record! {
             };
         }
 
+        /// Resolve the caster's fallback once, before the spell becomes independent.
+        pub element: Option<crate::Element> = battle.actors[actor].spell_element(definition.element),
         pub definition: Arc<PreparedSpell> = definition,
         pub actor: ActorId = actor,
         pub target: ActorId = target,
@@ -1044,12 +1048,10 @@ impl Volley {
                     TransferPhase::Complete => unreachable!(),
                 };
                 let heading = battle.actors[self.actor].heading;
-                battle.cues.push(Cue::DeferredEffect(appearance.at(
-                    self.actor,
-                    self.target,
-                    origin,
-                    heading,
-                )));
+                let request = appearance.at(self.actor, self.target, origin, heading);
+                battle
+                    .cues
+                    .push(Cue::DeferredEffect(request.with_element(self.element)));
                 if arrived && benefit.accepts(target) {
                     self.transfer_phase = TransferPhase::Complete;
                     apply_benefits(&[benefit], battle, self.actor, self.target)?;
@@ -1127,6 +1129,7 @@ impl Volley {
             match startup {
                 SpellStartup::Effect(effect) | SpellStartup::DeferredEffect(effect) => {
                     let mut request = effect.at(owner, aim, origin, caster.heading);
+                    request.element = self.element;
                     request.follow = follow;
                     if self.definition.transition_ticks == 0 {
                         request.scale = caster.effect_scale;
@@ -1153,6 +1156,7 @@ impl Volley {
                     for (slot, appearance) in effects.into_iter().take(count).enumerate() {
                         let heading = caster.heading + first_heading + slot as f32 * heading_step;
                         let mut request = appearance.at(owner, aim, [0.; 3], heading);
+                        request.element = self.element;
                         request.follow = follow;
                         battle.cues.push(Cue::DeferredEffect(request));
                     }
@@ -1176,9 +1180,9 @@ impl Volley {
                     path: index as u16,
                 };
                 let request = path.appearance.at(owner, aim, position, self.heading);
-                battle
-                    .cues
-                    .push(Cue::DeferredEffect(request.tracked(follow, 1.)));
+                battle.cues.push(Cue::DeferredEffect(
+                    request.tracked(follow, 1.).with_element(self.element),
+                ));
             }
         }
         if !has_recipient {
@@ -1189,7 +1193,8 @@ impl Volley {
         for effect in at_tick(&self.definition.effects, self.age, |event| event.tick) {
             use SpellEffectPlacement::*;
             let appearance = effect.member;
-            let emit = |request: EffectRequest| request.cue(effect.deferred);
+            let emit =
+                |request: EffectRequest| request.with_element(self.element).cue(effect.deferred);
             let center = |target: ActorId| EffectRequest {
                 owner,
                 scale: 1.,
@@ -1275,6 +1280,7 @@ impl Volley {
                 }
             }
             launch.aim = Some(target);
+            launch.element = self.element;
             battle.emit_at(
                 projectile.definition.clone(),
                 id,
@@ -1372,6 +1378,7 @@ impl Volley {
                 use RecoveryEffectPlacement::*;
                 let mut request = EffectRequest {
                     owner: self.actor,
+                    element: self.element,
                     scale: 1.,
                     tint,
                     ..appearance.centered(target, actor)

@@ -127,6 +127,7 @@ struct Backdrop {
     entity: Entity,
     capture: Capture,
     material: Handle<Material>,
+    enhanced_lighting: bool,
     field: Option<(resonance_content::field::document::Key, u32)>,
 }
 
@@ -143,6 +144,7 @@ pub(super) fn install(app: &mut App) {
 fn sync(
     mut commands: Commands,
     state: Option<State>,
+    graphics: crate::config::Graphics,
     capture: Option<Res<crate::field_view::Checkpoint>>,
     targets: Option<Res<Targets>>,
     mut images: ResMut<Assets<Image>>,
@@ -157,6 +159,7 @@ fn sync(
         return;
     };
     let transform = Transform::from_xyz(0., 0., 90.).with_scale(display.0.ui_size().extend(1.));
+    let enhanced_lighting = graphics.enhanced_lighting();
     let backdrop = backdrop.get_or_insert_with(|| {
         let source = images.get(&targets.source).expect("retained field output");
         let mut target_image = linear_target(source.size());
@@ -179,6 +182,7 @@ fn sync(
             entity,
             capture: Capture::once(target),
             material,
+            enhanced_lighting,
             field: None,
         }
     });
@@ -186,8 +190,12 @@ fn sync(
         commands.entity(backdrop.entity).insert(transform);
     }
     let previous = materials.get(&backdrop.material).unwrap().enabled;
-    // Keep the frozen background while a menu is open. Before the next capture,
-    // its destination must match the resized scene texture exactly.
+    // A modded Customize menu can preview lighting on the frozen scene.
+    // Recapture it once per change, including when reverting the draft.
+    if previous && backdrop.enhanced_lighting != enhanced_lighting {
+        backdrop.capture.generation += 1;
+    }
+    backdrop.enhanced_lighting = enhanced_lighting;
     if !previous || !backdrop.capture.ready() {
         backdrop.capture.fit_source(&targets.source, &mut images);
     }

@@ -228,7 +228,7 @@ impl Resources<'_> {
             effects: &mut self.prepared,
             sound: self.sound,
         };
-        let spell = match release {
+        let mut spell = match release {
             Release::Timeline(spell) => {
                 self.timeline_release(spell, arte.rules.capabilities.target)?
             }
@@ -269,6 +269,7 @@ impl Resources<'_> {
                 }
             }
         };
+        spell.element = arte.rules.element;
         let spell = Arc::new(spell);
         self.spells.insert(technique, Arc::clone(&spell));
         Ok(spell)
@@ -291,6 +292,9 @@ impl Resources<'_> {
             ))
         } else {
             cast.threat = battle::enemy::projectile_threat(cast.aim, &cast.release);
+            if let Some(threat) = cast.threat {
+                Arc::make_mut(&mut cast.release).element = threat.element;
+            }
             None
         };
         let key = self
@@ -350,6 +354,7 @@ impl Resources<'_> {
                 .map(|member| self.common_effect(member))
                 .transpose()?,
             tint: self.element_tint(rule.element_index()),
+            element: cast.release.element,
         })
     }
 

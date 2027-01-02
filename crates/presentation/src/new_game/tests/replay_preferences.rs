@@ -84,11 +84,13 @@ fn offline_restore_preserves_artes_while_user_config_applies_explicit_preference
         let mut session = world.resource_mut::<Session>();
         let party = session.events.world.party.as_mut().unwrap();
         party.settings.preferences.volumes.music = 42;
+        party.settings.preferences.enhanced_lighting = false;
     }
     crate::config::update(&mut world);
     let mut session = world.remove_resource::<Session>().unwrap();
     let mut saved = crate::config::Preferences::load(config.clone())?;
     assert_eq!(saved.settings.volumes.music, 42);
+    assert!(!saved.settings.enhanced_lighting);
     assert!(saved.settings.learn_both_arte_paths && saved.settings.learn_elemental_artes);
     saved.apply(&mut session, false);
     assert_eq!(snapshot(&session)?, before);

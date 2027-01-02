@@ -29,8 +29,8 @@
       "description": "Synchronisez l'image avec l'écran\npour limiter les déchirures."
     },
     "experimental_high_fps": {
-      "name": "FPS élevés (expérimental)",
-      "description": "Fluidifie les mouvements au-delà de 60 FPS.\nPeut causer de légers défauts visuels."
+      "name": "Lissage prédictif",
+      "description": "Anticipe la prochaine position pour\nfluidifier les mouvements au-delà de 60 FPS.\nDe légers à-coups sont possibles."
     },
     "graphics_backend": {
       "name": "API graphique",

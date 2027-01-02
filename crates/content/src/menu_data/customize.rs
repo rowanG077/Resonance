@@ -169,8 +169,8 @@ indexed_settings! {
     }, "output"
 }
 
-// The script receives switches in row order. Saved preferences and authored
-// defaults group gameplay and graphics separately. Describe each switch once.
+// The script receives the stock switches in row order, then any switches
+// without a stock row. Authored defaults cover only the stock options.
 macro_rules! shared_settings {
     ($declare:ident) => {
         $crate::menu_data::shared_settings! {
@@ -188,7 +188,7 @@ macro_rules! shared_settings {
                 $(stringify!($original),)+ "display_mode", "resolution", "anti_aliasing", "graphics_backend",
                 $(stringify!($video),)+ $(stringify!($battle),)+
             ]
-            switches [$($original,)+ $($video,)+ $($battle),+]
+            switches [$($original,)+ $($video,)+ $($battle,)+ enhanced_lighting]
             $($original: bool = true;)+
             $($battle: bool = false;)+
             graphics_backend: GraphicsBackend = Default::default();
@@ -220,6 +220,7 @@ macro_rules! runtime_settings {
 
         #[symphonia_script::asset(strict, PartialEq, Eq)]
         pub struct CustomizeSettings {
+            pub enhanced_lighting: bool,
             #[serde(
                 default = "crate::localization::english",
                 skip_serializing_if = "crate::localization::is_english"
@@ -244,6 +245,7 @@ macro_rules! runtime_settings {
         impl Default for CustomizeSettings {
             fn default() -> Self {
                 Self {
+                    enhanced_lighting: true,
                     text_language: crate::localization::english(),
                     audio_language: crate::localization::english(),
                     message_speed: 3,

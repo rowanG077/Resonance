@@ -165,8 +165,9 @@ For a custom location, pass `--save-directory "/path/to/player-data"` to the
 game and importer. Choose the parent directory of `saves/`.
 
 Enhanced lighting defaults to on. For the original lighting and shadows,
-set `enhanced_lighting = false` at the top of `config.toml` before starting
-the game, or pass `--classic-lighting` for one launch.
+change `enhanced_lighting = true` to `enhanced_lighting = false` in the
+generated `config.toml` before starting the game. For a single launch,
+pass `--classic-lighting`.
 
 In **Save** and **Load**, press Up or Down to select a slot and Left or
 Right to change pages. Keep scrolling for more slots. The number in

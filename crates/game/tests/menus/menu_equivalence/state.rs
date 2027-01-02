@@ -33,6 +33,13 @@ pub(super) fn snapshot(menu: &Menu, returned: &[UiState]) -> Value {
     let selected =
         (menu.page() == Page::Character).then(|| crate::common::selected_main_page(menu).screen());
     let c = &menu.customize;
+    // The archived stock trace predates lighting. Check its untouched default
+    // independently so all original settings still match the same recording.
+    let mut draft = json!(c.draft);
+    assert_eq!(
+        draft.as_object_mut().unwrap().remove("enhanced_lighting"),
+        Some(Value::Bool(true))
+    );
     let mut snapshot = json!({
         "page": [menu.page().screen(), menu.script_key(), selected, menu.entering_page().map(Page::screen)],
         "controller": [menu.tick, menu.character, menu.closed, menu.busy, format!("{:?}", menu.command())],
@@ -43,7 +50,7 @@ pub(super) fn snapshot(menu: &Menu, returned: &[UiState]) -> Value {
         "returned": returned.iter().map(UiState::snapshot).collect::<Vec<_>>(),
         "drafts": [drafts.rename, drafts.strategy_name, drafts.cooked_meal, recording,
             drafts.key_capture, drafts.binding_error],
-        "settings": [c.draft, c.active_backend, c.backend_override, c.binding_message,
+        "settings": [draft, c.active_backend, c.backend_override, c.binding_message,
             c.display_preview.map(|p| (p.previous, p.remaining_secs, p.revision)), graphics(menu)],
         "selection": selections(menu),
     });

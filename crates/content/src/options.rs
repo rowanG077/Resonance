@@ -8,8 +8,8 @@ use crate::prelude::*;
 
 pub const PATH: &str = "game/options.jsonc";
 
-/// Text for engine features absent from the native menus. Both importers publish
-/// it in the ordinary options document. Older documents can omit the extra labels.
+/// Text for engine features absent from the native menus, included in the
+/// imported options document.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineOptions {
@@ -41,10 +41,23 @@ pub const BACKGROUNDS: [&str; 6] = [
 pub use crate::input::{ACTIONS, BUTTONS};
 pub const COLOR_GROUPS: [&str; WindowColors::LABELS.len()] = WindowColors::LABELS;
 pub const VOLUME_CHANNELS: [&str; Volumes::LABELS.len()] = Volumes::LABELS;
-pub const CONFIRMATIONS: [&str; 3] = [
+pub const CONFIRMATIONS: [&str; 4] = [
     "forget_elemental_artes",
     "forget_arte_paths",
     "forget_artes",
+    "display",
+];
+pub(crate) const NATIVE_LABELS: [&str; 10] = [
+    "cancel",
+    "default",
+    "cancel_help",
+    "default_help",
+    "on",
+    "off",
+    "stereo",
+    "mono",
+    "color",
+    "volume",
 ];
 
 #[symphonia_script::asset(strict)]
@@ -129,6 +142,7 @@ macro_rules! document_defaults {
                     .get(&self.window)
                     .context("missing default window theme")?;
                 let settings = CustomizeSettings {
+                    enhanced_lighting: true,
                     text_language: self.text_language.clone(),
                     audio_language: self.audio_language.clone(),
                     message_speed: self.message_speed,
@@ -178,89 +192,51 @@ pub struct Prepared {
 
 impl Prepared {
     pub fn new(document: impl Into<Arc<Document>>) -> Result<Self> {
-        let mut document = document.into();
+        let document = document.into();
         let defaults = document.validated_defaults()?;
-        // Older libraries and complete mod replacements predate these editor labels.
-        // Fill only missing captions, retaining the shared Arc on current imports.
-        for (key, value) in &engine().labels {
-            if !document.labels.contains_key(key) {
-                Arc::make_mut(&mut document)
-                    .labels
-                    .insert(key.clone(), value.clone());
-            }
-        }
-        if document.options["controls"].description.is_empty() {
-            Arc::make_mut(&mut document)
-                .options
-                .get_mut("controls")
-                .unwrap()
-                .description
-                .clone_from(&engine().options["controls"].description);
-        }
         Ok(Self { document, defaults })
     }
 }
 
 impl Document {
     pub fn validated_defaults(&self) -> Result<CustomizeSettings> {
-        for (key, text) in &self.confirmations {
-            ((key == "display" || CONFIRMATIONS.contains(&key.as_str()))
-                && !text.trim().is_empty())
-            .require_with(|| format!("invalid option confirmation {key}"))?;
-        }
         require_names(&self.options, OPTIONS)?;
         require_names(&self.difficulties, DIFFICULTIES)?;
         require_names(&self.actions, ACTIONS)?;
         require_names(&self.color_groups, COLOR_GROUPS)?;
         require_names(&self.volume_channels, VOLUME_CHANNELS)?;
         require_names(&self.themes, WINDOWS)?;
-        let defaults = self.defaults.prepare(&self.themes)?;
-        for key in CONFIRMATIONS {
-            self.confirmations
-                .contains_key(key)
-                .require_with(|| format!("missing option confirmation {key}"))?;
+        require_names(&self.confirmations, CONFIRMATIONS)?;
+        (!self.options["controls"].description.trim().is_empty())
+            .require("missing controls description")?;
+        for (key, text) in &self.confirmations {
+            (!text.trim().is_empty())
+                .require_with(|| format!("invalid option confirmation {key}"))?;
         }
-        for key in [
-            "cancel",
-            "default",
-            "cancel_help",
-            "default_help",
-            "on",
-            "off",
-            "stereo",
-            "mono",
-            "color",
-            "volume",
-        ] {
+        for key in NATIVE_LABELS
+            .into_iter()
+            .chain(engine().labels.keys().map(String::as_str))
+        {
             self.labels
                 .get(key)
-                .is_some_and(|s| !s.is_empty())
+                .is_some_and(|s| !s.trim().is_empty())
                 .require_with(|| format!("missing customization label {key}"))?;
         }
-        Ok(defaults)
-    }
-
-    // Raw documents can be queried before preparation, including older files
-    // without the two optional language rows.
-    fn language_caption(&self, key: &'static str) -> &str {
-        self.labels
-            .get(key)
-            .or_else(|| engine().labels.get(key))
-            .map_or(key, String::as_str)
+        self.defaults.prepare(&self.themes)
     }
 
     pub fn option_name(&self, row: usize) -> &str {
         match row {
-            TEXT_LANGUAGE_OPTION => self.language_caption("text_language"),
-            AUDIO_LANGUAGE_OPTION => self.language_caption("audio_language"),
+            TEXT_LANGUAGE_OPTION => &self.labels["text_language"],
+            AUDIO_LANGUAGE_OPTION => &self.labels["audio_language"],
             _ => &self.options[OPTIONS[row]].name,
         }
     }
 
     pub fn option_description(&self, row: usize) -> &str {
         match row {
-            TEXT_LANGUAGE_OPTION => self.language_caption("text_language_help"),
-            AUDIO_LANGUAGE_OPTION => self.language_caption("audio_language_help"),
+            TEXT_LANGUAGE_OPTION => &self.labels["text_language_help"],
+            AUDIO_LANGUAGE_OPTION => &self.labels["audio_language_help"],
             _ => &self.options[OPTIONS[row]].description,
         }
     }
@@ -268,7 +244,6 @@ impl Document {
     pub fn confirmation(&self, key: &str) -> Result<&str> {
         self.confirmations
             .get(key)
-            .or_else(|| engine().confirmations.get(key))
             .map(String::as_str)
             .with_context(|| format!("missing option confirmation {key}"))
     }

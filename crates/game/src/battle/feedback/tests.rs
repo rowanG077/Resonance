@@ -72,6 +72,7 @@ fn spell(
     [chant_effect, charged_effect, stored_effect, release_effect]: [u16; 4],
 ) -> CastingFeedback {
     CastingFeedback {
+        element: None,
         deferred_notice: false,
         chant_voice: None,
         self_chant_voice: None,
@@ -346,6 +347,7 @@ fn only_linked_advanced_and_arcane_artes_request_a_deferred_ring() -> Result<()>
                 owner: actor,
                 target: actor,
                 appearance: effect(member),
+                element: None,
                 origin: center,
                 heading: frame.actors[actor].heading,
                 follow: Some(EffectFollow::Center(actor)),
@@ -807,6 +809,7 @@ fn contact_feedback_uses_resolved_hits_and_keeps_gameplay_unchanged() -> Result<
     feedback.assets().acquisition_sound = Some(Sfx(77));
     feedback.assets().hammer = Some(effect(14));
     feedback.set_cast(CastingFeedback {
+        element: Some(Fire),
         chant_voice: Some(Stream(26)),
         self_chant_voice: Some(Stream(28)),
         release_voice: Some(Stream(27)),
@@ -909,7 +912,8 @@ fn contact_feedback_uses_resolved_hits_and_keeps_gameplay_unchanged() -> Result<
         emitted!(frame, Cue::Voice { sound: Stream(27), action: Some(action), .. }
                 if *action == base.actions[0].0)
     );
-    assert!(emitted!(frame, Cue::Effect(request) if request.appearance == effect(7)));
+    assert!(emitted!(frame, Cue::Effect(request)
+        if request.appearance == effect(7) && request.element == Some(Fire)));
     assert!(emitted!(frame, Cue::Notice { actor, action: SPELL, .. } if *actor == hero));
     for (phase, deferred) in [
         (CastPhase::SceneOpening, false),

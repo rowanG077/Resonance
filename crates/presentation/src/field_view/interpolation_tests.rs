@@ -187,13 +187,19 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
         )
             .chain(),
     );
-    app.insert_resource(crate::test_support::run_options(&install.root));
+    app.insert_resource(crate::test_support::run_options(&install.root))
+        .init_resource::<crate::config::Preferences>();
     let fractions = [0., 0.25, 0.5, 0.75, 1., 0.5, 0.];
-    for (classic, alpha) in [false, true]
+    // Both a preference edit and a launch override affect a held scene.
+    for (enabled, force_classic, alpha) in [(true, false), (false, false), (true, true)]
         .into_iter()
-        .flat_map(|classic| fractions.map(|alpha| (classic, alpha)))
+        .flat_map(|(enabled, force)| fractions.map(|alpha| (enabled, force, alpha)))
     {
-        app.edit_resource::<crate::RunOptions>().classic_lighting = classic;
+        app.edit_resource::<crate::config::Preferences>()
+            .settings
+            .enhanced_lighting = enabled;
+        app.edit_resource::<crate::RunOptions>().classic_lighting = force_classic;
+        let classic = force_classic || !enabled;
         app.edit_resource::<Prediction>().alpha = alpha;
         draw.run(app.world_mut());
         let mut shadows = app

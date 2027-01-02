@@ -236,7 +236,7 @@ pub use movement::{Floor, Hover, Movement};
 pub use outcome::{BattlePhase, DepartureReason, TransitionFrame, TransitionKind, TransitionWipe};
 pub use particle::{
     ParticleDefinition, ParticleFrame, ParticleGeometry, ParticleId, ParticleOriginAttachment,
-    ParticleState, ParticleTemplate,
+    ParticleSource, ParticleState, ParticleTemplate,
 };
 pub use prepare::{
     ActionDefinition, ActionDefinitions, ActionKey, ActorSetup, BattleSettings, ParticipantMut,

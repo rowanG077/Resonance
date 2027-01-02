@@ -3,10 +3,11 @@
 use crate::{lighting::Lights, materials::GeometryVertex};
 use bevy::prelude::*;
 use resonance_battle::{
-    Activity, ActorFrame, BattleFrame, EffectModelFrame, Element, ParticleFrame, Side,
+    Activity, BattleFrame, EffectModelFrame, Element, ParticleFrame, ParticleSource,
 };
 use resonance_content::battle_effect::{
-    EffectOperation, SourceBank, document, visual::ParticleVisual,
+    EffectOperation, SourceBank, document,
+    visual::{ParticleShape, ParticleVisual},
 };
 use std::collections::BTreeSet;
 use symphonia_constants::CommonEffect;
@@ -19,6 +20,10 @@ pub(super) fn unlit(bank: &SourceBank) -> BTreeSet<u16> {
     }
     use CommonEffect::*;
     [
+        // The entire casting circle shares the light at the caster's feet.
+        OffensiveChant,
+        HealingChant,
+        StandardChant,
         TakeoffLanding,
         Breakfall,
         Acquisition,
@@ -48,6 +53,7 @@ pub(super) fn casting(lights: &mut Lights, frame: &BattleFrame) {
             continue;
         };
         if !matches!(actor.activity, Activity::Casting { .. })
+            || actor.cast_releasing
             || !body.visible
             || !super::super::actor_visible(frame, body.actor)
         {
@@ -60,31 +66,25 @@ pub(super) fn casting(lights: &mut Lights, frame: &BattleFrame) {
             .map_or(1., |&(_, _, age)| (age as f32 / 12.).min(1.));
         let point = Vec3::from_slice(&body.world[3]) + Vec3::Y * 55.;
         let alpha = f32::from(body.tint[3]) / 255.;
-        lights.push(point, 310., tint(actor), 0.70 * alpha * charge);
+        let color = match actor.cast_element {
+            Some(element) => tint(element),
+            None if actor.cast_target.is_some() => Vec3::new(0.25, 1., 0.65),
+            None => Vec3::new(0.27, 0.62, 1.),
+        };
+        lights.push(point, 230., color, 0.18 * alpha * charge);
     }
 }
 
-// Neutral sprites often get their color from the texture. Use the current
-// element when available, without giving party spells a weapon's affinity.
-fn tint(actor: &ActorFrame) -> Vec3 {
-    let element = actor.cast_element.or_else(|| match actor.side {
-        Side::Enemy => actor.inherited_element(),
-        Side::Party => actor.elements.action,
-    });
+fn tint(element: Element) -> Vec3 {
     match element {
-        Some(Element::Fire) => Vec3::new(1., 0.25, 0.06),
-        Some(Element::Water) => Vec3::new(0.08, 0.43, 1.),
-        Some(Element::Wind) => Vec3::new(0.21, 1., 0.53),
-        Some(Element::Earth) => Vec3::new(1., 0.57, 0.15),
-        Some(Element::Lightning) => Vec3::new(0.57, 0.28, 1.),
-        Some(Element::Ice) => Vec3::new(0.26, 0.9, 1.),
-        Some(Element::Light) => Vec3::new(1., 0.88, 0.48),
-        Some(Element::Darkness) => Vec3::new(0.78, 0.1, 1.),
-        None if actor.cast_target.is_some() => Vec3::new(0.25, 1., 0.65),
-        None if matches!(actor.activity, Activity::Casting { .. }) || actor.cast_releasing => {
-            Vec3::new(0.27, 0.62, 1.)
-        }
-        None => Vec3::ONE,
+        Element::Fire => Vec3::new(1., 0.25, 0.06),
+        Element::Water => Vec3::new(0.08, 0.43, 1.),
+        Element::Wind => Vec3::new(0.21, 1., 0.53),
+        Element::Earth => Vec3::new(1., 0.57, 0.15),
+        Element::Lightning => Vec3::new(0.57, 0.28, 1.),
+        Element::Ice => Vec3::new(0.26, 0.9, 1.),
+        Element::Light => Vec3::new(1., 0.88, 0.48),
+        Element::Darkness => Vec3::new(0.78, 0.1, 1.),
     }
 }
 
@@ -102,14 +102,30 @@ fn emit(
         return;
     }
     let mut hue = rgb / peak;
-    if let Some(owner) = frame.actors.get(p.owner.index()) {
+    if let Some(element) = p.element {
         // Preserve the artist's tint on already colorful particles.
         let neutral = ((hue.min_element() - 0.65) / 0.35).clamp(0., 1.);
-        hue = hue.lerp(tint(owner), neutral);
+        hue = hue.lerp(tint(element), neutral);
     }
-    // Cast beyond the footprint of the additive artwork. The flash itself
-    // often obscures the entire center of a short-range light.
-    lights.push(point, radius * 1.45, hue, 1.8 * intensity * peak.min(1.));
+    let (point, radius, gain) = match p.source {
+        // Anchor an aura's many flames to the same sampled body center so
+        // the light selector keeps one soft glow, even as the bones move.
+        ParticleSource::Passive => {
+            let Some(actor) = frame.actors.get(p.owner.index()) else {
+                return;
+            };
+            (
+                Vec3::from_array(actor.effect_origin()),
+                (radius * 1.45).min(320.),
+                0.18,
+            )
+        }
+        // Keep weapon arcs close to the swing. Released spells need a
+        // wider reach to show beyond the bright center of the artwork.
+        ParticleSource::Action => (point, radius.min(240.), 0.22),
+        ParticleSource::Independent => (point, radius * 1.45, 1.8),
+    };
+    lights.push(point, radius, hue, gain * intensity * peak.min(1.));
 }
 
 pub(super) fn model(
@@ -140,6 +156,29 @@ pub(super) fn model(
 }
 
 pub(super) fn sprite(
+    lights: &mut Lights,
+    frame: &BattleFrame,
+    p: &ParticleFrame,
+    visual: &ParticleVisual,
+    vertices: &[GeometryVertex],
+) {
+    // Independent quads can be far apart. A single centroid would light
+    // the empty middle of an orbit or the space between animated joints.
+    if p.state.effect_group.is_some()
+        || matches!(
+            visual.geometry,
+            ParticleShape::Orbit | ParticleShape::RadialQuads { .. }
+        )
+    {
+        for quad in vertices.chunks_exact(6) {
+            footprint(lights, frame, p, visual, quad);
+        }
+    } else {
+        footprint(lights, frame, p, visual, vertices);
+    }
+}
+
+fn footprint(
     lights: &mut Lights,
     frame: &BattleFrame,
     p: &ParticleFrame,
@@ -195,15 +234,17 @@ pub(super) fn sprite(
 
 #[cfg(test)]
 mod tests {
+    use super::super::geometry::Draw;
     use super::*;
-    use crate::battle_view::fixtures::{masked_particle, particles, visual};
+    use crate::battle_view::fixtures::{masked_particle, particles};
     use crate::weapon_geometry::Vertices;
 
     #[test]
-    fn grouped_sprite_light_follows_visible_joints_and_retires_on_fade() -> anyhow::Result<()> {
+    fn separate_sprite_lights_follow_visible_joints_and_orbits() -> anyhow::Result<()> {
+        let declaration = masked_particle();
         let frame = BattleFrame::default();
-        let mut declaration = masked_particle();
-        let visual = visual(&mut declaration);
+        let mut visual = declaration.particle_visual()?.clone();
+        visual.geometry = ParticleShape::Quad;
         let mut particle = particles(1)?.remove(0);
         particle.state.effect_group = Some(0);
         let mut vertices = Vertices::default();
@@ -229,7 +270,7 @@ mod tests {
             );
         }
         let mut lights = Lights::default();
-        sprite(&mut lights, &frame, &particle, visual, &vertices);
+        sprite(&mut lights, &frame, &particle, &visual, &vertices);
         assert_eq!(lights.len(), 1);
         // A second source at that joint must merge with the existing light.
         lights.push(visible, 160., Vec3::ONE, 1.);
@@ -238,8 +279,33 @@ mod tests {
             v.color[3] = 0.;
         }
         let mut faded = Lights::default();
-        sprite(&mut faded, &frame, &particle, visual, &vertices);
+        sprite(&mut faded, &frame, &particle, &visual, &vertices);
         assert_eq!(faded.len(), 0);
+
+        // The snowfield's five small flakes must not combine into a light.
+        // Larger orbiting sprites should each light their own position.
+        visual.geometry = ParticleShape::Orbit;
+        particle.state.effect_group = None;
+        particle.state.geometry_count = 5;
+        for (size, expected) in [(32., 0), (72., 5)] {
+            particle.state.geometry = resonance_battle::ParticleGeometry::Size {
+                value: [size, size, 1200.],
+                velocity: [0.; 3],
+                acceleration: [0.; 3],
+            };
+            vertices.clear();
+            Draw::new(
+                &particle,
+                &visual,
+                declaration.template()?,
+                [64; 2],
+                Mat3::IDENTITY,
+            )
+            .particle(&mut vertices, [0., 800., 0.], None)?;
+            let mut orbit = Lights::default();
+            sprite(&mut orbit, &frame, &particle, &visual, &vertices);
+            assert_eq!(orbit.len(), expected);
+        }
         Ok(())
     }
 }

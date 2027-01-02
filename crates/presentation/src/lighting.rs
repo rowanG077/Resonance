@@ -3,10 +3,6 @@
 //! and replacing field artwork also retires the corresponding light sources.
 use bevy::{ecs::system::SystemParam, prelude::*};
 
-pub(crate) fn enhanced(options: Option<&crate::RunOptions>) -> bool {
-    !options.is_some_and(|options| options.classic_lighting)
-}
-
 /// Keep full contact at ground level, then diffuse the footprint with altitude.
 pub(crate) fn contact_strength(lift: f32, radius: f32) -> f32 {
     let reach = 2. * radius.max(1.);
@@ -100,7 +96,7 @@ type FieldViews = Or<(
 
 #[derive(SystemParam)]
 pub(crate) struct Sources<'w, 's> {
-    options: Option<Res<'w, crate::RunOptions>>,
+    graphics: crate::config::Graphics<'w>,
     field: Option<Res<'w, crate::field_effects::Artwork>>,
     field_views: Query<'w, 's, (), FieldViews>,
     battle_views: Query<'w, 's, &'static Lights>,
@@ -110,7 +106,7 @@ impl Sources<'_, '_> {
     /// Unrelated views (menus, portraits, the shadow map) never inherit a
     /// live scene's lighting, even when they share the same render target.
     pub(crate) fn for_camera(&self, camera: Entity) -> Option<Lights> {
-        if !enhanced(self.options.as_deref()) {
+        if !self.graphics.enhanced_lighting() {
             return None;
         }
         if self.field_views.contains(camera) {

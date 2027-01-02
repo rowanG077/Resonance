@@ -475,7 +475,6 @@ fn build_app(
         }
         DisplaySource::Player(override_size) => {
             let mut preferences = app.world_mut().resource_mut::<config::Preferences>();
-            options.classic_lighting |= !preferences.enhanced_lighting;
             let size = override_size.unwrap_or_else(|| preferences.settings.resolution.into());
             preferences.settings.resolution = [size.width, size.height];
             preferences

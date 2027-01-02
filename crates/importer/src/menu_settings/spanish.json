@@ -29,8 +29,8 @@
       "description": "Sincroniza los fotogramas con la pantalla\npara reducir los cortes de imagen."
     },
     "experimental_high_fps": {
-      "name": "FPS altos (experimental)",
-      "description": "Suaviza el movimiento por encima de 60 FPS.\nPuede causar pequeños fallos visuales."
+      "name": "Suavizado predictivo",
+      "description": "Predice la siguiente posición para\nsuavizar el movimiento a más de 60 FPS.\nPuede haber pequeños saltos."
     },
     "graphics_backend": {
       "name": "API gráfica",

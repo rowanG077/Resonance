@@ -1464,13 +1464,14 @@ impl AttackEvent {
                     battle.release_volley(Arc::clone(definition), actor, target, *slot, Some(id))?
                 {
                     battle.actors[actor].casting_state.power_percent = 100;
-                    battle.volleys.get_mut(&resident).unwrap().cast_pose =
-                        Some((id, sequence.action));
+                    let volley = battle.volleys.get_mut(&resident).unwrap();
+                    volley.cast_pose = Some((id, sequence.action));
                     let owner = &battle.actors[actor];
                     if let Some(appearance) = effect {
                         let request = EffectRequest {
                             target,
                             tint: *tint,
+                            element: volley.element,
                             ..appearance.centered(actor, owner)
                         };
                         battle.cues.push(if definition.transition_ticks > 0 {

@@ -85,14 +85,20 @@ pub fn options(difficulties: [&str; 3]) -> crate::options::Document {
         menu_data::{CustomizeOption, CustomizeSettings},
         options::*,
     };
+    use std::collections::BTreeMap;
+
     let settings = CustomizeSettings::default();
     let themes = std::array::from_fn(|_| settings.colors.clone());
-    let labels = |names: &[&str]| {
+    let labels = |names: &[&str]| -> BTreeMap<String, String> {
         names
             .iter()
             .map(|&name| (name.into(), name.into()))
             .collect()
     };
+    let mut captions = engine().labels.clone();
+    captions.extend(labels(&NATIVE_LABELS));
+    let mut confirmations = labels(&CONFIRMATIONS);
+    confirmations.insert("display".into(), engine().confirmations["display"].clone());
     Document {
         options: OPTIONS
             .map(|name| {
@@ -100,7 +106,11 @@ pub fn options(difficulties: [&str; 3]) -> crate::options::Document {
                     name.into(),
                     CustomizeOption {
                         name: name.into(),
-                        description: String::new(),
+                        description: if name == "controls" {
+                            engine().options["controls"].description.clone()
+                        } else {
+                            String::new()
+                        },
                     },
                 )
             })
@@ -124,19 +134,8 @@ pub fn options(difficulties: [&str; 3]) -> crate::options::Document {
         )
         .unwrap(),
         themes: WINDOWS.map(String::from).into_iter().zip(themes).collect(),
-        labels: labels(&[
-            "cancel",
-            "default",
-            "cancel_help",
-            "default_help",
-            "on",
-            "off",
-            "stereo",
-            "mono",
-            "color",
-            "volume",
-        ]),
-        confirmations: labels(&CONFIRMATIONS),
+        labels: captions,
+        confirmations,
     }
 }
 

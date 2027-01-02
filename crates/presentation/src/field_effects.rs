@@ -743,7 +743,7 @@ pub(super) fn render(
         &crate::model_asset::Batch,
     )>,
     views: Query<&Projection, With<crate::FieldCamera>>,
-    options: Option<Res<crate::RunOptions>>,
+    graphics: crate::config::Graphics,
     helper: TransformHelper,
     mut applied: ResMut<Applied>,
 ) {
@@ -808,7 +808,8 @@ pub(super) fn render(
     let brightness = future.map_or(brightness, |(w, a)| {
         brightness + (w.brightness() - brightness) * a
     });
-    let mut lights = crate::lighting::enhanced(options.as_deref())
+    let mut lights = graphics
+        .enhanced_lighting()
         .then(|| sources::Collector::new(camera, views.iter().next(), brightness));
     let mut roots = BTreeMap::new();
     for (root, part, rig, visibility, batch) in &actors {

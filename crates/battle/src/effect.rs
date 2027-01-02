@@ -2,7 +2,7 @@
 use crate::action::{finite, nonnegative};
 use crate::prelude::*;
 use crate::{BattleClock, UnisonPhase};
-use crate::{BattleFrame, EffectAppearance, ParticleId, Random, ResourceId};
+use crate::{BattleFrame, EffectAppearance, Element, ParticleId, Random, ResourceId};
 pub use resonance_content::battle_effect::EffectTint;
 use resonance_content::diagnostics::Diagnostics;
 use std::collections::VecDeque;
@@ -229,6 +229,8 @@ pub struct EffectRequest {
     pub follow: Option<EffectFollow>,
     pub scale: f32,
     pub tint: EffectTint,
+    /// Originating spell or hit, independent of the actor carrying the artwork.
+    pub element: Option<Element>,
 }
 
 impl ResourceId {
@@ -259,6 +261,7 @@ impl EffectAppearance {
             follow: None,
             scale: 1.,
             tint: Default::default(),
+            element: None,
         }
     }
 
@@ -269,6 +272,11 @@ impl EffectAppearance {
 }
 
 impl EffectRequest {
+    pub fn with_element(mut self, element: Option<Element>) -> Self {
+        self.element = element;
+        self
+    }
+
     pub fn tracked(mut self, follow: EffectFollow, scale: f32) -> Self {
         self.follow = Some(follow);
         self.scale = scale;
