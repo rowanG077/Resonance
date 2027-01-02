@@ -41,17 +41,23 @@ pub(crate) enum GroundMotion {
     Idle,
     Walk,
     Run,
+    FreeRun,
     Stop,
     Guard,
     Taunt,
 }
 
 impl GroundMotion {
+    pub(crate) fn moving(self) -> bool {
+        self.locomotion().is_some_and(crate::Locomotion::moving)
+    }
+
     pub(crate) fn locomotion(self) -> Option<crate::Locomotion> {
         Some(match self {
             Self::Idle => crate::Locomotion::Idle,
             Self::Walk => crate::Locomotion::Walk,
             Self::Run => crate::Locomotion::Run,
+            Self::FreeRun => crate::Locomotion::FreeRun,
             Self::Stop => crate::Locomotion::Stop,
             Self::Guard | Self::Taunt => return None,
         })

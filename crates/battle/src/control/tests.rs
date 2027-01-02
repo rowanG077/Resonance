@@ -20,6 +20,8 @@ const PLAYER: ActorId = ActorId(0);
 
 #[path = "combo_tests.rs"]
 mod combo_tests;
+#[path = "free_run_tests.rs"]
+mod free_run_tests;
 #[path = "heavy_tests.rs"]
 mod heavy_tests;
 #[path = "normal_guard_tests.rs"]
@@ -162,7 +164,10 @@ fn hidden_finisher_replaces_the_trained_command_once_and_teaches_a_spell_on_vict
 #[test]
 fn button_finisher_checks_output_requirements_in_addition_to_the_trigger() -> Result<()> {
     let mut prepared = prepared(Manual);
-    let output = prepared.resources.actions.insert(action(6));
+    let output = prepared
+        .resources
+        .actions
+        .insert(crate::ActionDefinition::timeline(6, 1, []));
     let setup = &mut prepared.resources.actor_setup[0];
     setup.techniques.push(finisher(output, 153, 50, true));
     setup.martial_finishers.push(crate::MartialFinisher {
@@ -182,8 +187,21 @@ fn button_finisher_checks_output_requirements_in_addition_to_the_trigger() -> Re
     battle.actors[0].hp = 50;
     assert!(!battle.try_button_finisher(buttons)?);
     battle.actors[0].hp = 49;
-    assert!(battle.try_button_finisher(buttons)?);
+    battle.step(free_run([0, 70]))?;
+    let toward = battle.direction_to(PLAYER, FIRST);
+    let mut rejected = battle.clone();
+    rejected.actors[PLAYER].tp = 0;
+    let frame = rejected.step(buttons.into())?;
+    let owner = &rejected.actors[PLAYER];
+    observe!(
+        frame.cues.iter().any(insufficient_tp),
+        owner.position => battle.actors[PLAYER].position,
+        owner.movement.locomotion => Locomotion::Idle,
+        owner.movement.direction => toward,
+    );
+    battle.step(buttons.into())?;
     assert!(battle.used_finishers.contains(&(PLAYER, output)));
+    assert_eq!(battle.actors[PLAYER].movement.direction, toward);
     Ok(())
 }
 
@@ -224,7 +242,7 @@ fn arena(mode: Control, motions: Option<ControlMotions>) -> Result<Battle> {
     Ok(b)
 }
 
-fn braking() -> Result<Battle> {
+fn running() -> Result<Battle> {
     let mut b = arena(Manual, Some(motions([2, 19, 18, 18])))?;
     let mut model = crate::tests::model_definition(7, [(0, 60.), (2, 20.), (18, 20.), (19, 20.)]);
     model.idle_motions = [Some(0), None];
@@ -233,7 +251,6 @@ fn braking() -> Result<Battle> {
     model.reactions.stopping = Some(18);
     b.show_owner(model)?;
     b.play(Hold(run(80), 24))?;
-    b.step(neutral())?;
     Ok(b)
 }
 
@@ -277,7 +294,8 @@ commands! {
         run(-80) [p] => [p.movement.locomotion => Run, p.movement.forward > 5.];
     }
 
-    stopped_speed_waits_for_the_stop_pose_before_idle_initialization(b[PLAYER] = braking()?) {
+    stopped_speed_waits_for_the_stop_pose_before_idle_initialization(b[PLAYER] = running()?) {
+        neutral() [p] => [p.movement.locomotion => Stop];
         {
             let mut attack = b.clone();
             attack.step(neutral())?;
@@ -568,6 +586,9 @@ fn assigned(id: TechniqueId) -> ControlInput {
 
 fn run(x: i8) -> BattleInput {
     input([x, 0], false)
+}
+fn free_run(stick: [i8; 2]) -> BattleInput {
+    crate::tests::free_run(PLAYER, stick)
 }
 fn strike() -> BattleInput {
     input([0; 2], true)

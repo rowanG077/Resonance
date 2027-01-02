@@ -265,6 +265,8 @@ impl Battle {
             .item_user
             .context("missing item user binding")?;
         let action = self.allocate_action_id()?;
+        self.stop_free_run(actor);
+        self.finish_selector_turn(actor);
         self.interrupt_actor(actor);
         let owner = &mut self.actors[actor];
         owner.reaction.protection.item();

@@ -7,7 +7,7 @@ use DamageKind::{Magic, Slash};
 use Draw::{ElementalReduction, Stability};
 use GuardKind::{Normal, Special};
 use HitElement::{Inherited, Neutral};
-use Locomotion::{Idle, Run};
+use Locomotion::{FreeRun, Idle, Run};
 
 const FIRE: HitElement = HitElement::Element(Element::Fire);
 const FIRE_SLOT: usize = Element::Fire as usize + 1;
@@ -103,6 +103,11 @@ fn casting_and_dash_stability_follow_gameplay_state_independently_of_portraits()
         (Activity::Casting { held: true }, Idle, false),
         (Activity::Recovering, Idle, false),
         (Activity::Idle, Run, true),
+        (Activity::Approaching, Run, true),
+        (Activity::Escaping, Run, true),
+        (Activity::Idle, FreeRun, true),
+        (Activity::Hurt, FreeRun, false),
+        (Activity::Hurt, Run, false),
         (Activity::Idle, Idle, false),
     ] {
         target.movement.locomotion = motion;

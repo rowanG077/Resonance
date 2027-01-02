@@ -175,6 +175,10 @@ impl Battle {
         if !self.actor_command_ready(actor) {
             return Ok(());
         }
+        // Auto can walk to formation or wait on an order without entering idle.
+        if companion && owner.movement.locomotion.moving() {
+            self.apply_locomotion(actor, Locomotion::Idle);
+        }
         #[cfg(feature = "test-support")]
         if self.automatic_decisions_suppressed {
             if companion && self.pending_technique(actor).is_some() {
@@ -203,15 +207,6 @@ impl Battle {
         let turn_ticks = self.prepared.actor_setup[actor].turn_ticks().unwrap_or(8);
         let owner = &mut self.actors[actor];
         owner.movement.forward = 0.;
-        if let Some(control) = &mut self.runtime[actor].control
-            && matches!(
-                owner.movement.locomotion,
-                Locomotion::Walk | Locomotion::Run
-            )
-        {
-            owner.movement.locomotion = Locomotion::Idle;
-            control.run_ticks = 0;
-        }
         if !owner.movement.turning_disabled && owner.movement.hover_ready() {
             let direction = if owner.control == Auto {
                 owner.movement.target_direction

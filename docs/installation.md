@@ -136,10 +136,23 @@ volume. Changing the audio language preserves both switches.
 
 ## Play
 
-Move with WASD or the arrow keys, confirm with Enter and open the menu with
-Tab. Hold Shift or L2 to walk. Gamepads are supported. Press F1 for fullscreen,
-F3 for performance, F4 for a performance snapshot, F6 for double speed,
-F7 to pause or resume and F8 to skip an event.
+Move with WASD, the arrow keys or the left stick. Press Enter to confirm and
+Tab to open the menu. Hold Shift or LT/L2 to walk outside battle.
+Press F1 for fullscreen, F3 for performance, F4 for a performance snapshot,
+F6 for double speed, F7 to pause or resume and F8 to skip an event.
+
+In Manual or Semi-Auto battles, hold **Shift** or **LT/L2** to use **Free Run**.
+Steer with the left stick or movement keys. Up moves away from the camera
+and Down moves toward it. Release the button to move along the line to your
+target again. Attacking, using an arte or guarding ends the run.
+
+Free Run tops out at 75% of normal running speed. You can sidestep a narrow
+attack, but you can still get hit and Semi-Auto won't block for you while
+you free-run.
+
+To change the shared button, open **Customize → Keymap** and scroll to
+**Walk / Free Run**. If you previously bound an arte to Walk alone,
+reassign it to another button or a button combination.
 
 Use **Customize** for graphics and controls. The default locations for saves
 and `config.toml` are

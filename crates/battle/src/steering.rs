@@ -211,6 +211,11 @@ impl Battle {
         if actor.airborne() {
             return true;
         }
+        // A free runner can follow the rim even when the target line crosses
+        // the middle of the arena. Keep the ordinary radius constraint.
+        if actor.free_running(self.activity(id)) {
+            return false;
+        }
         let Some(leader) = self.preferred_party_leader() else {
             return false;
         };

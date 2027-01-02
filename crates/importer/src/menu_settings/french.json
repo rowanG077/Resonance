@@ -100,6 +100,7 @@
     "action_camera_right": "Caméra / Aperçu droit",
     "action_camera_down": "Caméra / Page suivante",
     "action_camera_up": "Caméra / Page précédente",
+    "action_walk_free_run": "Marcher / Course libre",
     "action_perspective": "Changer de vue",
     "action_fullscreen": "Activer/désactiver le plein écran",
     "action_performance_overlay": "Afficher les performances",

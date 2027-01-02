@@ -964,6 +964,8 @@ impl State {
             definition.eligible_target(battle, target)
                 && battle.actors[target].reaction.combo_hits > 0
         });
+        battle.stop_free_run(actor);
+        battle.finish_selector_turn(actor);
         battle.interrupt_actor(actor);
         battle.actors[actor]
             .reaction

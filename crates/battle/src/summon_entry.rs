@@ -319,18 +319,26 @@ impl Battle {
 mod tests {
     use super::*;
     use crate::tests::prelude::*;
-    use crate::{BattleClock, ModelDefinition, tests::prepared};
+    use crate::tests::{attack, button, free_run, prepared, scenario::Step::Hold};
+    use crate::{BattleClock, ModelDefinition};
 
     #[test]
     fn entry_holds_combat_restores_formation_and_releases_once_across_flash_tail() -> Result<()> {
-        let mut battle = prepared([Side::Party, Side::Enemy, Side::Party], 0).finish()?;
+        let ally = ActorId(2);
+        let mut setup = prepared([Side::Party, Side::Enemy, Side::Party], 0);
+        setup.actors[ally].control = Control::Manual;
+        setup.resources.actor_setup[ally].control = Some(setup.controls(5., attack(90)));
+        let mut battle = setup.finish()?;
+        battle.actors[ally].position = [-300., 0., 0.];
+        battle.play(Hold(free_run(ally, [0, 70]), 8))?;
+        let z = battle.actors[ally].position[2];
+        assert!(z < -20.);
         battle.actors[0].position = [-100., 90., 20.];
         battle.actors[1].position = [300., 400., -20.];
         battle.actors[1].movement.flying = true;
         battle.actors[1].movement.hover_height = 180.;
-        battle.actors[2].position = [-300., 50., 40.];
         battle.actors[0].overlimit = crate::OverLimit::active(200)?;
-        battle.actors[2].overlimit = crate::OverLimit::new(400)?;
+        battle.actors[ally].overlimit = crate::OverLimit::new(400)?;
         let vitality: Vec<_> = battle
             .actors
             .iter()
@@ -360,7 +368,7 @@ mod tests {
         )?);
         assert!(matches!(battle.cues.first(), Some(Cue::ClearEffects)));
         assert_eq!(battle.actors[0].overlimit.remaining(), 0);
-        assert_eq!(battle.actors[2].overlimit.charge(), 400);
+        assert_eq!(battle.actors[ally].overlimit.charge(), 400);
         assert!(!battle.command_admission_allowed());
         let birth = battle.snapshot().summon.unwrap();
         observe!((birth.age, birth.hide_hud, birth.dissolve) => (None, false, 255));
@@ -391,7 +399,7 @@ mod tests {
             battle.actors.iter().map(|actor| (actor.hp, actor.tp)).collect::<Vec<_>>() => vitality,
             battle.actors[0].position => [-100., 0.1, 20.],
             battle.actors[1].position => [300., 180., -20.],
-            battle.actors[2].position => [-300., 0.1, 40.],
+            battle.actors[ally].position => [-300., 0.1, z],
         );
         for (actor, duration) in [(ActorId(0), CASTER_RECOVERY), (ActorId(1), ENEMY_RECOVERY)] {
             assert!(
@@ -402,7 +410,7 @@ mod tests {
                 "{actor:?} must start recovery on the handoff frame"
             );
         }
-        assert_eq!(battle.activity(ActorId(2)), crate::Activity::Idle);
+        assert_eq!(battle.activity(ally), Activity::Idle);
         let handed_off = battle.snapshot().summon.unwrap();
         observe!((handed_off.owner, handed_off.hide_hud, handed_off.flash) => (None, false, 248));
         let start = battle.actors[0].position;
@@ -426,6 +434,12 @@ mod tests {
                 assert!(frame.summon.is_none());
             }
         }
+        let toward = battle.direction_to(ally, ActorId(1));
+        let mut attack = crate::ControlInput::neutral(ally);
+        attack.attack = button(true);
+        battle.play(attack)?;
+        battle.until_activity(ally, Activity::Action, 15)?;
+        assert_vector_close(battle.actors[ally].facing_direction, toward, 0.001);
         battle.invalidate();
         assert!(battle.snapshot().summon.is_none());
         Ok(())

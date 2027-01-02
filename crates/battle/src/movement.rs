@@ -183,6 +183,11 @@ impl crate::Actor {
         !self.airborne() || self.movement.flying
     }
 
+    /// Recoil and breakfall retain the interrupted motion until idle restores facing.
+    pub(crate) fn free_running(&self, activity: Activity) -> bool {
+        activity == Activity::Idle && self.movement.locomotion == crate::Locomotion::FreeRun
+    }
+
     /// Movement and facing intentionally diverge during recoil, retreats and turns.
     pub(crate) fn move_and_face(&mut self, direction: [f32; 3]) {
         self.movement.direction = direction;

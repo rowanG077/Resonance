@@ -132,6 +132,7 @@ pub(crate) fn attempt(target: &mut Actor, activity: Activity, roll: impl FnOnce(
         }
         SemiAuto | Auto => {
             ready
+                && !target.free_running(activity)
                 && guard.kind != GuardKind::Special
                 && (activity != Jumping || aerial)
                 && roll() % 100 < u16::from(guard.auto_chance)

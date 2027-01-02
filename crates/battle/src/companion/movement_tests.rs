@@ -2,6 +2,64 @@ use super::*;
 use resonance_content::observe;
 
 #[test]
+fn auto_ends_player_movement_before_walking_back_to_formation() -> Result<()> {
+    use crate::Locomotion::*;
+    for (stick, motion) in [([30, 0], Walk), ([70, 0], Run), ([0, 70], FreeRun)] {
+        let mut b = prepared()?.finish()?;
+        b.set_strategy([1, 5, 3])?;
+        // Put the formation point beyond its radius so Auto must walk.
+        b.actors[LEADER].position = [300., 0., -600.];
+        b.set_control_mode(AI, Control::Manual)?;
+        let mut input = crate::ControlInput::neutral(AI);
+        input.stick = [20, 0]; // A small tilt to 30 walks, a flick to 70 runs.
+        b.play(input)?;
+        input.free_run = motion == FreeRun;
+        input.stick = stick;
+        b.play(input)?;
+        b.set_control_mode(AI, Control::Auto)?;
+        b.play(Pause)?;
+        assert_eq!(b.actors[AI].movement.locomotion, motion);
+        b.idle()?;
+        observe!(
+            b.actors[AI].movement.forward => b.controls_for(AI).walk_speed,
+            b.actors[AI].movement.locomotion => Idle,
+            b.controller(AI).unwrap().run_ticks => 0,
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn manual_attack_after_free_run_and_auto_idle_hits_the_target() -> Result<()> {
+    use crate::tests::{button, fixed_hit, fixed_melee, free_run};
+    let mut setup = prepared()?;
+    setup.actors[OPPONENT].position[0] = 80.;
+    let mut strike = fixed_melee(fixed_hit(10), 5., 5.);
+    Arc::make_mut(&mut strike).attachments = crate::MeleeVolume::Fixed([0., 0., 80.]);
+    setup.attack_mut(0).events = vec![(1, crate::AttackEvent::strike(strike, 1))];
+    let mut b = setup.finish()?;
+    b.set_strategy([1, 5, 3])?;
+    b.set_control_mode(AI, Control::Manual)?;
+    b.play(Hold(free_run(AI, [0, 70]), 6))?;
+    b.set_control_mode(AI, Control::Auto)?;
+    b.play(Wait(8))?;
+    assert_vector_close(
+        b.actors[AI].facing_direction,
+        b.direction_to(AI, OPPONENT),
+        0.001,
+    );
+    b.set_control_mode(AI, Control::Manual)?;
+    let mut attack = crate::ControlInput::neutral(AI);
+    attack.attack = button(true);
+    let hp = b.actors[OPPONENT].hp;
+    b.play(attack)?;
+    b.until_activity(AI, Activity::Action, 15)?;
+    b.play(Wait(3))?;
+    assert!(b.actors[OPPONENT].hp < hp);
+    Ok(())
+}
+
+#[test]
 fn cornered_healer_casts_after_retreat_times_out() -> Result<()> {
     let mut prepared = prepared_with_spell(spell_capabilities(true))?;
     prepared.settings.arena_boundary = true;

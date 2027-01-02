@@ -46,12 +46,14 @@ pub(crate) const RUN_STOP_AFTER_TICKS: u8 = 15;
 pub(crate) const WALK_FACING_MARGIN: f32 = 4.;
 pub(crate) const RUN_FACING_MARGIN: f32 = 8.;
 const MOVEMENT_PLAYBACK_RATE: f32 = 0.5;
+// Trading straight-line speed for steering keeps pursuit on the target line faster.
+const FREE_RUN_SPEED_SCALE: f32 = 0.75;
 const WALK_BLEND_TICKS: u8 = 3;
 pub(crate) const RUN_BLEND_TICKS: u8 = 4;
 const STOP_BLEND_TICKS: u8 = 8;
 const AERIAL_COMBO_LIFT: f32 = 8.;
 const NORMAL_LANDING_TICKS: u32 = 16;
-const RUN_REVERSE_ANGLE: f32 = 135.;
+pub(crate) const RUN_REVERSE_ANGLE: f32 = 135.;
 
 pub use resonance_content::battle_normal::document::Role as NormalAttack;
 
@@ -69,6 +71,8 @@ state_record! {
         pub fn neutral(actor: ActorId) -> Self {}
         pub actor: ActorId = actor,
         pub stick: [i8; 2],
+        /// Hold to steer on the ground using both stick axes.
+        pub free_run: bool,
         /// Fresh horizontal direction edge: left -1, neutral 0, right 1.
         pub horizontal_pressed: i8,
         /// Fresh vertical direction edge: down -1, neutral 0, up 1.
@@ -172,8 +176,27 @@ pub enum Locomotion {
     Idle,
     Walk,
     Run,
+    FreeRun,
     Stop,
     Action,
+}
+
+impl Locomotion {
+    pub(crate) fn moving(self) -> bool {
+        self == Self::Walk || self.running()
+    }
+
+    pub(crate) fn running(self) -> bool {
+        matches!(self, Self::Run | Self::FreeRun)
+    }
+
+    fn run_scale(self) -> f32 {
+        if self == Self::FreeRun {
+            FREE_RUN_SPEED_SCALE
+        } else {
+            1.
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -408,7 +431,7 @@ impl Battle {
             // callback sample must not erase another sample of that channel.
             sample.attack |= input.attack.pressed;
             sample.attack_held |= input.attack.held;
-            sample.up_pressed |= input.vertical_pressed > 0;
+            sample.up_pressed |= !input.free_run && input.vertical_pressed > 0;
             if input.cast_target_step != 0 {
                 sample.support_step = input.cast_target_step;
             }
@@ -562,14 +585,19 @@ impl Battle {
         let running_ticks = std::mem::take(&mut control.run_ticks);
         match motion {
             Walk => actor.walk(speeds.walk_speed),
-            Run => {
+            Run | FreeRun => {
                 self.ledger.achievements[i].ran = true;
                 if running_ticks == 0 {
                     actor.movement.forward = speeds.walk_speed;
                 }
-                actor.accelerate(speeds.run_speed);
+                actor.accelerate(speeds.run_speed * motion.run_scale());
                 actor.facing_direction = actor.movement.direction;
-                control.run_ticks = running_ticks.saturating_add(1);
+                // Only consecutive strides on the target line count toward dash braking.
+                control.run_ticks = if actor.movement.locomotion == motion {
+                    running_ticks.saturating_add(1)
+                } else {
+                    1
+                };
             }
             Idle => actor.movement.forward = 0.,
             Stop => {}
@@ -581,6 +609,10 @@ impl Battle {
     pub(crate) fn control_motion(&mut self, i: ActorId, motion: Locomotion) {
         use Locomotion::*;
         let previous = std::mem::replace(&mut self.actors[i].movement.locomotion, motion);
+        // A release, recovery or Auto takeover can all end a sideways stride.
+        if previous == FreeRun && motion == Idle {
+            self.refresh_selector_facing(i, self.actors[i].opponent());
+        }
         if previous == motion || motion == Idle {
             return;
         }
@@ -591,7 +623,20 @@ impl Battle {
         let rate = MOVEMENT_PLAYBACK_RATE;
         match motion {
             Walk => self.movement_pose(actor, Some(clips.walk), rate, WALK_BLEND_TICKS, true),
-            Run => self.movement_pose(actor, Some(clips.run), rate, RUN_BLEND_TICKS, true),
+            Run | FreeRun => {
+                let rate = rate * motion.run_scale();
+                if previous.running() {
+                    // Both modes use the same clip. Keep the current stride.
+                    let owner = &self.actors[actor];
+                    self.model_requests
+                        .push(crate::ModelRequest::AnimationRate {
+                            actor,
+                            rate: owner.motion_rate(rate, owner.conditions.effective()),
+                        });
+                } else {
+                    self.movement_pose(actor, Some(clips.run), rate, RUN_BLEND_TICKS, true);
+                }
+            }
             Stop => {
                 let pose = crate::Pose::new(0., rate, false, STOP_BLEND_TICKS);
                 self.request_pose(actor, Some(clips.stop), pose);

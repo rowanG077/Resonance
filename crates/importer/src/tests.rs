@@ -1068,6 +1068,9 @@ fn installed_gameplay_menu_tables_prepare_in_all_languages() -> Result<()> {
             }
         }
         if language == Language::English {
+            use resonance_content::{input::StandardAction::Walk, options};
+            let settings: options::Document = output.load(options::PATH)?;
+            assert_eq!(settings.labels[Walk.label_key()], "Walk / Free Run");
             // All languages use the same crafting recipes from the executable.
             let recipes: BTreeSet<_> = vendors
                 .values()

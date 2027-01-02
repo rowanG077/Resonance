@@ -1,5 +1,6 @@
 use super::*;
 use crate::tests::prelude::*;
+use crate::tests::{free_run, scenario::Step::Hold};
 #[path = "all_divide_tests.rs"]
 mod all_divide_tests;
 use crate::{BattleFrame, BattleInput, MotionBinding};
@@ -611,6 +612,29 @@ scenarios! {
             pending(&b, &storage, Activity::Idle);
         }
     }
+
+    queued_item_ends_free_run_and_restores_manual_aim {
+        let mut candidate = prepared(party_and_foe());
+        candidate.actors[USER].control = Control::Manual;
+        candidate.actors[FOE].position = [80., 0., 0.];
+        let controls = candidate.controls(5., crate::tests::attack(90));
+        candidate.resources.actor_setup[USER].control = Some(controls);
+        let mut b = candidate.finish()?;
+        b.play(Hold(free_run(USER, [0, 70]), 6))?;
+        let position = b.actors[USER].position;
+        let toward = b.direction_to(USER, FOE);
+        b.queue_item(gel)?;
+        storage.advance(&mut b, USE_TICKS);
+        assert_eq!(b.activity(USER), Activity::Idle);
+        assert_vector_close(b.actors[USER].facing_direction, toward, 0.001);
+        let mut attack = crate::ControlInput::neutral(USER);
+        attack.attack = crate::tests::button(true);
+        b.play(attack)?;
+        b.until_activity(USER, Activity::Action, 15)?;
+    } => [
+        position[2] < 0., b.actors[USER].position => position,
+        b.actors[USER].facing_direction => toward,
+    ];
 
     queued_item_takes_priority_over_new_player_actions {
         let mut candidate = prepared(party_and_foe());
