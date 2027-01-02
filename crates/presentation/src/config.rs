@@ -281,6 +281,11 @@ mod input_tests {
             !preferences.settings.experimental_high_fps,
             preferences.settings.graphics_backend => GraphicsBackend::Automatic,
         );
+        preferences.commit(preferences.settings.clone())?;
+        // Loading would also return true if the writer omitted the key.
+        let written: toml::Table = toml::from_str(&fs::read_to_string(&path)?)?;
+        assert_eq!(written["enhanced_lighting"].as_bool(), Some(true));
+
         let legacy = toml::to_string_pretty(&preferences.settings)?;
         fs::write(&path, &legacy)?;
         assert!(Preferences::load(path.clone())?.enhanced_lighting);
