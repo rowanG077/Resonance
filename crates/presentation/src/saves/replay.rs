@@ -259,6 +259,8 @@ pub struct CheckpointRecordingOptions {
     pub resolution: crate::Resolution,
     /// Explicit content layers, in the same order as the game command line.
     pub mods: Vec<PathBuf>,
+    /// Record the same lighting path as the player's `--classic-lighting` option.
+    pub classic_lighting: bool,
     pub paranoid: bool,
     pub window: bool,
     /// Send raw controller events through the ordinary input system.
@@ -276,6 +278,7 @@ impl CheckpointRecordingOptions {
         saves.directory.get_or_insert_with(|| output.join("slots"));
         let options = crate::RunOptions {
             mods: self.mods.clone(),
+            classic_lighting: self.classic_lighting,
             paranoid: self.paranoid,
             ..crate::RunOptions::scenario(
                 &self.assets,

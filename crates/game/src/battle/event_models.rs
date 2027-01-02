@@ -18,6 +18,7 @@ pub fn idle_actor(state: resonance_battle::Actor) -> resonance_battle::ActorFram
         paralysis_recoil: false,
         normal_landing_attack: false,
         cast_releasing: false,
+        cast_element: None,
         cast_target: None,
         stun_remaining: 0,
         stun_struggling: false,

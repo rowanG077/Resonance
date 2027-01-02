@@ -7,6 +7,7 @@ use crate::prelude::*;
 use resonance_events::effect::Blend;
 #[path = "effects_geometry.rs"]
 mod geometry;
+mod lighting;
 #[path = "effects_resident.rs"]
 pub(super) mod resident;
 
@@ -14,6 +15,7 @@ use super::{ActorOrder, Batch, LAYER};
 use crate::{
     draw_order::{DrawOrder, Layer},
     gpu_prepare as gpu,
+    lighting::Lights,
     materials::TitleSurface,
     scene::SampledImages,
 };
@@ -40,6 +42,7 @@ type Pages = BTreeSet<Page>;
 struct Bank {
     render: RenderEffect,
     images: BTreeMap<Page, Handle<Image>>,
+    unlit: BTreeSet<u16>,
 }
 
 /// Both the encounter and the resident cache use the actual texture pages.
@@ -115,7 +118,12 @@ impl Bank {
                 .context("particle texture page missing")?;
             images.insert(key, load_image(image)?);
         }
-        Ok(Self { render, images })
+        let unlit = lighting::unlit(&render.source);
+        Ok(Self {
+            render,
+            images,
+            unlit,
+        })
     }
 
     fn members(&self) -> impl Iterator<Item = (&Declaration, &EffectVariants)> {
@@ -219,14 +227,15 @@ pub(super) struct Placement {
 
 #[derive(Clone, Copy)]
 pub(super) enum View<'a> {
-    Battle(
-        &'a BattleFrame,
-        Mat3,
-        Option<(
+    Battle {
+        frame: &'a BattleFrame,
+        camera: Mat3,
+        trails: Option<(
             &'a super::trails::Trails,
             &'a super::interpolation::Input<'a>,
         )>,
-    ),
+        enhanced: bool,
+    },
     Menu(&'a [ModelFrame], Placement),
 }
 
@@ -490,15 +499,24 @@ impl Effects {
         commands: &mut Commands,
         batches: &mut Query<&mut Batch>,
         surfaces: &mut Assets<TitleSurface>,
-    ) -> Result<()> {
+    ) -> Result<Lights> {
         let (bodies, camera, placement) = match view {
-            View::Battle(frame, camera, _) => (frame.models.as_slice(), camera, None),
+            View::Battle { frame, camera, .. } => (frame.models.as_slice(), camera, None),
             View::Menu(bodies, placement) => {
                 // Billboards face the viewport camera in the actor's space.
                 // Undo only the rotation so their authored sizes still scale.
                 let (_, rotation, _) = placement.transform.to_scale_rotation_translation();
                 (bodies, Mat3::from_quat(rotation.inverse()), Some(placement))
             }
+        };
+        let mut lights = Lights::default();
+        let illuminated = match view {
+            View::Battle {
+                frame,
+                enhanced: true,
+                ..
+            } if frame.hourglass_remaining == 0 => Some(frame),
+            _ => None,
         };
         self.models.placement = placement;
         self.models.retain(particles, commands, batches, surfaces);
@@ -509,16 +527,27 @@ impl Effects {
                 continue;
             };
             let mut draw = || {
-                let member = self
+                let bank = self
                     .banks
                     .get(&p.resource)
-                    .and_then(|b| b.declaration(p.member))
+                    .context("unprepared model particle resource")?;
+                let member = bank
+                    .declaration(p.member)
                     .context("unprepared model particle declaration")?;
                 let visual = member.model_visual()?;
                 let pass = order.effect(p.draw_after, !visual.before_actor)?;
                 let style = ModelStyle::new(visual, p.state.colors[0][3] == 255);
-                self.models
-                    .apply(p, style, pass, index, light, commands, batches, surfaces)
+                let drawn = self
+                    .models
+                    .apply(p, style, pass, index, light, commands, batches, surfaces)?;
+                if drawn
+                    && style.blend == Blend::Additive
+                    && let Some(frame) = illuminated
+                    && !bank.unlit.contains(&p.member)
+                {
+                    lighting::model(&mut lights, frame, p, model);
+                }
+                Ok(())
             };
             if let Err(error) = draw() {
                 self.models.hide((p.id, model.resource), commands);
@@ -609,6 +638,11 @@ impl Effects {
                     for v in out.iter_mut() {
                         v.normal = [f32::from(x), f32::from(y), 0., 0.];
                     }
+                } else if key.blend == Blend::Additive
+                    && let Some(frame) = illuminated
+                    && !bank.unlit.contains(&p.member)
+                {
+                    lighting::sprite(&mut lights, frame, p, visual, out);
                 }
                 Ok(())
             };
@@ -643,9 +677,14 @@ impl Effects {
         });
         let result = match view {
             View::Menu(..) => sprites,
-            View::Battle(frame, _, trails) => {
+            View::Battle {
+                frame,
+                trails,
+                enhanced,
+                ..
+            } => {
                 match sprites {
-                    Ok(()) => Self::shadows(&self.materials, &mut stream, frame, models)?,
+                    Ok(()) => Self::shadows(&self.materials, &mut stream, frame, models, enhanced)?,
                     Err(error) => self.diagnostics.report("battle effects", error)?,
                 }
                 if let Some((trails, input)) = trails {
@@ -665,7 +704,11 @@ impl Effects {
             pose,
             RenderLayers::layer(placement.map_or(LAYER, |p| p.layer)),
         );
-        result
+        result?;
+        if let Some(frame) = illuminated {
+            lighting::casting(&mut lights, frame);
+        }
+        Ok(lights)
     }
 
     fn shadows(
@@ -673,6 +716,7 @@ impl Effects {
         stream: &mut StreamWriter,
         frame: &BattleFrame,
         models: &BTreeMap<ResourceId, super::Model>,
+        enhanced: bool,
     ) -> Result<()> {
         for additive in [false, true] {
             let surface = &materials[&shadow_key(additive)];
@@ -693,7 +737,14 @@ impl Effects {
                                 shadow.position[1],
                             )
                         {
-                            geometry::shadows(out, [(point, radius, shadow.color)]);
+                            if enhanced {
+                                // The interpolated root follows jumps and carried actors.
+                                // Grounding the soles is a drawing correction, not lift.
+                                let lift = body.world[3][1] - body.sole_lift;
+                                geometry::contact_shadow(out, point, radius, shadow.color, lift);
+                            } else {
+                                geometry::shadows(out, [(point, radius, shadow.color)]);
+                            }
                         }
                     }
                 }
@@ -1267,6 +1318,7 @@ mod tests {
         let keys = material_keys(&Bank {
             render,
             images: default(),
+            unlit: default(),
         })
         .unwrap();
         resonance_content::observe!(

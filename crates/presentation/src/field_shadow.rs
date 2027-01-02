@@ -62,6 +62,7 @@ impl Artwork {
         }
         let surface = TitleSurface {
             field_fog: true,
+            contact_shadow_uv: Vec2::from_array(self.spec.uv_size),
             tint: Vec4::new(0., 0., 0., f32::from(self.spec.alpha) / 255.),
             blend: Some(Blend::Alpha),
             depth_write: false,
@@ -214,6 +215,7 @@ pub(super) fn sync(
 pub(super) fn pose(
     art: Res<Art>,
     state: State,
+    options: Option<Res<crate::RunOptions>>,
     mut prediction: Option<ResMut<super::Prediction>>,
     actors: Query<(Entity, &ActorPart)>,
     mut transforms: ParamSet<(
@@ -229,6 +231,7 @@ pub(super) fn pose(
     mut applied: ResMut<Applied>,
     mut materials: ResMut<Assets<TitleSurface>>,
 ) {
+    let enhanced = crate::lighting::enhanced(options.as_deref());
     // Animation has run, but propagation has not. Compute this tick's joint
     // transforms explicitly so moving characters do not leave a delayed shadow.
     let helper = transforms.p0();
@@ -285,12 +288,6 @@ pub(super) fn pose(
             alpha += (f32::from(next.shadow_alpha) / 255. - alpha) * fraction;
             radius += (next.shadow_radius - radius) * fraction;
         }
-        if materials
-            .get(&material.0)
-            .is_some_and(|m| m.tint.w != alpha)
-        {
-            materials.get_mut(&material.0).unwrap().tint.w = alpha;
-        }
         // Overlapping black-alpha quads still round differently when reordered.
         let actor_order = state
             .events
@@ -307,8 +304,7 @@ pub(super) fn pose(
             && pose.casts_shadow
             && let Some((anchor, ground_point)) = anchor
         {
-            let scale = radius / resonance_events::Actor::DEFAULT_RADIUS;
-            transform.scale = Vec3::new(scale, scale, 1.);
+            let mut foot_height = ground_point[2];
             let on_floor = place(
                 &mut transform,
                 *anchor,
@@ -327,6 +323,7 @@ pub(super) fn pose(
                 let surface = collision.ground_surface(next.position);
                 let height =
                     surface.map_or(next.position[2], |s| s.height) + art.shadows.spec.height_offset;
+                foot_height += (next.position[2] - foot_height) * fraction;
                 transform.translation.z += (height - transform.translation.z) * fraction;
                 if let Some(surface) = surface.filter(|_| on_floor) {
                     let rotation =
@@ -334,9 +331,29 @@ pub(super) fn pose(
                     transform.rotation = transform.rotation.slerp(rotation, fraction);
                 }
             }
+            let mut scale = radius / resonance_events::Actor::DEFAULT_RADIUS;
+            if enhanced {
+                // Measure separation from the same moving support used to draw
+                // the quad. Neither the hip height nor the depth bias is lift.
+                let floor = transform.translation.z - art.shadows.spec.height_offset;
+                let strength = crate::lighting::contact_strength(
+                    foot_height - floor,
+                    art.shadows.spec.half_size * scale,
+                );
+                // Widen the footprint to compensate for the softer atlas mask.
+                scale *= 1.18 + 0.38 * (1. - strength);
+                alpha *= strength;
+            }
+            transform.scale = Vec3::new(scale, scale, 1.);
             shadow.1 = actor.instance;
             *visibility = Visibility::Inherited;
             applied.ack(Request::Shadow(shadow.0));
+        }
+        if materials
+            .get(&material.0)
+            .is_some_and(|m| m.tint.w != alpha)
+        {
+            materials.get_mut(&material.0).unwrap().tint.w = alpha;
         }
     }
 }

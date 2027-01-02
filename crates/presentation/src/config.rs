@@ -14,6 +14,8 @@ use std::{
 pub(crate) struct Preferences {
     /// At the title, battle_rank is the default difficulty for New Game.
     pub settings: CustomizeSettings,
+    /// Player-only option, independent of Customize drafts and save slots.
+    pub enhanced_lighting: bool,
     file: Option<PathBuf>,
     /// Once the library is open, Customize can request a translation that
     /// hasn't loaded yet. All writes, including retries, use this working pair.
@@ -36,6 +38,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             settings: CustomizeSettings::default(),
+            enhanced_lighting: true,
             file: None,
             applied_languages: None,
             retry_at: None,
@@ -47,22 +50,31 @@ impl Default for Preferences {
 impl Preferences {
     pub fn load(file: PathBuf) -> Result<Self> {
         let load_error = || format!("Cannot load {}", file.display());
-        let (settings, implicit) = match fs::read_to_string(&file) {
-            Ok(text) => (toml::from_str(&text).with_context(load_error)?, None),
-            Err(error) if error.kind() == ErrorKind::NotFound => (
-                CustomizeSettings::default(),
-                Some(LearningDefaults::default()),
-            ),
+        let mut preferences = match fs::read_to_string(&file) {
+            Ok(text) => Self::parse(&text).with_context(load_error)?,
+            Err(error) if error.kind() == ErrorKind::NotFound => Self::default(),
             Err(error) => return Err(error).with_context(load_error),
         };
-        settings.validate().with_context(load_error)?;
-        Ok(Self {
-            settings,
-            file: Some(file),
-            applied_languages: None,
-            retry_at: None,
-            implicit,
-        })
+        preferences.settings.validate().with_context(load_error)?;
+        preferences.file = Some(file);
+        Ok(preferences)
+    }
+
+    fn parse(text: &str) -> Result<Self> {
+        let mut fields: toml::Table = toml::from_str(text)?;
+        let mut preferences = Self::default();
+        if let Some(value) = fields.remove("enhanced_lighting") {
+            preferences.enhanced_lighting =
+                value.try_into().context("invalid enhanced_lighting")?;
+            // A lighting-only file must still inherit gameplay defaults from
+            // the library and preserve learned artes when loading a slot.
+            if fields.is_empty() {
+                return Ok(preferences);
+            }
+        }
+        preferences.settings = fields.try_into()?;
+        preferences.implicit = None;
+        Ok(preferences)
     }
 
     /// A missing config starts with the same gameplay defaults as Customize.
@@ -131,12 +143,21 @@ impl Preferences {
             settings.text_language.clone_from(text);
             settings.audio_language.clone_from(audio);
         }
-        let result = toml::to_string_pretty(&settings)
-            .context("serialize config.toml")
-            .and_then(|text| {
-                resonance_formats::save::replace_file(file, text.as_bytes())
-                    .context("write config.toml")
-            });
+        #[derive(serde::Serialize)]
+        struct ConfigFile<'a> {
+            enhanced_lighting: bool,
+            #[serde(flatten)]
+            settings: &'a CustomizeSettings,
+        }
+        let result = toml::to_string_pretty(&ConfigFile {
+            enhanced_lighting: self.enhanced_lighting,
+            settings: &settings,
+        })
+        .context("serialize config.toml")
+        .and_then(|text| {
+            resonance_formats::save::replace_file(file, text.as_bytes())
+                .context("write config.toml")
+        });
         self.retry_at = result
             .is_err()
             .then(|| Instant::now() + Duration::from_secs(30));
@@ -251,6 +272,7 @@ mod input_tests {
         let path = root.path().join("config.toml");
         let mut preferences = Preferences::load(path.clone())?;
         resonance_content::observe!(
+            preferences.enhanced_lighting,
             preferences.settings.text_language => "english",
             preferences.settings.audio_language => "english",
             preferences.settings.display_mode => DisplayMode::Windowed,
@@ -259,6 +281,12 @@ mod input_tests {
             !preferences.settings.experimental_high_fps,
             preferences.settings.graphics_backend => GraphicsBackend::Automatic,
         );
+        let legacy = toml::to_string_pretty(&preferences.settings)?;
+        fs::write(&path, &legacy)?;
+        assert!(Preferences::load(path.clone())?.enhanced_lighting);
+        fs::write(&path, format!("enhanced_lighting = false\n{legacy}"))?;
+        preferences = Preferences::load(path.clone())?;
+        assert!(!preferences.enhanced_lighting);
         for (index, anti_aliasing) in resonance_content::menu_data::AntiAliasing::ALL
             .into_iter()
             .enumerate()
@@ -280,8 +308,14 @@ mod input_tests {
                 ..preferences.settings.clone()
             };
             preferences.commit(settings.clone())?;
-            assert_eq!(Preferences::load(path.clone())?.settings, settings);
+            let saved = Preferences::load(path.clone())?;
+            assert_eq!(saved.settings, settings);
+            assert!(!saved.enhanced_lighting);
         }
+        let only_lighting = Preferences::parse("enhanced_lighting = false")?;
+        assert!(!only_lighting.enhanced_lighting && only_lighting.implicit.is_some());
+        assert!(Preferences::parse("enhanced_lighting = 1").is_err());
+        assert!(Preferences::parse(&format!("unknown_option = true\n{legacy}")).is_err());
         Ok(())
     }
 
@@ -312,7 +346,9 @@ mod input_tests {
         let mut old = String::new();
         reader.read_to_string(&mut old)?;
         drop(reader);
-        assert_eq!(toml::from_str::<CustomizeSettings>(&old)?, initial);
+        let snapshot = Preferences::parse(&old)?;
+        assert!(snapshot.enhanced_lighting);
+        assert_eq!(snapshot.settings, initial);
         let saved = Preferences::load(path.clone())?.settings;
         assert_eq!(saved.text_language, "english");
         assert_eq!(saved.message_speed, 7);

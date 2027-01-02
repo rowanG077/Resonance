@@ -19,6 +19,7 @@ mod tests {
     fn default_tolerant_and_explicit_paranoid_share_other_options() {
         let normal = parse(&["save", "replay.json", "output"]).unwrap();
         assert!(!normal.paranoid);
+        assert!(!normal.classic_lighting);
         assert!(normal.mods.is_empty());
         let strict = parse(&[
             "--paranoid",
@@ -31,12 +32,14 @@ mod tests {
             "640x480",
             "--save-directory",
             "slots",
+            "--classic-lighting",
             "--mod",
             "patch",
         ])
         .unwrap();
         resonance_content::observe!(
             strict.paranoid,
+            strict.classic_lighting,
             strict.mods => [PathBuf::from("base"), PathBuf::from("patch")],
             strict.saves.directory => Some(PathBuf::from("slots")),
             strict.resolution => resonance_presentation::Resolution::default(),
@@ -49,6 +52,7 @@ mod tests {
             let base = ["save", "replay.json", "output"];
             for suffix in [
                 vec!["--typo"],
+                vec!["--classic-lighting", "--classic-lighting"],
                 vec!["--mod"],
                 vec!["--mod", "--window"],
                 vec!["--save-directory"],

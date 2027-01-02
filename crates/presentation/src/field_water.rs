@@ -60,7 +60,7 @@ impl Artwork {
 }
 
 #[derive(Component)]
-pub(super) struct ReflectionCamera;
+pub(crate) struct ReflectionCamera;
 
 #[derive(Asset, TypePath, Debug, Clone)]
 pub(crate) struct Surface {

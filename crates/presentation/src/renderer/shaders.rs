@@ -6,7 +6,7 @@ use bevy::{prelude::*, render::render_resource::VertexState};
 #[derive(Resource)]
 pub struct FrameShaders {
     // Keep imported modules alive for the lifetime of the renderer.
-    _libraries: [Handle<Shader>; 5],
+    _libraries: [Handle<Shader>; 6],
     pub surface_vertex: Handle<Shader>,
     pub surface_fragment: Handle<Shader>,
     pub flat: Handle<Shader>,
@@ -37,6 +37,7 @@ impl FrameShaders {
                 shader!("effect_depth"),
                 shader!("surface_vertex"),
                 shader!("surface_bindings"),
+                shader!("surface_lighting"),
             ],
             fullscreen: shader!("fullscreen_vertex_shader"),
             surface_vertex: shader!("native_surface_vertex"),

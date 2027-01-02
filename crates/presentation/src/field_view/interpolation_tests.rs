@@ -187,14 +187,23 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
         )
             .chain(),
     );
-    for alpha in [0., 0.25, 0.5, 0.75, 1., 0.5, 0.] {
+    app.insert_resource(crate::test_support::run_options(&install.root));
+    let fractions = [0., 0.25, 0.5, 0.75, 1., 0.5, 0.];
+    for (classic, alpha) in [false, true]
+        .into_iter()
+        .flat_map(|classic| fractions.map(|alpha| (classic, alpha)))
+    {
+        app.edit_resource::<crate::RunOptions>().classic_lighting = classic;
         app.edit_resource::<Prediction>().alpha = alpha;
         draw.run(app.world_mut());
         let mut shadows = app
             .world_mut()
             .query::<(&Transform, &MeshMaterial3d<TitleSurface>)>();
         let (shadow, material) = shadows.single(app.world())?;
-        let scale = (42. * (1. - alpha) + 14. * alpha) / 42.;
+        // The rising platform keeps this shadow at full contact. Only the
+        // extra width for the softened edge should change between modes.
+        let spread = if classic { 1. } else { 1.18 };
+        let scale = spread * (42. * (1. - alpha) + 14. * alpha) / 42.;
         assert!(
             shadow
                 .scale

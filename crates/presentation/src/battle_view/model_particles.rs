@@ -234,6 +234,7 @@ impl Pool {
         }
     }
 
+    /// Disabled templates and attachment-only models submit no visible layers.
     #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &mut self,
@@ -245,7 +246,7 @@ impl Pool {
         commands: &mut Commands,
         batches: &mut Query<&mut Batch>,
         surfaces: &mut Assets<TitleSurface>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let model = particle
             .model
             .as_ref()
@@ -256,7 +257,7 @@ impl Pool {
             .context("unprepared model particle template")?;
         match template.state {
             TemplateState::Pending => anyhow::bail!("model particle template is not ready"),
-            TemplateState::Disabled => return Ok(()),
+            TemplateState::Disabled => return Ok(false),
             TemplateState::Ready => {}
         }
         (model.bones.len() >= template.required_bones)
@@ -336,7 +337,7 @@ impl Pool {
             commands.entity(root).insert_if_neq(Visibility::Inherited);
         }
         instance.style = Some(style);
-        Ok(())
+        Ok(!template.layers.is_empty())
     }
 
     pub fn stats(&self) -> Stats {

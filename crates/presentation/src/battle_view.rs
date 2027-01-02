@@ -1059,6 +1059,7 @@ impl View {
     pub fn apply(
         &mut self,
         camera_entity: Entity,
+        enhanced: bool,
         frame: &BattleFrame,
         sampling_input: interpolation::Input<'_>,
         commands: &mut Commands,
@@ -1165,12 +1166,13 @@ impl View {
             batches,
             surfaces,
         )?;
-        self.effects.apply(
-            effects::View::Battle(
+        let lights = self.effects.apply(
+            effects::View::Battle {
                 frame,
-                Mat3::from_quat(camera_pose.rotation),
-                Some((&self.trails, &sampling_input)),
-            ),
+                camera: Mat3::from_quat(camera_pose.rotation),
+                trails: Some((&self.trails, &sampling_input)),
+                enhanced,
+            },
             &self.models.fixed,
             &frame.particles,
             sampling.sparkles(),
@@ -1180,6 +1182,9 @@ impl View {
             batches,
             surfaces,
         )?;
+        if enhanced {
+            commands.entity(camera_entity).insert(lights);
+        }
         self.sampling = sampling;
         Ok(())
     }
@@ -1717,6 +1722,7 @@ impl Part {
             crate::materials::update_surface!(
                 surface,
                 red_channel:red, ambient_scale:ambient, tint:tint, field_light:field_light,
+                local_receiver: matches!(appearance.texture, TextureFrame::Scenery { .. }),
                 uv_offsets:uv, fog_range:fog_range, fog_color:fog_color,
             );
             if let Some((key, previous)) = pass {

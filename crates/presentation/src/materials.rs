@@ -180,6 +180,10 @@ scene_surface! {
         field_light: Vec4 = Vec4::ZERO,
         shade_colors: [Vec4; 2] = [Vec4::ONE; 2],
         scenery_lighting: SceneryLighting = SceneryLighting::default(),
+        /// Allow light from nearby effects to fall on this piece of scenery.
+        local_receiver: bool = false,
+        /// Extent of the field shadow within its atlas. Zero for all other draws.
+        contact_shadow_uv: Vec2 = Vec2::ZERO,
         /// Scene fog: RGB color, depth start/end, and nonlinear exponent (zero is linear).
         fog_color: Vec4 = Vec4::ZERO,
         fog_range: Vec4 = Vec4::ZERO,
@@ -261,11 +265,14 @@ pub struct SurfaceUniform {
     fog_range: Vec4,
     alpha_cutoff: f32,
     flags: u32,
-    padding: [u32; 2],
+    contact_shadow_uv: Vec2,
     ambient_scale: Vec4,
 }
 impl From<&TitleSurface> for SurfaceUniform {
     fn from(value: &TitleSurface) -> Self {
+        // Keep faded characters lit, but exclude luminous passes and overlays.
+        let receiver = matches!(value.blend, None | Some(Blend::Alpha | Blend::Previous))
+            && (value.toon_ramp.is_some() || (value.local_receiver && value.depth_write));
         let mut uniform = Self {
             uv_offsets: value.uv_offsets,
             uv_scales: value.uv_scales,
@@ -284,8 +291,9 @@ impl From<&TitleSurface> for SurfaceUniform {
                 | (u32::from(value.clip_below_floor) << 1)
                 | (u32::from(value.vertex_color) << 2)
                 | (u32::from(value.toon_ramp.is_some()) << 3)
-                | (u32::from(value.additive_light) << 6),
-            padding: [0; 2],
+                | (u32::from(value.additive_light) << 6)
+                | (u32::from(receiver) << 9),
+            contact_shadow_uv: value.contact_shadow_uv,
             ambient_scale: value.ambient_scale.extend(if value.ambient_modulation {
                 1.
             } else {
@@ -482,8 +490,22 @@ mod tests {
                 ..ordinary.clone()
             };
             assert!(SurfaceKey::from(&surface) == key);
-            assert_eq!(SurfaceUniform::from(&surface).flags, flags);
+            let receiver = if flags & 8 != 0 { 512 } else { 0 };
+            assert_eq!(SurfaceUniform::from(&surface).flags, flags | receiver);
         }
+        let mut scenery = TitleSurface {
+            local_receiver: true,
+            ..ordinary
+        };
+        assert!(SurfaceKey::from(&scenery) == key);
+        assert_ne!(SurfaceUniform::from(&scenery).flags & 512, 0);
+        scenery.depth_write = false;
+        assert_eq!(SurfaceUniform::from(&scenery).flags & 512, 0);
+        scenery.toon_ramp = Some(Handle::default());
+        scenery.blend = Some(Blend::Alpha);
+        assert_ne!(SurfaceUniform::from(&scenery).flags & 512, 0);
+        scenery.blend = Some(Blend::Additive);
+        assert_eq!(SurfaceUniform::from(&scenery).flags & 512, 0);
     }
 
     #[test]

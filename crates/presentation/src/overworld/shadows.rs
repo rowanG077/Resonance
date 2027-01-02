@@ -175,6 +175,7 @@ mod tests {
             ))
             .id();
         world.spawn((
+            crate::FieldCamera,
             Camera3d::default(),
             RenderTarget::Image(scene.clone().into()),
             Transform::from_xyz(0., 0., 100.),

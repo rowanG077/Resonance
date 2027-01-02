@@ -713,6 +713,11 @@ state_record! {
         pub normal_landing_attack: bool = sequence.is_some_and(Sequence::in_normal_landing_window),
         /// The paid spell release pose or its recovery, distinct from chanting.
         pub cast_releasing: bool = cast_releasing,
+        /// The current spell's authored element through its release and recovery.
+        pub cast_element: Option<crate::Element> = sequence.and_then(|s| match &s.definition {
+            ActionDefinition::Casting(cast) => cast.threat?.element,
+            _ => None,
+        }),
         pub cast_target: Option<CastTarget> = cast_target,
         /// Remaining controller updates, used by the attached stun birds.
         pub stun_remaining: u32 = stun_remaining,

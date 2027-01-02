@@ -1556,6 +1556,9 @@ fn instances(
                 let slots = part.field_materials(&mut surfaces, |surface, spec| {
                     // Field lighting and tint are applied by the pose system.
                     surface.additive_light = false;
+                    surface.local_receiver = (SCENERY_RESOURCE_BASE
+                        ..=SCENERY_RESOURCE_BASE + u32::from(u16::MAX))
+                        .contains(&resource);
                     surface.tint = Vec4::ONE;
                     if !art.unlit {
                         surface.toon_ramp = art.toon_ramp_for(resource, index, spec, None);

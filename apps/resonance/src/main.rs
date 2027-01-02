@@ -73,6 +73,9 @@ struct Player {
     /// Override the saved render resolution at startup (WIDTHxHEIGHT).
     #[arg(long, conflicts_with_all = ["capture", "recording"])]
     resolution: Option<presentation::Resolution>,
+    /// Use the original vertex lighting and contact shadows without added light sources.
+    #[arg(long)]
+    classic_lighting: bool,
     /// Record the player's music/cue source to WAV without any window/audio device.
     #[arg(long)]
     record_music: Option<PathBuf>,
@@ -199,6 +202,7 @@ fn run(mut args: Player, assets: PathBuf, mods: Vec<PathBuf>) -> anyhow::Result<
         assets = ?assets, mods = ?mods,
         load = ?args.load, saves = ?args.save_directory, resolution = ?args.resolution,
         silent = args.silent, paranoid = args.paranoid, capture = ?args.capture,
+        classic_lighting = args.classic_lighting,
         "Launch options"
     );
     if let Some(key) = args.preview_effect {
@@ -252,6 +256,7 @@ fn run(mut args: Player, assets: PathBuf, mods: Vec<PathBuf>) -> anyhow::Result<
             record_playthrough: args.record_playthrough,
             record_title_ticks: args.record_title_ticks,
             speculative: args.speculative,
+            classic_lighting: args.classic_lighting,
         },
         PerformanceOptions {
             overlay: args.perf_overlay,
@@ -336,7 +341,10 @@ mod tests {
 
     #[test]
     fn loaded_save_capture_uses_the_scene_runner_but_play_does_not() {
-        check_capture(&parse("--load save.json --capture field.png"));
+        let args = parse("--load save.json --capture field.png --classic-lighting");
+        check_capture(&args);
+        assert!(args.player.classic_lighting);
+        assert!(!parse("").player.classic_lighting);
         assert!(parse("--load save.json").player.capture_target().is_none());
     }
 

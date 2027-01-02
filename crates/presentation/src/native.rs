@@ -400,6 +400,7 @@ pub(crate) struct View {
     pub clip_from_world: Mat4,
     pub view_from_world: Mat4,
     pub shadow_pass: bool,
+    pub lights: Option<crate::lighting::Lights>,
     /// Linear color and start/end range of the camera's distance fog.
     pub fog: Option<([f32; 4], [f32; 2])>,
     pub draws: Range<usize>,
@@ -1238,6 +1239,7 @@ fn compile(
     cameras: Query<SceneCamera>,
     dissolves: Query<crate::field_dissolve::NativeQuery>,
     refractions: Query<&crate::field_refraction::NativeRefraction>,
+    lighting: crate::lighting::Sources,
     mut content: Content,
     mut compiled: ResMut<Compiled>,
 ) {
@@ -1363,6 +1365,7 @@ fn compile(
             clip_from_world,
             view_from_world,
             shadow_pass: shadow,
+            lights: lighting.for_camera(candidate.entity),
             fog: fog.map(|fog| (fog.color.to_linear().to_f32_array(), [fog.start, fog.end])),
             draws,
             sort,

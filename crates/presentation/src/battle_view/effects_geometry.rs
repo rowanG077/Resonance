@@ -69,6 +69,53 @@ pub(super) fn shadows(
     }
 }
 
+/// Keep the actor's contact core and feather its penumbra in the existing
+/// shadow batch. Each annulus abuts the next, so alpha is applied only once.
+pub(super) fn contact_shadow(
+    vertices: &mut Vertices,
+    position: [f32; 3],
+    radius: f32,
+    rgba: [u8; 4],
+    lift: f32,
+) {
+    let center = Vec3::from_array(position);
+    let strength = crate::lighting::contact_strength(lift, radius);
+    // At ground level these radii and weights preserve the integrated
+    // opacity of the original linear fan. The game already reduces the
+    // authored radius in flight, so cap the additional spread.
+    let outer = radius * (1.12 + 0.4 * (1. - strength));
+    let mut core = rgba.map(|v| f32::from(v) / 255.);
+    core[3] *= strength;
+    let colors = [0.85, 0.24, 0.].map(|weight| {
+        let mut color = core;
+        color[3] *= weight;
+        color
+    });
+    let spoke = |i: usize| {
+        let angle = (i % SHADOW_SEGMENTS) as f32 * std::f32::consts::TAU / SHADOW_SEGMENTS as f32;
+        let (sin, cos) = angle.sin_cos();
+        let radial = Vec3::new(cos, 0., -sin) * outer;
+        [0.25, 0.58, 1.].map(|fraction| center + radial * fraction)
+    };
+    let mut a = spoke(0);
+    for i in 1..=SHADOW_SEGMENTS {
+        let b = spoke(i);
+        vertices.triangle(
+            [a[0], b[0], center],
+            [colors[0], colors[0], core],
+            [[0.; 2]; 3],
+        );
+        for j in 1..a.len() {
+            vertices.quad(
+                [a[j], b[j], a[j - 1], b[j - 1]],
+                [[0.; 2]; 4],
+                [colors[j], colors[j], colors[j - 1], colors[j - 1]],
+            );
+        }
+        a = b;
+    }
+}
+
 pub(super) fn validate(declaration: &Declaration) -> Result<()> {
     if matches!(declaration, Declaration::ModelParticle { .. }) {
         return Ok(());
@@ -1333,6 +1380,24 @@ mod tests {
         assert!(colors.iter().any(|c| c[3] == 1.));
         assert!(colors.iter().any(|c| c[3] == 128. / 255.));
         assert!(colors.iter().all(|c| (0. ..=1.).contains(&c[3])));
+
+        let footprint = |lift| {
+            let mut disc = Vertices::default();
+            contact_shadow(&mut disc, [0., 1., 0.], 20., [0, 0, 0, 128], lift);
+            // The fan and both annuli must survive back-face culling.
+            for triangle in disc.as_chunks::<3>().0 {
+                let [a, b, c] = triangle.each_ref().map(point);
+                assert!((b - a).cross(c - a).y > 0.);
+            }
+            let peak = disc.iter().map(|v| v.color[3]).fold(0., f32::max);
+            let edge = disc.iter().map(|v| v.position[0]).fold(0., f32::max);
+            assert!(disc.iter().any(|v| v.color[3] > 0. && v.color[3] < peak));
+            (peak, edge)
+        };
+        let ground = footprint(0.);
+        let airborne = footprint(60.);
+        assert_eq!(ground.0, 128. / 255.);
+        assert!(airborne.0 < ground.0 && airborne.1 > ground.1);
     }
 
     #[test]

@@ -6,9 +6,20 @@ use resonance_events::battle::{DefeatPolicy, Encounter, Setup};
 use std::{fs, path::PathBuf};
 
 fn main() -> Result<()> {
-    let mut args = std::env::args().skip(1);
+    let mut classic_lighting = false;
+    let mut positional = Vec::new();
+    for arg in std::env::args().skip(1) {
+        if arg == "--classic-lighting" {
+            (!classic_lighting).require("duplicate --classic-lighting")?;
+            classic_lighting = true;
+        } else {
+            (!arg.starts_with("--")).require_with(|| format!("unknown option {arg}"))?;
+            positional.push(arg);
+        }
+    }
+    let mut args = positional.into_iter();
     let save = PathBuf::from(args.next().context(
-        "SAVE REPLAY OUTPUT ASSETS FORMATION ARENA [RESOLUTION [ROUTE [MUSIC [DEFEAT]]]]",
+        "SAVE REPLAY OUTPUT ASSETS FORMATION ARENA [RESOLUTION [ROUTE [MUSIC [DEFEAT]]]] [--classic-lighting]",
     )?);
     let replay = args.next().context("REPLAY")?;
     let output = PathBuf::from(args.next().context("OUTPUT")?);
@@ -77,6 +88,7 @@ fn main() -> Result<()> {
         },
         encounter: Some(encounter),
         resolution,
+        classic_lighting,
         paranoid: true,
         ..Default::default()
     }

@@ -1439,6 +1439,7 @@ fn render_hud(
 fn render(
     mut commands: Commands,
     mut owner: Option<ResMut<Owner>>,
+    options: Option<Res<crate::RunOptions>>,
     viewer: Option<Res<crate::menu_scene::Viewer>>,
     mut prediction: ResMut<field_view::Prediction>,
     controls: Res<crate::input::Controls>,
@@ -1492,6 +1493,7 @@ fn render(
             "battle rendering",
             scene.view.apply(
                 camera,
+                crate::lighting::enhanced(options.as_deref()),
                 draw.frame(frame),
                 draw.view(frame),
                 &mut commands,
