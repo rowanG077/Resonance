@@ -28,7 +28,10 @@ struct SurfaceUniform {
     // Bits 0/1: red-channel/floor clip, 2/3: vertex color/toon,
     // 4: mesh-tag fraction, 5: receives overworld shadows, 6: add ambient to vertex light.
     // 7/8: primary/secondary UV transforms select pixel rectangles.
+    // 9: character or scenery surface that can receive enhanced lighting.
     flags: u32,
+    @if(!WORLD_SURFACE)
+    contact_shadow_uv: vec2<f32>,
     @if(!WORLD_SURFACE)
     ambient_scale: vec4<f32>, // RGB: actor scale; W: enable first TEV fourfold gain.
 };

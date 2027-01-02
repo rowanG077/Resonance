@@ -24,6 +24,8 @@ use resonance_events::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 
+pub(super) mod sources;
+
 const EMOTES: usize = 0;
 const STATUS: usize = 1;
 
@@ -248,6 +250,7 @@ pub(super) struct EffectDraw;
 
 #[derive(Resource)]
 pub(super) struct Artwork {
+    pub(crate) lights: crate::lighting::Lights,
     drawn: std::collections::BTreeSet<Request>,
     drawn_tick: Option<u32>,
     spec: Arc<FieldEffects>,
@@ -423,6 +426,7 @@ impl Artwork {
             loader.linear(&spec.flashback_mask)
         };
         Ok(Self {
+            lights: default(),
             drawn: Default::default(),
             drawn_tick: None,
             spec,
@@ -437,6 +441,7 @@ impl Artwork {
         })
     }
     pub fn despawn(&mut self, world: &mut World) {
+        self.lights = default();
         self.ambient.reset();
         if let Some(root) = self.stream.root.take() {
             world.despawn(root);
@@ -730,10 +735,19 @@ pub(super) fn render(
     state: State,
     mut art: ResMut<Artwork>,
     images: Res<Assets<Image>>,
-    actors: Query<(&ActorPart, Option<&Rig>)>,
+    actors: Query<(
+        Entity,
+        &ActorPart,
+        Option<&Rig>,
+        &Visibility,
+        &crate::model_asset::Batch,
+    )>,
+    views: Query<&Projection, With<crate::FieldCamera>>,
+    graphics: crate::config::Graphics,
     helper: TransformHelper,
     mut applied: ResMut<Applied>,
 ) {
+    art.lights = default();
     if !state.ready_for_field {
         return;
     }
@@ -791,12 +805,39 @@ pub(super) fn render(
     let future = prediction
         .as_deref()
         .and_then(crate::field_view::Prediction::future);
+    let brightness = future.map_or(brightness, |(w, a)| {
+        brightness + (w.brightness() - brightness) * a
+    });
+    let mut lights = graphics
+        .enhanced_lighting()
+        .then(|| sources::Collector::new(camera, views.iter().next(), brightness));
+    let mut roots = BTreeMap::new();
+    for (root, part, rig, visibility, batch) in &actors {
+        if part.part != 0 {
+            continue;
+        }
+        roots.insert(part.actor, (part, rig));
+        if let Some(lights) = &mut lights
+            && part.pass == 0
+            && part.prepared
+            && !part.disabled
+            && *visibility != Visibility::Hidden
+        {
+            lights.model(world, future, part, || {
+                if !batch.visible.contains(&true) {
+                    return None;
+                }
+                Some(helper.compute_global_transform(root).ok()?.translation())
+            });
+        }
+    }
     let mut quads = Vec::new();
     art.ambient.render(
         world,
         future.map(|(world, alpha)| (world, alpha, prediction.as_ref().unwrap().counts()[0])),
         camera.rotation,
         &mut quads,
+        lights.as_mut(),
     );
     let mut particles: Vec<_> = particle_pairs(world, future).collect();
     particles.sort_unstable_by_key(|p| (p.active().0.draw_order, p.current.is_none(), p.id));
@@ -833,6 +874,13 @@ pub(super) fn render(
             color[3] = p.alpha(tick).clamp(0., 255.) / 255.;
             (rotation, color)
         });
+        if let Some(lights) = &mut lights
+            && matches!(mode, Blend::Additive | Blend::AdditiveUnscaled)
+            && effect.texture.is_none()
+            && quad.visible()
+        {
+            lights.sprite(effect, tick, &quad);
+        }
         if quad.visible() && pair.current.is_some() {
             art.drawn.insert(Request::Billboard(pair.id));
         }
@@ -841,14 +889,9 @@ pub(super) fn render(
             applied.ack(Request::Billboard(pair.id));
         }
     }
-    let roots: BTreeMap<_, _> = actors
-        .iter()
-        .filter(|(p, _)| p.part == 0)
-        .map(|(p, rig)| (p.actor, (p, rig)))
-        .collect();
-    let brightness = future.map_or(brightness, |(w, a)| {
-        brightness + (w.brightness() - brightness) * a
-    });
+    if let Some(lights) = lights {
+        art.lights = lights.result;
+    }
     let emotes = world.emotes.iter().map(|(&id, emote)| {
         (
             Request::Emote(id),

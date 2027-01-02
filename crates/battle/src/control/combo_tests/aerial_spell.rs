@@ -22,10 +22,16 @@ fn prepared_fixture(mode: Control, enabled: bool) -> PreparedBattle {
         .trained(PLAYER, &[1, 213, 34, 4], &[(1, 49), (213, 49), (34, 49)])
         .unwrap();
     let cast = prepared.action_mut(8);
+    let mut spell = crate::tests::volley();
+    spell.element = Some(crate::Element::Ice);
+    spell.startup.push((
+        0,
+        crate::SpellStartup::DeferredEffect(crate::EffectAppearance::fixture(1, 32)),
+    ));
     *cast = crate::ActionDefinition::casting(
         crate::CastingDefinition {
             release_voice: Some(crate::Sound::Cue(0)),
-            ..crate::CastingDefinition::new(Enemy, Arc::new(crate::tests::volley()))
+            ..crate::CastingDefinition::new(Enemy, Arc::new(spell))
         },
         7,
     );
@@ -100,6 +106,9 @@ scenarios! {
         {
             assert_cue!(frame.cues, Cue::Released { parent: Some(owner), slot: Secondary, .. }
                 if *owner == *parent);
+            assert_eq!(frame.actors[PLAYER].cast_element, None);
+            assert_cue!(frame.cues, Cue::DeferredEffect(request)
+                if request.element == Some(crate::Element::Ice));
             assert_cue!(frame.cues,
                 Cue::Voice { action: Some(owner), sound: crate::Sound::Cue(0), .. }
                 if *owner == *parent);

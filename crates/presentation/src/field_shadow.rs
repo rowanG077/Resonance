@@ -8,6 +8,7 @@ use crate::{draw_order::DrawOrder, materials::TitleSurface};
 use bevy::{mesh::VertexAttributeValues, prelude::*};
 use resonance_content::field::ContactShadow;
 use resonance_events::effect::Blend;
+use resonance_game::field::navigation::WalkMesh;
 use std::collections::BTreeMap;
 
 pub(super) struct Artwork {
@@ -62,6 +63,7 @@ impl Artwork {
         }
         let surface = TitleSurface {
             field_fog: true,
+            contact_shadow_uv: Vec2::from_array(self.spec.uv_size),
             tint: Vec4::new(0., 0., 0., f32::from(self.spec.alpha) / 255.),
             blend: Some(Blend::Alpha),
             depth_write: false,
@@ -214,8 +216,9 @@ pub(super) fn sync(
 pub(super) fn pose(
     art: Res<Art>,
     state: State,
+    graphics: crate::config::Graphics,
     mut prediction: Option<ResMut<super::Prediction>>,
-    actors: Query<(Entity, &ActorPart)>,
+    actors: Query<(Entity, &ActorPart, &Transform), Without<Shadow>>,
     mut transforms: ParamSet<(
         TransformHelper,
         Query<(
@@ -229,36 +232,34 @@ pub(super) fn pose(
     mut applied: ResMut<Applied>,
     mut materials: ResMut<Assets<TitleSurface>>,
 ) {
+    let enhanced = graphics.enhanced_lighting();
     // Animation has run, but propagation has not. Compute this tick's joint
     // transforms explicitly so moving characters do not leave a delayed shadow.
     let helper = transforms.p0();
-    for (_, part) in actors
+    for (_, part, _) in actors
         .iter()
-        .filter(|(_, part)| part.part == 0 && !part.prepared)
+        .filter(|(_, part, _)| part.part == 0 && !part.prepared)
     {
         applied.loading(Request::Shadow(part.actor));
     }
     let anchors: BTreeMap<_, _> = actors
         .iter()
-        .filter(|(_, part)| part.part == 0)
-        .filter_map(|(root, part)| {
+        .filter(|(_, part, _)| part.part == 0)
+        .filter_map(|(root, part, transform)| {
             let actor = state.events.world.field_model_actor(part.actor)?;
             let anchor = helper
                 .compute_global_transform(part.shadow_anchor?)
                 .ok()?
                 .translation();
-            // Attached script positions are local to the parent's animated bone.
-            // Query the floor from the world origin, below the animated hips.
-            let ground_point = if actor.attachment.is_some() {
-                helper
-                    .compute_global_transform(root)
-                    .ok()?
-                    .translation()
-                    .to_array()
+            // Bubble raises the rendered root while the floor query stays at
+            // the actor's navigation point. Attached roots need world space.
+            let (ground_point, foot_height) = if actor.attachment.is_some() {
+                let origin = helper.compute_global_transform(root).ok()?.translation();
+                (origin.to_array(), origin.z)
             } else {
-                actor.field_model_pose().position
+                (actor.field_model_pose().position, transform.translation.z)
             };
-            Some((part.actor, (anchor, ground_point)))
+            Some((part.actor, (anchor, ground_point, foot_height)))
         })
         .collect();
     let collision = state.field().collision();
@@ -285,12 +286,6 @@ pub(super) fn pose(
             alpha += (f32::from(next.shadow_alpha) / 255. - alpha) * fraction;
             radius += (next.shadow_radius - radius) * fraction;
         }
-        if materials
-            .get(&material.0)
-            .is_some_and(|m| m.tint.w != alpha)
-        {
-            materials.get_mut(&material.0).unwrap().tint.w = alpha;
-        }
         // Overlapping black-alpha quads still round differently when reordered.
         let actor_order = state
             .events
@@ -305,15 +300,12 @@ pub(super) fn pose(
         if pose.visible()
             && state.events.world.tick >= actor.visible_from
             && pose.casts_shadow
-            && let Some((anchor, ground_point)) = anchor
+            && let Some(&(anchor, ground_point, foot_height)) = anchor
         {
-            let scale = radius / resonance_events::Actor::DEFAULT_RADIUS;
-            transform.scale = Vec3::new(scale, scale, 1.);
             let on_floor = place(
                 &mut transform,
-                *anchor,
-                *ground_point,
-                &collision,
+                anchor,
+                support(&collision, ground_point, enhanced),
                 art.shadows.spec.height_offset,
                 shadow.1 != actor.instance,
             );
@@ -324,52 +316,75 @@ pub(super) fn pose(
                 && next.attachment.is_none()
                 && let Some(collision) = &future_collision
             {
-                let surface = collision.ground_surface(next.position);
-                let height =
-                    surface.map_or(next.position[2], |s| s.height) + art.shadows.spec.height_offset;
+                let (height, rotation) =
+                    support(collision, next.field_model_pose().position, enhanced);
+                let height = height + art.shadows.spec.height_offset;
                 transform.translation.z += (height - transform.translation.z) * fraction;
-                if let Some(surface) = surface.filter(|_| on_floor) {
-                    let rotation =
-                        Quat::from_rotation_arc(Vec3::Z, Vec3::from_array(surface.normal));
+                if let Some(rotation) = rotation.filter(|_| on_floor) {
                     transform.rotation = transform.rotation.slerp(rotation, fraction);
                 }
             }
+            let mut scale = radius / resonance_events::Actor::DEFAULT_RADIUS;
+            if enhanced {
+                // Measure separation from the same moving support used to draw
+                // the quad. Neither the hip height nor the depth bias is lift.
+                let floor = transform.translation.z - art.shadows.spec.height_offset;
+                let strength = crate::lighting::contact_strength(
+                    foot_height - floor,
+                    art.shadows.spec.half_size * scale,
+                );
+                // Widen the footprint to compensate for the softer atlas mask.
+                scale *= 1.18 + 0.38 * (1. - strength);
+                alpha *= strength;
+            }
+            transform.scale = Vec3::new(scale, scale, 1.);
             shadow.1 = actor.instance;
             *visibility = Visibility::Inherited;
             applied.ack(Request::Shadow(shadow.0));
         }
+        if materials
+            .get(&material.0)
+            .is_some_and(|m| m.tint.w != alpha)
+        {
+            materials.get_mut(&material.0).unwrap().tint.w = alpha;
+        }
     }
+}
+
+fn support(collision: &WalkMesh, point: [f32; 3], enhanced: bool) -> (f32, Option<Quat>) {
+    let mut surface = collision.ground_surface(point);
+    // A falling actor can be more than a walking step above the floor.
+    if enhanced && surface.is_none() {
+        surface = collision.surface_below(point);
+    }
+    surface.map_or((point[2], None), |s| {
+        let rotation = Quat::from_rotation_arc(Vec3::Z, Vec3::from_array(s.normal));
+        (s.height, Some(rotation))
+    })
 }
 
 fn place(
     transform: &mut Transform,
     anchor: Vec3,
-    ground_point: [f32; 3],
-    collision: &resonance_game::field::navigation::WalkMesh,
+    (height, rotation): (f32, Option<Quat>),
     height_offset: f32,
     replacement: bool,
 ) -> bool {
-    let surface = collision.ground_surface(ground_point);
     // A missing floor keeps the actor's height and last floor tilt.
     // A replacement actor starts with a horizontal shadow.
-    transform.translation = Vec3::new(
-        anchor.x,
-        anchor.y,
-        surface.map_or(ground_point[2], |s| s.height) + height_offset,
-    );
-    if let Some(surface) = surface {
-        transform.rotation = Quat::from_rotation_arc(Vec3::Z, Vec3::from_array(surface.normal));
+    transform.translation = Vec3::new(anchor.x, anchor.y, height + height_offset);
+    if let Some(rotation) = rotation {
+        transform.rotation = rotation;
     } else if replacement {
         transform.rotation = Quat::IDENTITY;
     }
-    surface.is_some()
+    rotation.is_some()
 }
 
 #[cfg(test)]
 mod placement_tests {
     use super::*;
     use resonance_content::field::CollisionGroup;
-    use resonance_game::field::navigation::WalkMesh;
 
     fn floor(origin: [f32; 3], slope: f32) -> CollisionGroup {
         CollisionGroup {
@@ -384,7 +399,8 @@ mod placement_tests {
     /// An offset hip can cross the edge of a floor while the feet remain on it.
     fn sloped_shadow(collision: &WalkMesh, foot: [f32; 3], hip: [f32; 3]) -> Transform {
         let mut quad = Transform::default();
-        assert!(place(&mut quad, hip.into(), foot, collision, 2., true));
+        let floor = support(collision, foot, true);
+        assert!(place(&mut quad, hip.into(), floor, 2., true));
         assert_eq!(quad.translation, Vec3::new(hip[0], hip[1], foot[2] + 2.));
         let normal = Vec3::new(-0.1, 0., 1.).normalize();
         assert!((quad.rotation * Vec3::Z).abs_diff_eq(normal, 0.00001));
@@ -401,7 +417,8 @@ mod placement_tests {
         for (replacement, expected) in [(false, quad.rotation), (true, Quat::IDENTITY)] {
             let hip = Vec3::new(2000., 4000., -21.);
             let feet = [2000., 4000., -106.];
-            assert!(!place(&mut quad, hip, feet, &collision, 2., replacement));
+            let floor = support(&collision, feet, true);
+            assert!(!place(&mut quad, hip, floor, 2., replacement));
             assert_eq!(quad.translation, Vec3::new(2000., 4000., -104.));
             assert_eq!(quad.rotation, expected);
         }
@@ -411,6 +428,12 @@ mod placement_tests {
     fn ordinary_shadows_keep_the_actor_floor_query_and_animated_horizontal_anchor() {
         let foot = [0., 0., 10.];
         let collision = WalkMesh::new(&[floor(foot, 0.1)]).unwrap();
-        sloped_shadow(&collision, foot, [150., 0., 100.]);
+        let quad = sloped_shadow(&collision, foot, [150., 0., 100.]);
+        let airborne = [0., 0., 110.];
+        assert_eq!(
+            support(&collision, airborne, true),
+            (foot[2], Some(quad.rotation))
+        );
+        assert_eq!(support(&collision, airborne, false), (airborne[2], None));
     }
 }

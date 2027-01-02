@@ -57,8 +57,7 @@ impl PerformanceProbe<'_> {
                 skit_notifications: false,
                 ..Default::default()
             };
-            std::fs::create_dir_all(&slots)?;
-            std::fs::write(&config, toml::to_string_pretty(&settings)?)?;
+            crate::config::Preferences::load(config.clone())?.commit(settings)?;
         }
         let mut metadata = serde_json::json!({
             "resolution":resolution, "field_seconds":seconds,

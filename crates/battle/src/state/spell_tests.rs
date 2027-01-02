@@ -444,6 +444,8 @@ fn delayed_volley_preserves_shot_spacing() -> Result<()> {
         battle.actors[0].body.center_offset = [0., 12., 0.];
         let trail = EffectAppearance::fixture(37, 25);
         let mut volley = salvo(SpellOrigin::Caster, 20, [4, 12, 20]);
+        volley.element = (side == Party).then_some(crate::Element::Ice);
+        battle.actors[CASTER].elements.action = Some(crate::Element::Ice);
         for projectile in &mut volley.projectiles {
             projectile.launch = crate::SpellLaunch::CasterAbove {
                 center_height_scale: 2.,
@@ -467,6 +469,7 @@ fn delayed_volley_preserves_shot_spacing() -> Result<()> {
             });
         }
         let resident = battle.release(volley, CASTER, OPPONENT, None);
+        battle.actors[CASTER].elements.action = Some(crate::Element::Fire);
         if enemy_image.is_some() {
             battle.bind_scene(resident, false);
         }
@@ -499,7 +502,8 @@ fn delayed_volley_preserves_shot_spacing() -> Result<()> {
                     !first.contact_active, "birth does not submit a contact";
                 );
                 assert_cue!(frame.cues, Cue::InitializedEffect(effect)
-                    if effect.appearance == trail && effect.origin == first.position);
+                    if effect.appearance == trail && effect.origin == first.position
+                        && effect.element == Some(crate::Element::Ice));
             }
             let portrait = frame.has_cue(|cue| {
                 matches!(cue, Cue::Cutin { action, scene: crate::ArteScene::Spell(251), image, .. }
@@ -905,10 +909,12 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
     };
     let cure = RecoveryBenefit::from(crate::conditions::Cure::Physical);
     let center = Center(ALLY);
+    let element = Some(crate::Element::Light);
     let at = |owner, follow, height, heading, scale| {
         effect
             .at(owner, ALLY, [300., height, 0.], heading)
             .tracked(follow, scale)
+            .with_element(element)
     };
     let target_facing = at(CASTER, center, 80., 180., 1.);
     for (benefit, placement, expected) in [
@@ -936,6 +942,7 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
                 Conditions::from_base([Stone, PoisonMild, AttackUp].into_iter().collect());
         }
         let release = PreparedSpell {
+            element,
             recovery: vec![SpellRecovery {
                 effect_placement: placement,
                 ..recovery_with_effect(3, Target, benefit, effect)

@@ -651,12 +651,8 @@ impl Responses<'_> {
         if let (Some(tints), Some(bank)) = (&self.resources.tints, self.resources.common) {
             let tint = tints.elements.all()[element.map_or(0, |element| element as usize + 1)];
             let mut emit = |effect_owner, member| {
-                cues.push(Cue::DeferredEffect(bank.effect(member).at(
-                    effect_owner,
-                    actor,
-                    position,
-                    0.,
-                )));
+                let request = bank.effect(member).at(effect_owner, actor, position, 0.);
+                cues.push(Cue::DeferredEffect(request.with_element(element)));
             };
             match result.guard {
                 _ if overlimit => emit(actor, Art::OverLimitContact.raw()),

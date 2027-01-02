@@ -265,7 +265,11 @@ impl Customize {
         let previous_display = self.display_state();
         self.display_mode_override = None;
         self.draft = if defaults {
-            data.defaults.clone()
+            // The stock defaults have no lighting row. Keep any edit a UI mod made.
+            CustomizeSettings {
+                enhanced_lighting: self.draft.enhanced_lighting,
+                ..data.defaults.clone()
+            }
         } else {
             self.original.clone()
         };

@@ -53,6 +53,7 @@ impl ActionFeedback {
 
 #[derive(Clone)]
 pub struct CastingFeedback {
+    pub element: Option<Element>,
     pub deferred_notice: bool,
     pub chant_voice: Option<Sound>,
     pub self_chant_voice: Option<Sound>,
@@ -135,6 +136,7 @@ impl CastingFeedback {
             }
             if phase != CastPhase::Stored {
                 request.tint = self.tint;
+                request.element = owner.spell_element(self.element);
             }
             if phase == CastPhase::SceneOpening {
                 Cue::InitializedEffect(request)

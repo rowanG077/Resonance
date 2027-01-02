@@ -271,7 +271,11 @@ impl ActionPass {
                 }
                 let position = std::array::from_fn(|i| (origin[i] + point[i]) * 0.5);
                 let projectile = battle.projectiles.get_mut(&id).unwrap();
-                let effect = projectile.definition.effects.clash;
+                let effect = projectile.definition.effects.clash.map(|appearance| {
+                    appearance
+                        .at(contact.owner, contact.owner, position, 0.)
+                        .with_element(projectile.element)
+                });
                 projectile.clash();
                 if let Projectile(other) = other.source {
                     battle.projectiles.get_mut(&other).unwrap().clash();
@@ -281,9 +285,7 @@ impl ActionPass {
                     other: other.source,
                     position,
                 });
-                battle.cues.extend(effect.map(|effect| {
-                    Cue::Effect(effect.at(contact.owner, contact.owner, position, 0.))
-                }));
+                battle.cues.extend(effect.map(Cue::Effect));
                 break;
             }
         }
@@ -463,7 +465,9 @@ impl Contact {
             .map(|f| f.appearance)
             .or(rule.effect.filter(|_| rule.effect_on_guard || damage));
         if let Some(effect) = effect {
-            let request = effect.at(attacker, actor, impact_position, target.heading);
+            let request = effect
+                .at(attacker, actor, impact_position, target.heading)
+                .with_element(element);
             battle.cues.push(Cue::DeferredEffect(request));
         }
         let repeated = target.reaction.contact_feedback(result.guard);

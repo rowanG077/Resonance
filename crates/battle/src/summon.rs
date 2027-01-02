@@ -202,6 +202,7 @@ impl Volley {
             let heading = active.heading(effect.heading, caster_heading);
             battle.cues.push(Cue::DeferredEffect(EffectRequest {
                 scale: summon.scale,
+                element: self.element,
                 ..effect.member.at(owner, target, position, heading)
             }));
         }
@@ -216,7 +217,11 @@ impl Volley {
                 owner,
                 target,
                 active.point(contact.point),
-                active.heading(contact.heading, caster_heading),
+                crate::projectile::Launch {
+                    heading: active.heading(contact.heading, caster_heading),
+                    element: self.element,
+                    ..Default::default()
+                },
             )?;
         }
         let priority = crate::VoicePriority::Announcement;
@@ -238,7 +243,7 @@ impl Volley {
         }
         let [first, last] = definition.blessing_ticks.map(u32::from);
         if (first..=last).contains(&age) {
-            active.bless(definition, battle, owner)?;
+            active.bless(definition, battle, owner, self.element)?;
         }
         if complete {
             let resources: std::collections::BTreeSet<_> = definition
@@ -259,7 +264,13 @@ impl Volley {
 }
 
 impl ActiveSummon {
-    fn bless(&mut self, definition: &Timeline, battle: &mut Battle, owner: ActorId) -> Result<()> {
+    fn bless(
+        &mut self,
+        definition: &Timeline,
+        battle: &mut Battle,
+        owner: ActorId,
+        element: Option<crate::Element>,
+    ) -> Result<()> {
         use crate::conditions::{
             Buff,
             Condition::{AccuracyUp, AttackUp, DefenseUp, MagicAttackUp},
@@ -313,7 +324,9 @@ impl ActiveSummon {
                 }
                 Heal { percent, effect } => {
                     battle.cues.push(Cue::DeferredEffect(
-                        effect.centered(target, &battle.actors[target]),
+                        effect
+                            .centered(target, &battle.actors[target])
+                            .with_element(element),
                     ));
                     battle.recover(target, i16::from(percent), true)?;
                     battle.cues.push(Cue::DeferredFlash {

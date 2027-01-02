@@ -647,6 +647,30 @@ Copy `draft.settings` into a mutable local, change the relevant field
 and pass the whole record to `customize::edit`. The stock script stops
 sliders at each end, wraps choices and selects a side directly for switches.
 
+The draft also includes switches with no stock row. A Customize controller
+can change lighting without changing any other setting.
+
+```sym
+use game::customize;
+
+fn set_lighting(on: bool) {
+    let mut settings = customize::draft().settings;
+    settings.switches.enhanced_lighting = on;
+    customize::edit(settings);
+}
+```
+
+In the painter, read `customize::draft().settings.switches.enhanced_lighting`
+to highlight the selected side. **Speculative Smoothing** keeps the field
+name `switches.experimental_high_fps`. Both values preview during editing.
+The stock controller saves on Back and restores the opening draft on
+**Cancel**. Use `customize::binding` for physical controls.
+
+Give extra rows their own captions in the painter. The stock option IDs
+are fixed, including 23 and 24 for the two language selectors. Map your
+visible row to a separate ID in `scripts/menu/customize_state.sym` so it
+works with any combination of language selectors.
+
 `game/strategy.jsonc` uses the same three selectors for presets, saved
 orders and companion AI. The `groups` arrays are action, skill/magic and
 position in that order. Keep the choice order when changing the displayed

@@ -386,6 +386,27 @@ mod tests {
     }
 
     #[test]
+    fn a_mod_can_edit_a_switch_without_a_stock_row() -> anyhow::Result<()> {
+        let scripts = test_controller(
+            "customize",
+            "s.message_speed = speed;",
+            "s.switches.enhanced_lighting = !s.switches.enhanced_lighting;",
+        )?;
+        let mut menu = editor_with(0, Arc::new(scripts))?;
+        let original = menu.customize.draft.clone();
+        let mut disabled = original.clone();
+        disabled.enhanced_lighting = false;
+        // The on-screen Cancel restores the draft. The back button commits it.
+        run_steps!(|key| tap(&mut menu, key);
+            [Right] menu.customize.draft => disabled;
+            [Up, Accept] menu.customize.draft => original;
+            [Down, Right, Cancel] menu.customize.committed;
+            [] menu.customize.draft => disabled;
+        );
+        Ok(())
+    }
+
+    #[test]
     fn failed_customize_layout_rolls_back_title_commit_and_field_settings() -> anyhow::Result<()> {
         use crate::{Checkpoint, field::FieldCheckpoint};
 

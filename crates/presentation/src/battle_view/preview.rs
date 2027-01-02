@@ -122,16 +122,7 @@ impl Source {
             frame,
             tick: 0,
             gap: 0,
-            request: EffectRequest {
-                owner: actor,
-                target: actor,
-                appearance,
-                origin: [0.; 3],
-                heading: 0.,
-                follow: None,
-                scale: 1.,
-                tint: default(),
-            },
+            request: appearance.at(actor, actor, [0.; 3], 0.),
         })
     }
 }
@@ -334,7 +325,12 @@ fn play(
         let particles = stage.playing.frames();
         let order = ActorOrder::preview(vec![0]);
         stage.draws.apply(
-            effects::View::Battle(&stage.frame, Mat3::from_quat(camera.rotation), None),
+            effects::View::Battle {
+                frame: &stage.frame,
+                camera: Mat3::from_quat(camera.rotation),
+                trails: None,
+                enhanced: false,
+            },
             &default(),
             &particles,
             &[],

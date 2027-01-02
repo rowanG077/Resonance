@@ -1,5 +1,5 @@
 use super::*;
-use crate::particle::{Particle, size_motion};
+use crate::particle::{Particle, ParticleSource, size_motion};
 use resonance_content::Required;
 use resonance_content::battle_effect::*;
 use std::convert::identity;
@@ -449,6 +449,11 @@ impl Active {
             effects.prepare_particle(definition.clone(), &request, birth.model.is_some())?
         else {
             return Ok(None);
+        };
+        particle.frame.source = match self.emission {
+            Emission::Passive => ParticleSource::Passive,
+            _ if self.action.is_some() => ParticleSource::Action,
+            _ => ParticleSource::Independent,
         };
         #[cfg(feature = "test-support")]
         if let Some(recorded) = recorded

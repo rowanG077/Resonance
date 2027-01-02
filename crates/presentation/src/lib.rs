@@ -135,6 +135,7 @@ pub use saves::{
     prepare_overworld_test_fixture, run_menu_probe, run_overworld_field_probe,
     run_title_load_probe,
 };
+mod lighting;
 mod performance;
 mod secondary_motion;
 pub use performance::{PerformanceOptions, PerformanceProbe, run_movie_probe};
@@ -162,6 +163,8 @@ pub struct RunOptions {
     /// Force next-tick smoothing on, overriding the saved preference.
     /// Deterministic captures always disable it.
     pub speculative: bool,
+    /// Use the original vertex lighting and contact shadows without added light sources.
+    pub classic_lighting: bool,
     pub saves: SaveOptions,
     pub assets: PathBuf,
     /// Enabled mod directories in ascending priority.

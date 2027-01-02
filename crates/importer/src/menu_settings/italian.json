@@ -29,8 +29,8 @@
       "description": "Sincronizza i fotogrammi con lo schermo\nper ridurre gli strappi dell'immagine."
     },
     "experimental_high_fps": {
-      "name": "FPS elevati (sperimentale)",
-      "description": "Rende più fluidi i movimenti oltre i 60 FPS.\nPossibili piccoli difetti grafici."
+      "name": "Interpolazione predittiva",
+      "description": "Prevede la posizione successiva per\nrendere più fluidi i movimenti oltre i 60 FPS.\nPotresti notare piccoli scatti."
     },
     "graphics_backend": {
       "name": "API grafica",

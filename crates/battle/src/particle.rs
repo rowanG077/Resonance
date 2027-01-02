@@ -91,10 +91,22 @@ impl ParticleDefinition {
     }
 }
 
+/// The emitter's relationship to its owner at birth. A particle can
+/// outlive the attack or aura that produced it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParticleSource {
+    Independent,
+    Action,
+    Passive,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParticleFrame {
     pub id: ParticleId,
     pub owner: ActorId,
+    /// Element captured when the originating effect began.
+    pub element: Option<crate::Element>,
+    pub source: ParticleSource,
     pub owner_bone: Option<u8>,
     pub draw_after: Option<ActorId>,
     pub resource: crate::ResourceId,
@@ -159,6 +171,8 @@ state_record! {
         pub frame: ParticleFrame = ParticleFrame {
             id,
             owner: request.owner,
+            element: request.element,
+            source: ParticleSource::Independent,
             owner_bone: data.owner_bone,
             draw_after: data.draw_after_target.then_some(request.target),
             resource: request.appearance.resource,
@@ -416,6 +430,7 @@ impl Particle {
                 member,
             }
             .at(frame.owner, self.target, position, frame.heading)
+            .with_element(frame.element)
         }))
     }
 

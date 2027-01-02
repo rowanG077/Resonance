@@ -10,6 +10,7 @@ pub struct ProjectileId(pub(crate) u64);
 #[derive(Default)]
 pub(crate) struct Launch {
     pub heading: f32,
+    pub element: Option<crate::Element>,
     pub velocity: Option<[f32; 3]>,
     pub aim: Option<[f32; 3]>,
     pub world_direction: Option<[f32; 3]>,
@@ -305,6 +306,8 @@ state_record! {
         pub attack_power: u16 = 100,
         /// A spell projectile can outlive its volley and still reads live casting power.
         pub from_spell: bool,
+        /// Preserve the source of the artwork even after the volley has retired.
+        pub element: Option<crate::Element>,
         pub target_point: [f32; 3],
         pub pending_launch: bool,
         ground_emitted: bool,
@@ -635,12 +638,10 @@ impl Projectile {
     }
 
     fn effect(&self, appearance: EffectAppearance, origin: [f32; 3]) -> EffectRequest {
-        appearance.at(
-            self.frame.owner,
-            self.frame.owner,
-            origin,
-            self.frame.heading,
-        )
+        let owner = self.frame.owner;
+        appearance
+            .at(owner, owner, origin, self.frame.heading)
+            .with_element(self.element)
     }
 
     pub fn clash(&mut self) {

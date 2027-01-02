@@ -29,8 +29,8 @@
       "description": "Bildausgabe mit dem Bildschirm abgleichen,\num Bildrisse zu vermeiden."
     },
     "experimental_high_fps": {
-      "name": "Hohe FPS (experimentell)",
-      "description": "Flüssigere Bewegungen über 60 FPS.\nKleine Grafikfehler sind möglich."
+      "name": "Prädiktive Glättung",
+      "description": "Bei über 60 FPS sorgt die Vorhersage der\nnächsten Position für flüssigere Bewegungen.\nKleine Sprünge sind möglich."
     },
     "graphics_backend": {
       "name": "Grafik-API",

@@ -29,8 +29,8 @@
       "description": "Synchronize frames with the display.\nHelps prevent screen tearing."
     },
     "experimental_high_fps": {
-      "name": "Enable experimental high FPS",
-      "description": "Smooths movement above 60 FPS.\nMay cause small visual glitches."
+      "name": "Speculative Smoothing",
+      "description": "Predicts movement one update ahead\nfor smoother motion above 60 FPS.\nYou may notice small jumps."
     },
     "graphics_backend": {
       "name": "Graphics Backend",

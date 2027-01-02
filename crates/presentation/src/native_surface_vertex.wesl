@@ -6,6 +6,8 @@ import resonance_presentation::native_frame::{
 };
 import resonance_presentation::surface_bindings::surface_data;
 import resonance_presentation::surface_vertex::VertexOutput;
+@if(VERTEX_NORMALS && !WORLD_SURFACE)
+import resonance_presentation::surface_lighting::per_pixel_toon;
 
 struct Vertex {
     @builtin(instance_index) instance_index: u32,
@@ -29,7 +31,9 @@ fn normal_local_to_world(normal: vec3<f32>, world_from_local: mat4x4<f32>) -> ve
         let tmp0 = cross(y, z);
         let tmp1 = cross(z, x);
         let tmp2 = cross(x, y);
-        let inv_det = 1.0 / dot(z, tmp2);
+        let det = dot(z, tmp2);
+        if abs(det) < 1e-20 { return vec3<f32>(0.0); }
+        let inv_det = 1.0 / det;
         return normalize(mat3x3<f32>(tmp0 * inv_det, tmp1 * inv_det, tmp2 * inv_det) * normal);
     } else {
         return normal;
@@ -53,6 +57,7 @@ fn skin_normals(world_from_local: mat4x4<f32>, normal: vec3<f32>) -> vec3<f32> {
     let y = cross(c, a);
     let z = cross(a, b);
     let det = dot(c, z);
+    if abs(det) < 1e-20 || all(normal == vec3<f32>(0.0)) { return vec3<f32>(0.0); }
     return normalize(mat3x3<f32>(x / det, y / det, z / det) * normal);
 }
 
@@ -136,12 +141,6 @@ fn vertex(vertex: Vertex) -> VertexOutput {
         if field_lighting && (out.channels & 1u) != 0u {
             let material = surface_data(material_slot);
             let field_light = material.field_light;
-            let direction = normalize(field_light.xyz - out.world_position.xyz);
-            let diffuse = dot(out.world_normal, direction);
-            // Signed diffuse light plus constant ambient select a texel in the
-            // cooked toon ramp, with eight-bit rounding before the lookup.
-            let illumination = clamp(field_light.w + round(field_light.w * diffuse), 0.0, 255.0);
-            let coordinate = floor(field_light.w * (illumination + floor(illumination / 128.0)) / 256.0) / 255.0;
             @if(VERTEX_COLORS)
             if (out.channels & 8u) != 0u {
                 // Toon weapons use the original full-range palette input instead
@@ -151,7 +150,15 @@ fn vertex(vertex: Vertex) -> VertexOutput {
                 out.color = vec4<f32>(floor(round(rgb * 255.0)
                     * material.ambient_color.rgb / 256.0) / 255.0, vertex.color.a);
             }
-            out.world_normal = vec3<f32>(coordinate, 16.0 / 255.0, 0.0);
+            // Only the classic path packs a ramp coordinate in the normal
+            // varying. The enhanced path interpolates the actual normal.
+            if !per_pixel_toon(vertex_material.flags, field_light.w) {
+                let direction = normalize(field_light.xyz - out.world_position.xyz);
+                let diffuse = dot(out.world_normal, direction);
+                let illumination = clamp(field_light.w + round(field_light.w * diffuse), 0.0, 255.0);
+                let coordinate = floor(field_light.w * (illumination + floor(illumination / 128.0)) / 256.0) / 255.0;
+                out.world_normal = vec3<f32>(coordinate, 16.0 / 255.0, 0.0);
+            }
         }
     }
 

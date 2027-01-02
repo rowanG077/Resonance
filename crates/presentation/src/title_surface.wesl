@@ -1,6 +1,5 @@
 import resonance_presentation::surface_vertex::VertexOutput;
-@if(WORLD_SURFACE)
-import resonance_presentation::native_frame::view;
+import resonance_presentation::native_frame::{view, environment};
 @if(WORLD_SURFACE)
 import resonance_presentation::surface_bindings::{shadow_texture, shadow_sampler};
 @if(!WORLD_SURFACE)
@@ -12,8 +11,15 @@ import resonance_presentation::surface_bindings::{surface_data, sample_primary, 
 import resonance_presentation::surface_bindings::sample_toon;
 @if(CLAMP_COLOR)
 import resonance_presentation::effect_color::dithered_bytes;
-@if(DISTANCE_FOG)
-import resonance_presentation::native_frame::fog as view_fog;
+@if(VERTEX_NORMALS && !WORLD_SURFACE)
+import resonance_presentation::surface_lighting::{unit_vector, per_pixel_toon, ramp_uv, filtered_ramp, key_response, visible_normal, local_illumination, illuminate};
+
+@if(WORLD_SURFACE)
+fn shadow_coverage(uv: vec2<f32>, depth: f32) -> f32 {
+    let shadow = textureSampleLevel(shadow_texture, shadow_sampler, uv, 0.0);
+    let caster_depth = shadow.r + shadow.g / 255.0;
+    return select(0.0, shadow.a, caster_depth > depth * shadow.a);
+}
 
 @if(WORLD_SURFACE)
 fn ground_shadow(projected: vec3<f32>) -> f32 {
@@ -22,15 +28,27 @@ fn ground_shadow(projected: vec3<f32>) -> f32 {
         return 0.0;
     }
 
-    // When magnified, blend across a shadow texel boundary only where a screen pixel spans it.
     let size = vec2<f32>(textureDimensions(shadow_texture));
+    if view.enhanced_lighting != 0u {
+        // A rotated square covers the edge in both axes without enlarging
+        // the map. Compare reverse-Z per tap to avoid smearing caster depth
+        // across steps. Limit the footprint to keep small shadows grounded.
+        let spread = clamp(pixel * size, vec2<f32>(1.0), vec2<f32>(2.0)) / size;
+        let a = spread * vec2<f32>(0.62, 0.24);
+        let b = spread * vec2<f32>(-0.24, 0.62);
+        return 0.25 * (
+            shadow_coverage(projected.xy - a, projected.z) +
+            shadow_coverage(projected.xy + a, projected.z) +
+            shadow_coverage(projected.xy - b, projected.z) +
+            shadow_coverage(projected.xy + b, projected.z));
+    }
+
+    // Classic magnification only blends across a boundary spanned by a pixel.
     let texel = projected.xy * size;
     let boundary = round(texel);
     let footprint = clamp(pixel * size, vec2<f32>(0.0001), vec2<f32>(1.0));
     let offset = clamp((texel - boundary) / footprint, vec2<f32>(-0.5), vec2<f32>(0.5));
-    let shadow = textureSampleLevel(shadow_texture, shadow_sampler, (boundary + offset) / size, 0.0);
-    let caster_depth = shadow.r + shadow.g / 255.0;
-    return select(0.0, shadow.a, caster_depth > projected.z * shadow.a);
+    return shadow_coverage((boundary + offset) / size, projected.z);
 }
 
 @fragment
@@ -132,11 +150,31 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
                 }
             }
         }
+        @if(VERTEX_NORMALS && !WORLD_SURFACE)
+        var radiance = vec3<f32>(0.0);
         @if(VERTEX_NORMALS && !WORLD_SURFACE) {
-            let toon_dx = dpdx(in.world_normal.xy);
-            let toon_dy = dpdy(in.world_normal.xy);
+            let point = in.world_position.xyz;
+            let enhanced = per_pixel_toon(material.flags, material.field_light.w) && (in.channels & 1u) != 0u;
+            var uv = in.world_normal.xy;
+            var normal = vec3<f32>(0.0);
+            var diffuse = 0.0;
+            if enhanced {
+                normal = unit_vector(in.world_normal);
+                diffuse = dot(normal, unit_vector(material.field_light.xyz - point));
+                uv = ramp_uv(diffuse, material.field_light.w);
+            }
+            // Compute gradients before non-uniform material and channel tests.
+            let toon_dx = dpdx(uv);
+            let toon_dy = dpdy(uv);
+            let dx = dpdx(point);
+            let dy = dpdy(point);
             if field_lighting && (in.channels & 1u) != 0u {
-                let weights = sample_toon(slot, in.world_normal.xy, toon_dx, toon_dy).rgb;
+                var weights: vec3<f32>;
+                if enhanced {
+                    weights = filtered_ramp(slot, uv, toon_dx, toon_dy);
+                } else {
+                    weights = sample_toon(slot, uv, toon_dx, toon_dy).rgb;
+                }
                 let decoded_light = weights.r * shades[0].rgb + weights.g * shades[1].rgb + weights.b;
                 let light = tev_input(vec4<f32>(decoded_light, 1.0), red_channel).rgb;
                 // Round to bytes between the ambient and palette color products;
@@ -157,6 +195,14 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
                 let lit = min(floor(round(light * 255.0)
                     * (base + floor(base / 128.0)) / 64.0 + 0.5), vec3<f32>(255.0));
                 color = vec4<f32>(lit / 255.0, color.a);
+                if enhanced {
+                    color = vec4<f32>(color.rgb * key_response(point, normal, diffuse), color.a);
+                }
+            }
+            let receiver = !field_lighting && !red_channel && (material.flags & 512u) != 0u;
+            if environment.light_count > 0u && (enhanced || receiver) {
+                if receiver { normal = visible_normal(point, dx, dy); }
+                radiance = local_illumination(point, normal, enhanced);
             }
         }
         // Model tints are rounded at the vertices before interpolation.
@@ -168,6 +214,17 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
                 vec3<f32>(1.0)), color.a);
         }
         color *= tint;
+        // A spell illuminates the tinted room independently of the stage's
+        // ambient color. Apply it before fog without changing alpha coverage.
+        @if(VERTEX_NORMALS && !WORLD_SURFACE)
+        if any(radiance > vec3<f32>(0.0)) {
+            color = vec4<f32>(illuminate(color.rgb, radiance), color.a);
+        }
+        @if(VERTEX_UVS_A && !WORLD_SURFACE)
+        if view.enhanced_lighting != 0u && material.contact_shadow_uv.x > 0.0 {
+            let q = 2.0 * in.uv / material.contact_shadow_uv - 1.0;
+            color.a *= 1.0 - smoothstep(0.08, 1.0, dot(q, q));
+        }
     }
 
     // Filtered particle alpha is rounded before testing coverage.
@@ -194,8 +251,8 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     // retain a material range. Field fog uses GX's exponential curve.
     @if(DISTANCE_FOG)
     if material.fog_range.w != 0.0 {
-        fog_range = vec3<f32>(view_fog.be.xy, select(0.0, 2.0, material.fog_range.w < 1.5));
-        fog_color = view_fog.base_color.rgb;
+        fog_range = vec3<f32>(environment.be.xy, select(0.0, 2.0, material.fog_range.w < 1.5));
+        fog_color = environment.base_color.rgb;
     }
     if fog_range.y != fog_range.x {
         // View depth avoids backend differences in fragment W and also works

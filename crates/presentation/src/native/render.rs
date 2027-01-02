@@ -3,7 +3,9 @@
 use super::{
     Destination, Draw, Frame, Material, Pass, Phase, Prepare, Source, Target as FrameTarget,
 };
-use crate::{field_dissolve::NativeScene, materials::SURFACE_CHANNELS};
+use crate::{
+    field_dissolve::NativeScene, lighting::ENVIRONMENT_BYTES, materials::SURFACE_CHANNELS,
+};
 use bevy::{
     mesh::{MeshVertexBufferLayoutRef, PrimitiveTopology, VertexBufferLayout},
     platform::collections::{HashMap, HashSet},
@@ -37,10 +39,12 @@ mod tests;
 pub(super) const COVERAGE_BYTES: usize = crate::field_ui::Surface::COVERAGE_BYTES;
 /// Uniform slots are padded to the largest offset alignment devices require.
 const SLOT: u64 = 256;
-const VIEW_SLOTS: u64 = 32;
+const MAX_VIEWS: usize = 16;
+// The view matrices and the environment have separate aligned dynamic offsets.
+const VIEW_STRIDE: u64 = SLOT + (ENVIRONMENT_BYTES as u64).next_multiple_of(SLOT);
 const COVERAGE_SLOT: u64 = (COVERAGE_BYTES as u64).next_multiple_of(SLOT);
 const COVERAGE_SLOTS: u64 = 32;
-const REFRACTION_BASE: u64 = VIEW_SLOTS * SLOT;
+const REFRACTION_BASE: u64 = MAX_VIEWS as u64 * VIEW_STRIDE;
 const COVERAGE_BASE: u64 = REFRACTION_BASE + SLOT;
 /// Dissolve opacity for the pass shared with `field_dissolve`.
 const DISSOLVE_BASE: u64 = COVERAGE_BASE + COVERAGE_SLOTS * COVERAGE_SLOT;
@@ -127,7 +131,7 @@ fn frame_layout() -> BindGroupLayoutDescriptor {
     let storage = || storage_buffer_read_only_sized(false, None);
     let entries = (
         uniform(208),
-        uniform(32),
+        uniform(ENVIRONMENT_BYTES as u64),
         storage(),
         storage(),
         storage(),
@@ -1188,23 +1192,25 @@ fn upload_frame(renderer: &mut Renderer, frame: &Frame, resources: &Resources) -
     // One upload per table.
     let data = &mut renderer.uniforms;
     data.clear();
-    data.resize(
-        frame.views.len().min(VIEW_SLOTS as usize / 2) * 2 * SLOT as usize,
-        0,
-    );
-    for (index, view) in frame.views.iter().enumerate().take(VIEW_SLOTS as usize / 2) {
-        let base = index * 2 * SLOT as usize;
-        let bytes = &mut data[base..base + 2 * SLOT as usize];
+    data.resize(frame.views.len().min(MAX_VIEWS) * VIEW_STRIDE as usize, 0);
+    for (bytes, view) in data
+        .chunks_exact_mut(VIEW_STRIDE as usize)
+        .zip(&frame.views)
+    {
         bytes[..64].copy_from_slice(bytemuck::cast_slice(&view.clip_from_world.to_cols_array()));
         bytes[64..128].copy_from_slice(bytemuck::cast_slice(&view.view_from_world.to_cols_array()));
         if let Some((_, projection)) = frame.shadow {
             bytes[128..192].copy_from_slice(bytemuck::cast_slice(&projection.to_cols_array()));
         }
         bytes[192..196].copy_from_slice(&u32::from(view.shadow_pass).to_ne_bytes());
+        bytes[196..200].copy_from_slice(&u32::from(view.lights.is_some()).to_ne_bytes());
+        let environment = &mut bytes[SLOT as usize..];
         if let Some((color, range)) = view.fog {
-            let fog = &mut bytes[SLOT as usize..];
-            fog[..16].copy_from_slice(bytemuck::cast_slice(&color));
-            fog[16..24].copy_from_slice(bytemuck::cast_slice(&range));
+            environment[..16].copy_from_slice(bytemuck::cast_slice(&color));
+            environment[16..24].copy_from_slice(bytemuck::cast_slice(&range));
+        }
+        if let Some(lights) = &view.lights {
+            lights.write(environment);
         }
     }
     if let Some(effect) = frame
@@ -1262,7 +1268,7 @@ fn upload_frame(renderer: &mut Renderer, frame: &Frame, resources: &Resources) -
             &cache.get_bind_group_layout(&renderer.layouts.frame),
             &BindGroupEntries::sequential((
                 binding(&buffers.uniforms, 0, 208),
-                binding(&buffers.uniforms, 0, 32),
+                binding(&buffers.uniforms, 0, ENVIRONMENT_BYTES as u64),
                 buffers.draws.buffer.as_entire_buffer_binding(),
                 buffers.joints.buffer.as_entire_buffer_binding(),
                 title.as_entire_buffer_binding(),
@@ -1785,7 +1791,7 @@ impl Recording<'_> {
         };
         for view_index in views {
             let view = &frame.views[view_index as usize];
-            let offset = (view_index as u64 * 2 * SLOT) as u32;
+            let offset = (view_index as u64 * VIEW_STRIDE) as u32;
             render_pass.set_bind_group(0, &self.frame_group, &[offset, offset + SLOT as u32]);
             let mut draw_indices = frame.order[view.draws.clone()]
                 .iter()

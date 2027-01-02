@@ -328,6 +328,7 @@ impl Source {
 struct Submission {
     source: Source,
     interpolated: bool,
+    enhanced_lighting: bool,
 }
 
 struct Scene {
@@ -1439,6 +1440,7 @@ fn render_hud(
 fn render(
     mut commands: Commands,
     mut owner: Option<ResMut<Owner>>,
+    graphics: crate::config::Graphics,
     viewer: Option<Res<crate::menu_scene::Viewer>>,
     mut prediction: ResMut<field_view::Prediction>,
     controls: Res<crate::input::Controls>,
@@ -1482,6 +1484,7 @@ fn render(
     let submitted = Submission {
         source: scene.source,
         interpolated: draw.time.next.is_some(),
+        enhanced_lighting: graphics.enhanced_lighting(),
     };
     if scene.menu_ready && !submitted.interpolated && scene.submitted == Some(submitted) {
         return;
@@ -1492,6 +1495,7 @@ fn render(
             "battle rendering",
             scene.view.apply(
                 camera,
+                submitted.enhanced_lighting,
                 draw.frame(frame),
                 draw.view(frame),
                 &mut commands,

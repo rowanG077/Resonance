@@ -1,7 +1,7 @@
 //! Shared preferences mirrored into the active party for gameplay and rendering.
 use crate::new_game::Session;
 use anyhow::{Context as ContextExt, Result};
-use bevy::prelude::*;
+use bevy::{ecs::system::SystemParam, prelude::*};
 use resonance_content::{library::Library, menu_data::CustomizeSettings, options};
 use std::{
     fs,
@@ -85,6 +85,7 @@ impl Preferences {
                 anti_aliasing: self.settings.anti_aliasing,
                 vsync: self.settings.vsync,
                 experimental_high_fps: self.settings.experimental_high_fps,
+                enhanced_lighting: self.settings.enhanced_lighting,
                 display_mode: self.settings.display_mode,
                 resolution: self.settings.resolution,
                 ..defaults
@@ -207,6 +208,44 @@ impl Preferences {
     }
 }
 
+/// Preview the visible menu's draft. Launch overrides never become saved settings.
+#[derive(SystemParam)]
+pub(crate) struct Graphics<'w> {
+    session: Option<Res<'w, Session>>,
+    title: Option<Res<'w, crate::saves::title::TitleMenu>>,
+    preferences: Option<Res<'w, Preferences>>,
+    options: Option<Res<'w, crate::RunOptions>>,
+}
+
+impl Graphics<'_> {
+    fn settings(&self) -> Option<&CustomizeSettings> {
+        crate::input::active_menu(
+            self.session.as_ref().and_then(|session| session.menu()),
+            self.title.as_ref().map(|title| &title.0),
+        )
+        .and_then(|(_, menu)| menu.preferences())
+        .or_else(|| self.preferences.as_ref().map(|p| &p.settings))
+        .or_else(|| {
+            let party = self.session.as_ref()?.events.world.party.as_ref()?;
+            Some(&party.settings.preferences)
+        })
+    }
+
+    pub fn enhanced_lighting(&self) -> bool {
+        !self.options.as_ref().is_some_and(|o| o.classic_lighting)
+            && self.settings().is_none_or(|s| s.enhanced_lighting)
+    }
+
+    pub fn speculative_smoothing(&self) -> bool {
+        self.options.as_ref().is_some_and(|o| {
+            (o.speculative || self.settings().is_some_and(|s| s.experimental_high_fps))
+                && !o.headless()
+                && o.replay.is_none()
+                && o.capture_at.is_none()
+        })
+    }
+}
+
 /// Runs before save loading and session retirement. Customize commits its draft
 /// on exit, after any destructive changes have been confirmed.
 pub(crate) fn update(world: &mut World) {
@@ -251,6 +290,7 @@ mod input_tests {
         let path = root.path().join("config.toml");
         let mut preferences = Preferences::load(path.clone())?;
         resonance_content::observe!(
+            preferences.settings.enhanced_lighting,
             preferences.settings.text_language => "english",
             preferences.settings.audio_language => "english",
             preferences.settings.display_mode => DisplayMode::Windowed,
@@ -259,6 +299,9 @@ mod input_tests {
             !preferences.settings.experimental_high_fps,
             preferences.settings.graphics_backend => GraphicsBackend::Automatic,
         );
+        preferences.commit(preferences.settings.clone())?;
+        let written: toml::Table = toml::from_str(&fs::read_to_string(&path)?)?;
+        assert_eq!(written["enhanced_lighting"].as_bool(), Some(true));
         for (index, anti_aliasing) in resonance_content::menu_data::AntiAliasing::ALL
             .into_iter()
             .enumerate()
@@ -276,6 +319,7 @@ mod input_tests {
                 anti_aliasing,
                 vsync: index % 2 == 0,
                 experimental_high_fps: index % 2 == 0,
+                enhanced_lighting: false,
                 resolution: [1920, 1080],
                 ..preferences.settings.clone()
             };

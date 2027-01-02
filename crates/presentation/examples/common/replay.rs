@@ -17,6 +17,10 @@ pub fn parse(
                 options.window = true;
             }
             "--gamepad" if !checkpoint => options.gamepad = true,
+            "--classic-lighting" => {
+                (!options.classic_lighting).require("duplicate --classic-lighting")?;
+                options.classic_lighting = true;
+            }
             "--paranoid" => {
                 (!checkpoint || !options.paranoid).require("duplicate --paranoid")?;
                 options.paranoid = true;
@@ -46,13 +50,13 @@ pub fn parse(
     let mut args = positional.into_iter();
     if checkpoint {
         options.saves.load=Some(args.next().context(
-           "SAVE REPLAY.json OUTPUT [COOKED_ROOT] [WIDTHxHEIGHT] [--mod PATH] [--save-directory PATH] [--paranoid] [--window]"
+           "SAVE REPLAY.json OUTPUT [COOKED_ROOT] [WIDTHxHEIGHT] [--mod PATH] [--save-directory PATH] [--paranoid] [--window] [--classic-lighting]"
         )?.into());
     }
     let spec = args.next().context(if checkpoint {
         "REPLAY.json"
     } else {
-        "REPLAY.json OUTPUT [COOKED_ROOT] [WIDTHxHEIGHT] [--mod PATH] [--gamepad] [--paranoid]"
+        "REPLAY.json OUTPUT [COOKED_ROOT] [WIDTHxHEIGHT] [--mod PATH] [--gamepad] [--paranoid] [--classic-lighting]"
     })?;
     options.output = args.next().context("OUTPUT")?.into();
     options.assets = args

@@ -5,10 +5,17 @@ struct NativeView {
     view_from_world: mat4x4<f32>,
     shadow_clip_from_world: mat4x4<f32>,
     shadow_pass: u32,
+    enhanced_lighting: u32,
 };
-struct NativeFog {
+struct LocalLight {
+    position_radius: vec4<f32>,
+    radiance: vec4<f32>,
+};
+struct NativeEnvironment {
     base_color: vec4<f32>,
     be: vec3<f32>,
+    light_count: u32,
+    lights: array<LocalLight, 32>,
 };
 struct NativeDraw {
     // Affine world_from_local, transposed to three rows like Bevy's mesh record.
@@ -19,7 +26,7 @@ struct NativeDraw {
     params: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> view: NativeView;
-@group(0) @binding(1) var<uniform> fog: NativeFog;
+@group(0) @binding(1) var<uniform> environment: NativeEnvironment;
 @group(0) @binding(2) var<storage, read> draws: array<NativeDraw>;
 @group(0) @binding(3) var<storage, read> joints: array<mat4x4<f32>>;
 // The draw's material record row, set per draw when the device has

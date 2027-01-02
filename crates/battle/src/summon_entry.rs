@@ -189,7 +189,8 @@ impl Battle {
         let caster = &self.actors[actor];
         let effect = definition
             .effect
-            .at(actor, actor, caster.position, caster.heading);
+            .at(actor, actor, caster.position, caster.heading)
+            .with_element(caster.spell_element(spell.element));
         self.cues.push(Cue::Effect(
             effect.tracked(crate::EffectFollow::Actor(actor), 1.),
         ));

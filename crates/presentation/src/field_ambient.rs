@@ -1,7 +1,7 @@
 //! Continuous field effects use bounded particle arrays and shared sprite draws.
 use super::{
     draw_order::Layer,
-    field_effects::{Quad, merge_pairs},
+    field_effects::{Quad, merge_pairs, sources::Collector},
 };
 use bevy::prelude::*;
 use resonance_content::{
@@ -85,6 +85,7 @@ impl Ambient {
         next: Option<(&GameWorld, f32, u64)>,
         camera: Quat,
         quads: &mut Vec<(Layer, usize, Quad)>,
+        mut lights: Option<&mut Collector>,
     ) {
         Self::advance(&mut self.emitters, self.tick, world);
         self.tick = Some(world.effect_tick);
@@ -104,6 +105,7 @@ impl Ambient {
             world.brightness() + (next_world.brightness() - world.brightness()) * alpha;
         for (index, emitter) in self.emitters.iter().enumerate() {
             let future = next.map(|_| &self.future[index]);
+            let first = quads.len();
             emitter.draw(
                 camera,
                 brightness,
@@ -112,6 +114,11 @@ impl Ambient {
                 alpha,
                 quads,
             );
+            if let Some(lights) = lights.as_deref_mut()
+                && let AmbientEmission::Fire { position, size } = emitter.recipe.emission
+            {
+                lights.fire(position, size, &quads[first..]);
+            }
         }
     }
     fn advance(emitters: &mut [Emitter], previous: Option<u32>, world: &GameWorld) {
@@ -333,7 +340,13 @@ mod tests {
         let mut next = GameWorld::default();
         next.effect_tick = 5;
         let mut quads = Vec::new();
-        ambient.render(&source, Some((&next, 0.25, 1)), Quat::IDENTITY, &mut quads);
+        ambient.render(
+            &source,
+            Some((&next, 0.25, 1)),
+            Quat::IDENTITY,
+            &mut quads,
+            None,
+        );
         let random = ambient.emitters[0].random;
         let next_address = ambient.future[0].sprites.as_ptr();
         assert_eq!(ambient.emitters[0].sprites[0].position, [0.; 3]);
@@ -345,7 +358,13 @@ mod tests {
         let calls = resonance_game::simulation_memory::system_calls();
         for alpha in [0.1, 0.5, 0.9] {
             quads.clear();
-            ambient.render(&source, Some((&next, alpha, 1)), Quat::IDENTITY, &mut quads);
+            ambient.render(
+                &source,
+                Some((&next, alpha, 1)),
+                Quat::IDENTITY,
+                &mut quads,
+                None,
+            );
             let [left, right, ..] = quads[0].2.positions().map(Vec3::from_array);
             resonance_content::observe! {format_args!("prediction {alpha}");
                 (left.distance(right) - (width - 2. * alpha)).abs() < 1e-5;
@@ -356,7 +375,7 @@ mod tests {
         }
         assert_eq!(resonance_game::simulation_memory::system_calls(), calls);
         quads.clear();
-        ambient.render(&next, None, Quat::IDENTITY, &mut quads);
+        ambient.render(&next, None, Quat::IDENTITY, &mut quads, None);
         assert_eq!(ambient.emitters[0].sprites[0].position, next_position);
     }
 
@@ -390,7 +409,7 @@ mod tests {
         for tick in [2000, 1_000_000] {
             world.effect_tick = tick;
             quads.clear();
-            ambient.render(&world, None, Quat::IDENTITY, &mut quads);
+            ambient.render(&world, None, Quat::IDENTITY, &mut quads, None);
         }
         let sprites = &ambient.emitters[0].sprites;
         resonance_content::observe! { "after jumping ahead";
